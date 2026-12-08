@@ -1,0 +1,25 @@
+version: "2"
+
+sql:
+  - name: cloud
+    engine: postgresql
+    schema: db/migrations/postgres
+    queries: db/queries/postgres
+    gen:
+      go:
+        package: postgresdb
+        out: internal/db/postgres
+        sql_package: pgx/v5
+        emit_interface: true
+        emit_empty_slices: true
+
+  - name: local
+    engine: sqlite
+    schema: db/migrations/sqlite
+    queries: db/queries/sqlite
+    gen:
+      go:
+        package: sqlitedb
+        out: internal/db/sqlite
+        emit_interface: true
+        emit_empty_slices: true

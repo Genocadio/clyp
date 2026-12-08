@@ -1,0 +1,173 @@
+# Clyp Backend
+
+[![Build, Test, and Publish](https://github.com/Genocadio/clyp/actions/workflows/build-and-push.yml/badge.svg)](https://github.com/Genocadio/clyp/actions/workflows/build-and-push.yml)
+
+Go modular monolith for Clyp Cloud and Clyp Local. The Next.js frontend is a
+separate static export; the backend owns all authorization and business logic.
+
+The GitHub Actions workflow runs the full test suite against disposable
+PostgreSQL and MinIO services, then runs `go vet`, builds the Go binaries, and
+builds the Docker image. Pushes to `main` and version tags (`v*`) publish
+`DOCKERHUB_USERNAME/clyp-backend` to Docker Hub. Configure the repository
+secrets `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN` with a Docker Hub access
+token before enabling image publishing; the publish step stays skipped until
+both secrets are set.
+
+## Layout
+
+```text
+cmd/clyp                    HTTP server entry point
+cmd/worker                  Background cleanup / expiration worker
+internal/config             Environment configuration and limits
+internal/http               Middleware, handlers, route assembly
+internal/sessions           Share sessions and lifecycle
+internal/capabilities       Scoped capability issuance and validation
+internal/access             Codes, PINs, approvals, and access claims
+internal/uploads            Upload sessions, quotas, and finalization
+internal/downloads          Download claims, leases, and quotas
+internal/storage            ObjectStorage abstraction (filesystem, S3)
+internal/transfers          Server-mediated, WebRTC, and hybrid routing
+internal/signaling          WebSocket signaling for direct transfers
+internal/encryption         E2EE envelope and segmented encryption
+internal/expiration         Expiration sweeps and cleanup tasks
+internal/abuse              Rate limiting and abuse reporting
+internal/administration     Operator tooling
+internal/db                 sqlc-generated PostgreSQL and SQLite code
+db/migrations               goose migrations, split per engine
+db/queries                  sqlc queries, split per engine
+```
+
+## Development
+
+Requires Go 1.27+.
+
+```sh
+make test      # unit tests
+make run       # API on :8080
+make worker    # cleanup worker
+curl localhost:8080/healthz  # process liveness
+curl localhost:8080/readyz   # database and storage readiness
+curl localhost:8080/metrics  # Prometheus metrics
+```
+
+The default mode is `local`: SQLite at `data/clyp.db` and filesystem objects
+under `data/`. Cloud mode defaults to S3-compatible storage and requires
+`CLYP_DATABASE_URL`, `CLYP_CODE_HMAC_KEY`, and the S3 settings below.
+
+## Configuration
+
+| Variable | Default | Notes |
+|---|---|---|
+| `CLYP_MODE` | `local` | `cloud` or `local` |
+| `CLYP_HTTP_ADDR` | `:8080` | API listen address |
+| `CLYP_HTTP_SHUTDOWN_TIMEOUT` | `10s` | Graceful shutdown timeout |
+| `CLYP_DATA_DIR` | `data` | Local data directory |
+| `CLYP_DATABASE_URL` | `data/clyp.db` | Required in cloud mode |
+| `CLYP_STORAGE_DRIVER` | `filesystem` locally, `s3` in cloud mode | `filesystem` or `s3` |
+| `CLYP_S3_ENDPOINT` | — | S3 endpoint URL, e.g. `https://minio.example.com` |
+| `CLYP_S3_BUCKET` | — | Existing bucket; the app does not create buckets |
+| `CLYP_S3_ACCESS_KEY` | — | MinIO/S3 access key |
+| `CLYP_S3_SECRET_KEY` | — | MinIO/S3 secret key |
+| `CLYP_S3_SESSION_TOKEN` | — | Optional temporary credential token |
+| `CLYP_S3_REGION` | `us-east-1` | Must match the MinIO/S3 deployment region |
+| `CLYP_MAX_FILE_SIZE` | `250MB` | Per-file limit |
+| `CLYP_MAX_FILES_PER_SHARE` | `20` | Files per share |
+| `CLYP_MAX_SHARE_SIZE` | `500MB` | Total share size |
+| `CLYP_DEFAULT_SHARE_LIFETIME` | `2h` | Default expiration |
+| `CLYP_MAX_SHARE_LIFETIME` | `24h` | Hard maximum |
+| `CLYP_UPLOAD_WINDOW` | `1h` | Pending-upload deadline |
+| `CLYP_CODE_LENGTH` | `8` | Numeric code digits |
+| `CLYP_CODE_DISCOVERY_LIFETIME` | `10m` | Code discovery window |
+| `CLYP_PENDING_ACCESS_LIFETIME` | `5m` | Pending approval window |
+| `CLYP_MAX_CONCURRENT_UPLOADS` | `3` | Per share |
+| `CLYP_MAX_CONCURRENT_DOWNLOADS` | `5` | Per share |
+| `CLYP_MAX_SESSIONS_PER_IP` | `10` | Active sessions |
+| `CLYP_RECIPIENT_CAPABILITY_LIFETIME` | `30m` | Access-claim capability lifetime |
+| `CLYP_DOWNLOAD_LEASE_LIFETIME` | `5m` | One logical download |
+| `CLYP_CODE_KEY_VERSION` | `1` | HMAC key version for new codes |
+| `CLYP_CODE_HMAC_KEY` | generated in local mode | Base64 or hex; required in cloud mode |
+| `CLYP_CODE_HMAC_KEY_PREVIOUS` | — | Previous key for rotation overlap |
+| `CLYP_CLEANUP_INTERVAL` | `1m` | Worker sweep interval |
+| `CLYP_RATE_LIMIT_TRUST_PROXY` | `false` | Honor `X-Forwarded-For` / `X-Real-IP` |
+| `CLYP_RATE_LIMIT_RESOLVE_PER_MINUTE` | `30` | Code resolutions per client address |
+| `CLYP_RATE_LIMIT_REQUESTS_PER_MINUTE` | `10` | Approval requests per client address |
+| `CLYP_RATE_LIMIT_CLAIMS_PER_MINUTE` | `20` | Claims per client address |
+| `CLYP_RATE_LIMIT_PER_CODE` | `60` | Attempts per code over its discovery lifetime |
+| `CLYP_RATE_LIMIT_PIN_FAILURES` | `5` | Wrong PINs tolerated before delays |
+| `CLYP_RATE_LIMIT_PIN_BASE_DELAY` | `1s` | First PIN penalty, doubling thereafter |
+| `CLYP_RATE_LIMIT_PIN_MAX_DELAY` | `1m` | PIN penalty cap |
+| `CLYP_WORKER_HTTP_ADDR` | `127.0.0.1:8081` | Worker liveness, readiness, and metrics listener; `off` disables it |
+
+Local mode generates an ephemeral code key on start, so codes issued before a
+restart stop resolving. Supply `CLYP_CODE_HMAC_KEY` to keep code lookup stable
+across restarts.
+
+Throttling counters are in memory: they reset on restart and are not shared
+between instances. Enable `CLYP_RATE_LIMIT_TRUST_PROXY` only when every request
+arrives through a reverse proxy you control; otherwise a client can forge its
+forwarded address.
+
+Sizes accept plain byte counts or `KB`, `MB`, `GB`, and `TB` suffixes.
+
+For S3/MinIO, configure the endpoint with an `http://` or `https://` scheme.
+Create the bucket before starting the API and worker; the application checks
+that it exists but will not create it or change its policy. The credentials
+need bucket listing/location access and object read, write, and delete access;
+large-object writes also use S3 multipart operations. In-progress chunks and
+metadata are stored under the reserved `.__clyp-internal/` prefix and excluded
+from normal object listing. Keep bucket versioning disabled, or configure a
+version-expiration lifecycle policy: deleting an object in a versioned bucket
+can leave older versions stored. Use reasonably sized upload chunks (for
+example, 5 MiB or larger) to avoid excessive temporary objects. The current
+storage adapter serializes writes within one process, so run one API instance
+until cross-instance upload locking is implemented.
+
+The API and worker expose `/healthz` for liveness and `/readyz` for readiness;
+readiness checks the database and writable object storage. The worker's
+observability listener is loopback-only by default. Both processes expose
+Prometheus text metrics at `/metrics`, including request counts and durations;
+the worker also reports sweep attempts, failures, last-success time, duration,
+and cleanup changes.
+
+## Status
+
+Implemented:
+
+- Share creation with a one-time management capability, management
+  authentication, scope checks, close/revoke/extend lifecycle routes, pre-
+  activation metadata updates, and deletion that clears uploads, items, download
+  leases, approval requests, access codes and capabilities while keeping only the
+  `DELETED` share row.
+- Item listing for accessible shares through `GET /v1/shares/{id}/items`.
+- Inline text and note items through `POST /v1/shares/{id}/items`. They count
+  against the share's file and size limits, activate a pending share on their
+  first item, and list and download beside file items.
+- SQLite (local) and PostgreSQL (cloud) persistence with goose migrations, sqlc,
+  and a shared repository conformance suite.
+- Filesystem resumable storage with offset/size enforcement, atomic
+  finalization, range reads, and cleanup primitives.
+- S3-compatible storage for MinIO/cloud with durable resumable chunks, range
+  reads, object listing, health checks, and integration tests.
+- Resumable upload sessions: create, read, chunk write via `Upload-Offset`,
+  complete into an item, and abort; completion activates the share.
+- Numeric access codes with HMAC lookup over a versioned key ring, read-only
+  resolution, sender approval requests, PIN verification, and single-use claims
+  that issue a share-scoped recipient capability.
+- Download claims and leases: one logical download per lease, range-scoped
+  streaming as an attachment, completion that counts against the share's
+  download limit, and release without counting.
+- Cleanup worker sweeping expired shares, stalled pending shares, expired
+  approval requests, expired download leases, abandoned in-progress uploads
+  (which release the quota they hold), expired access codes, deletions whose
+  purge did not finish, and finalized objects no upload session references.
+  Expired shares are purged from configured object storage; interrupted purges
+  are retried. Sweep metrics distinguish these purges from deletion retries.
+- Throttling on the public access endpoints: per-IP attempt budgets for
+  resolution, approval requests, and claims, one shared attempt budget per code
+  and client, and progressive delays after repeated wrong PINs.
+
+Not yet implemented: shared throttling across instances, durable security
+records, cross-instance upload locking, direct WebRTC/signaling or hybrid
+transfers, and the embedded frontend. File uploads and downloads currently go
+through the backend and configured object storage. See `../PROGRESS.md` for the
+full tracker.

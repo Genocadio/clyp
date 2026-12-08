@@ -1,0 +1,9 @@
+.git
+bin
+data
+*.db
+*.db-shm
+*.db-wal
+coverage.out
+Dockerfile
+README.md
