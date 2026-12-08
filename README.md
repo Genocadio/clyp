@@ -10,8 +10,9 @@ PostgreSQL and MinIO services, then runs `go vet`, builds the Go binaries, and
 builds the Docker image. Pushes to `main` and version tags (`v*`) publish
 `DOCKERHUB_USERNAME/clyp-backend` to Docker Hub. Configure the repository
 secrets `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN` with a Docker Hub access
-token before enabling image publishing; the publish step stays skipped until
-both secrets are set.
+token before enabling image publishing; create the public `clyp-backend`
+repository in that Docker Hub account. The publish step stays skipped until
+both secrets are set in [GitHub Actions settings](https://github.com/Genocadio/clyp/settings/secrets/actions).
 
 ## Layout
 
