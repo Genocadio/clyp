@@ -96,6 +96,8 @@ func Issue(shareID string, kind Kind, permissions []Permission, now, expiresAt t
 // never the plaintext token.
 type Repository interface {
 	Create(ctx context.Context, capability Capability) error
+	GetByID(ctx context.Context, id string) (Capability, error)
+	LockByID(ctx context.Context, id string) (Capability, error)
 	GetByTokenHash(ctx context.Context, hash [32]byte) (Capability, error)
 	Revoke(ctx context.Context, id string, now time.Time) error
 	DeleteByShare(ctx context.Context, shareID string) error

@@ -41,16 +41,30 @@ type Capability struct {
 	RevokedAt   pgtype.Timestamptz
 }
 
-type DownloadLease struct {
+type DeliveryReservation struct {
 	ID           string
 	ShareID      string
-	ItemID       string
+	ItemID       pgtype.Text
+	TransferID   pgtype.Text
+	Route        string
 	CapabilityID string
 	Status       string
 	CreatedAt    pgtype.Timestamptz
 	ExpiresAt    pgtype.Timestamptz
 	CompletedAt  pgtype.Timestamptz
 	ReleasedAt   pgtype.Timestamptz
+}
+
+type DirectItem struct {
+	ID                    string
+	ShareID               string
+	TransferID            string
+	Name                  string
+	ContentType           string
+	Size                  int64
+	Sha256                string
+	CreatedAt             pgtype.Timestamptz
+	RecipientCapabilityID string
 }
 
 type Item struct {
@@ -81,6 +95,48 @@ type Share struct {
 	RequireApproval   bool
 	DownloadLimit     pgtype.Int4
 	DownloadsUsed     int32
+}
+
+type TransferJoinRequest struct {
+	ID           string
+	TransferID   string
+	CapabilityID string
+	Status       string
+	CreatedAt    pgtype.Timestamptz
+	ExpiresAt    pgtype.Timestamptz
+	DecidedAt    pgtype.Timestamptz
+}
+
+type TransferSession struct {
+	ID                    string
+	ShareID               string
+	OwnerCapabilityID     string
+	RecipientCapabilityID pgtype.Text
+	Route                 string
+	RelayOnly             bool
+	State                 string
+	CreatedAt             pgtype.Timestamptz
+	UpdatedAt             pgtype.Timestamptz
+	ExpiresAt             pgtype.Timestamptz
+	FileName              pgtype.Text
+	FileContentType       pgtype.Text
+	FileSize              pgtype.Int8
+	FileSha256            pgtype.Text
+	DirectItemID          pgtype.Text
+	FallbackUploadID      pgtype.Text
+}
+
+type TransferTicket struct {
+	TokenHash       []byte
+	TransferID      string
+	CapabilityID    string
+	ShareID         string
+	ParentTokenHash []byte
+	Role            string
+	Kind            string
+	Permission      string
+	ExpiresAt       pgtype.Timestamptz
+	ConsumedAt      pgtype.Timestamptz
 }
 
 type Upload struct {

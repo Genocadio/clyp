@@ -88,6 +88,10 @@ under `data/`. Cloud mode defaults to S3-compatible storage and requires
 | `CLYP_CODE_KEY_VERSION` | `1` | HMAC key version for new codes |
 | `CLYP_CODE_HMAC_KEY` | generated in local mode | Base64 or hex; required in cloud mode |
 | `CLYP_CODE_HMAC_KEY_PREVIOUS` | — | Previous key for rotation overlap |
+| `CLYP_STUN_URLS` | — | Comma-separated STUN URLs |
+| `CLYP_TURN_URLS` | — | Comma-separated TURN/TURNS URLs; requires shared secret |
+| `CLYP_TURN_SHARED_SECRET` | — | Server-only coturn REST secret; minimum 16 characters |
+| `CLYP_TURN_CREDENTIAL_LIFETIME` | `10m` | Maximum lifetime for issued TURN credentials |
 | `CLYP_CLEANUP_INTERVAL` | `1m` | Worker sweep interval |
 | `CLYP_RATE_LIMIT_TRUST_PROXY` | `false` | Honor `X-Forwarded-For` / `X-Real-IP` |
 | `CLYP_RATE_LIMIT_RESOLVE_PER_MINUTE` | `30` | Code resolutions per client address |
@@ -158,7 +162,7 @@ Implemented:
   streaming as an attachment, completion that counts against the share's
   download limit, and release without counting.
 - Cleanup worker sweeping expired shares, stalled pending shares, expired
-  approval requests, expired download leases, abandoned in-progress uploads
+  approval requests, expired delivery reservations, abandoned in-progress uploads
   (which release the quota they hold), expired access codes, deletions whose
   purge did not finish, and finalized objects no upload session references.
   Expired shares are purged from configured object storage; interrupted purges
@@ -167,8 +171,86 @@ Implemented:
   resolution, approval requests, and claims, one shared attempt budget per code
   and client, and progressive delays after repeated wrong PINs.
 
-Not yet implemented: shared throttling across instances, durable security
-records, cross-instance upload locking, direct WebRTC/signaling or hybrid
-transfers, and the embedded frontend. File uploads and downloads currently go
-through the backend and configured object storage. See `../PROGRESS.md` for the
-full tracker.
+Not yet implemented: STUN/TURN deployment and connectivity verification, browser
+DataChannels, transfer of file bytes, automatic hybrid fallback, shared
+throttling across instances, durable security records, cross-instance upload
+locking, and the embedded frontend. Direct completion currently records only a
+metadata-only item and recipient-attested SHA-256; it cannot prove the browser
+transferred those bytes. File uploads and downloads still go through the
+backend and configured object storage. See `../PROGRESS.md` for the full
+tracker.
+
+### Direct/hybrid signaling prototype
+
+The backend has a single-process signaling prototype; it is not deployed and
+does not move file content. Management callers with the invite permission
+create a direct or hybrid session at
+`POST /v1/shares/{id}/transfers`. The response contains a short-lived sender
+ticket. An authorized recipient first requests approval at
+`POST /v1/shares/{id}/transfers/{transferID}/join-requests`. The sender can
+poll pending requests at
+`GET /v1/shares/{id}/transfers/{transferID}/join-requests`, then approve or
+reject one with `POST .../join-requests/{requestID}/approve` or `/reject`.
+Requests expire after two minutes, are idempotent per recipient capability,
+and are limited to ten per transfer. Approval revalidates the recipient
+capability, reserves shared delivery capacity, binds the capability, and
+approves the request in one database transaction. Only after approval can the
+recipient request a ticket at
+`POST /v1/shares/{id}/transfers/{transferID}/recipient-ticket`. The sender can
+request a replacement ticket at
+`POST /v1/shares/{id}/transfers/{transferID}/sender-ticket`.
+Transfer sessions and join requests are persisted in PostgreSQL/SQLite.
+Unexpired sessions, approvals, and persisted ticket hashes survive an API
+restart. Live ticket maps, WebSocket peers, and signaling payloads do not.
+The Hub remains process-local, so this is not multi-instance signaling.
+
+Both participants connect to
+`GET /v1/transfers/{transferID}/signal` and send the ticket in the first
+WebSocket text frame as `{"type":"authenticate","ticket":"..."}`. Tickets are
+single-use, expire after at most 30 seconds, and are not accepted in URLs.
+Their SHA-256 hashes and consuming state are durable in PostgreSQL/SQLite.
+Cloud mode also fans signaling and lifecycle messages through PostgreSQL
+`LISTEN/NOTIFY`; local mode uses an in-process broker. WebSocket peers themselves
+remain attached to their API process.
+signaling currently relays role-checked offers, answers, and ICE candidates,
+tracks transport connection state, and permits sender cancellation or a
+transition of a hybrid session into fallback state. A hybrid sender can start
+fallback with `POST /v1/shares/{id}/transfers/{transferID}/fallback-upload`;
+the endpoint returns or creates the correlated resumable upload and atomically
+transfers the existing delivery reservation from direct to server route.
+The first fallback upload must start within `CLYP_FALLBACK_START_LIFETIME`
+(default two minutes); existing uploads remain resumable.
+Lifecycle changes are persisted; a restart restores session metadata but not
+live connections or signaling order. Parent capability and share state are
+revalidated on connection and for every message.
+The in-memory coordinator supports only one API instance.
+
+After a direct transfer, the recipient can call
+`POST /v1/shares/{id}/transfers/{transferID}/complete` with the received
+SHA-256. The server verifies the recipient capability bound to the session,
+commits the direct reservation created during sender approval, stores a
+metadata-only direct item, and increments the share's download count once in the
+same PostgreSQL/SQLite transaction. Server claims and direct transfers use the
+same `delivery_reservations` table and quota accounting. Repeating the request
+returns the same item without incrementing the count again. Because the server
+never receives direct bytes, the hash is a recipient attestation rather than an
+independently verified integrity check. Server-mediated download endpoints do
+not attempt to stream direct items.
+
+An authorized sender or recipient can request ICE server configuration from
+`GET /v1/shares/{id}/transfers/{transferID}/sender-ice-servers` or
+`GET /v1/shares/{id}/transfers/{transferID}/recipient-ice-servers`. The
+recipient ICE `GET` is read-only and requires prior sender approval and a
+recipient ticket for the bound capability. TURN credentials use the coturn REST
+HMAC-SHA1 format and expire no later than either the configured
+credential lifetime or the transfer expiry. Create a transfer with
+`"relay_only": true` to require TURN; this is rejected unless TURN URLs and a
+valid shared secret are configured. These settings issue credentials only:
+coturn/STUN provisioning, firewall restrictions, relay quotas, destination
+restrictions, health monitoring, and browser connectivity tests remain
+operational requirements. Do not expose a TURN server as an unrestricted relay.
+
+Do not expose this endpoint through a separate-origin frontend until an
+explicit origin allowlist is configured, and do not deploy it until the reverse
+proxy forwards WebSocket upgrade headers. No proxy or production deployment
+changes have been made for signaling.

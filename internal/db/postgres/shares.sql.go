@@ -105,11 +105,12 @@ FROM shares
 WHERE status IN ('EXPIRED', 'DELETED')
   AND (
     EXISTS (SELECT 1 FROM items WHERE items.share_id = shares.id)
+    OR EXISTS (SELECT 1 FROM direct_items WHERE direct_items.share_id = shares.id)
     OR EXISTS (SELECT 1 FROM uploads WHERE uploads.share_id = shares.id)
     OR EXISTS (SELECT 1 FROM capabilities WHERE capabilities.share_id = shares.id)
     OR EXISTS (SELECT 1 FROM access_codes WHERE access_codes.share_id = shares.id)
     OR EXISTS (SELECT 1 FROM access_requests WHERE access_requests.share_id = shares.id)
-    OR EXISTS (SELECT 1 FROM download_leases WHERE download_leases.share_id = shares.id)
+    OR EXISTS (SELECT 1 FROM delivery_reservations WHERE delivery_reservations.share_id = shares.id)
   )
 ORDER BY updated_at ASC, id ASC
 LIMIT $1

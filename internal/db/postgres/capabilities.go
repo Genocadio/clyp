@@ -60,6 +60,28 @@ func (r capabilityRepository) GetByTokenHash(ctx context.Context, hash [32]byte)
 	return capabilityFromRow(row)
 }
 
+func (r capabilityRepository) GetByID(ctx context.Context, id string) (capabilities.Capability, error) {
+	row, err := r.store.queries.GetCapabilityByID(ctx, id)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return capabilities.Capability{}, capabilities.ErrNotFound
+		}
+		return capabilities.Capability{}, fmt.Errorf("postgresdb: get capability by id: %w", err)
+	}
+	return capabilityFromRow(row)
+}
+
+func (r capabilityRepository) LockByID(ctx context.Context, id string) (capabilities.Capability, error) {
+	row, err := r.store.queries.LockCapabilityByID(ctx, id)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return capabilities.Capability{}, capabilities.ErrNotFound
+		}
+		return capabilities.Capability{}, fmt.Errorf("postgresdb: lock capability: %w", err)
+	}
+	return capabilityFromRow(row)
+}
+
 func (r capabilityRepository) Revoke(ctx context.Context, id string, now time.Time) error {
 	rows, err := r.store.queries.RevokeCapability(ctx, RevokeCapabilityParams{
 		RevokedAt: timestamp(now),

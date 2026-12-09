@@ -6,57 +6,84 @@ package sqlitedb
 
 import (
 	"context"
+	"database/sql"
 )
 
 type Querier interface {
 	AbortUpload(ctx context.Context, arg AbortUploadParams) (int64, error)
 	ApproveAccessRequest(ctx context.Context, arg ApproveAccessRequestParams) (int64, error)
-	CompleteDownloadLease(ctx context.Context, arg CompleteDownloadLeaseParams) (int64, error)
+	CompleteDeliveryReservation(ctx context.Context, arg CompleteDeliveryReservationParams) (int64, error)
 	CompleteUpload(ctx context.Context, arg CompleteUploadParams) (int64, error)
 	ConsumeAccessRequest(ctx context.Context, arg ConsumeAccessRequestParams) (int64, error)
-	CountActiveDownloadLeases(ctx context.Context, arg CountActiveDownloadLeasesParams) (int64, error)
+	ConsumeTransferTicket(ctx context.Context, arg ConsumeTransferTicketParams) (TransferTicket, error)
+	CountActiveDeliveryReservations(ctx context.Context, arg CountActiveDeliveryReservationsParams) (int64, error)
+	CountTransferJoinRequests(ctx context.Context, transferID string) (int64, error)
 	CreateAccessCode(ctx context.Context, arg CreateAccessCodeParams) error
 	CreateAccessRequest(ctx context.Context, arg CreateAccessRequestParams) error
 	CreateCapability(ctx context.Context, arg CreateCapabilityParams) error
-	CreateDownloadLease(ctx context.Context, arg CreateDownloadLeaseParams) error
+	CreateDirectDeliveryReservation(ctx context.Context, arg CreateDirectDeliveryReservationParams) error
+	CreateDirectItem(ctx context.Context, arg CreateDirectItemParams) error
+	CreateFallbackDeliveryReservation(ctx context.Context, arg CreateFallbackDeliveryReservationParams) error
 	CreateItem(ctx context.Context, arg CreateItemParams) error
+	CreateServerDeliveryReservation(ctx context.Context, arg CreateServerDeliveryReservationParams) error
 	CreateShare(ctx context.Context, arg CreateShareParams) error
+	CreateTransferJoinRequest(ctx context.Context, arg CreateTransferJoinRequestParams) error
+	CreateTransferSession(ctx context.Context, arg CreateTransferSessionParams) error
+	CreateTransferTicket(ctx context.Context, arg CreateTransferTicketParams) error
 	CreateUpload(ctx context.Context, arg CreateUploadParams) error
 	DeleteAccessCode(ctx context.Context, id string) (int64, error)
 	DeleteAccessCodesByShare(ctx context.Context, shareID string) error
 	DeleteAccessRequestsByShare(ctx context.Context, shareID string) error
 	DeleteCapabilitiesByShare(ctx context.Context, shareID string) error
-	DeleteDownloadLeasesByShare(ctx context.Context, shareID string) error
+	DeleteDeliveryReservationsByShare(ctx context.Context, shareID string) error
+	DeleteDirectItemsByShare(ctx context.Context, shareID string) error
+	DeleteExpiredTransferTickets(ctx context.Context, now int64) error
 	DeleteItemsByShare(ctx context.Context, shareID string) error
 	DeleteUploadsByShare(ctx context.Context, shareID string) error
 	ExpireAccessRequest(ctx context.Context, id string) (int64, error)
-	ExpireDownloadLease(ctx context.Context, id string) (int64, error)
+	ExpireDeliveryReservation(ctx context.Context, id string) (int64, error)
+	ExpirePendingTransferJoinRequests(ctx context.Context, arg ExpirePendingTransferJoinRequestsParams) error
 	GetAccessCodeByID(ctx context.Context, id string) (AccessCode, error)
 	GetAccessCodeByLookup(ctx context.Context, lookupHash string) (AccessCode, error)
 	GetAccessRequest(ctx context.Context, id string) (AccessRequest, error)
 	GetCapabilityByID(ctx context.Context, id string) (Capability, error)
 	GetCapabilityByTokenHash(ctx context.Context, tokenHash []byte) (Capability, error)
-	GetDownloadLease(ctx context.Context, id string) (DownloadLease, error)
+	GetDeliveryReservation(ctx context.Context, id string) (GetDeliveryReservationRow, error)
+	GetDeliveryReservationByTransfer(ctx context.Context, transferID sql.NullString) (GetDeliveryReservationByTransferRow, error)
+	GetDirectItem(ctx context.Context, id string) (DirectItem, error)
+	GetDirectItemByTransferID(ctx context.Context, transferID string) (DirectItem, error)
 	GetItem(ctx context.Context, id string) (Item, error)
 	GetOpenAccessRequestByCode(ctx context.Context, arg GetOpenAccessRequestByCodeParams) (AccessRequest, error)
 	GetShare(ctx context.Context, id string) (Share, error)
+	GetTransferJoinRequest(ctx context.Context, arg GetTransferJoinRequestParams) (TransferJoinRequest, error)
+	GetTransferJoinRequestByCapability(ctx context.Context, arg GetTransferJoinRequestByCapabilityParams) (TransferJoinRequest, error)
+	GetTransferSession(ctx context.Context, id string) (GetTransferSessionRow, error)
 	GetUpload(ctx context.Context, id string) (Upload, error)
 	ListAbandonedUploads(ctx context.Context, arg ListAbandonedUploadsParams) ([]Upload, error)
 	ListDeletionPendingShares(ctx context.Context, rowLimit int64) ([]Share, error)
+	ListDirectItemsByShare(ctx context.Context, shareID string) ([]DirectItem, error)
 	ListExpiredAccessCodes(ctx context.Context, arg ListExpiredAccessCodesParams) ([]AccessCode, error)
 	ListExpiredAccessRequests(ctx context.Context, arg ListExpiredAccessRequestsParams) ([]AccessRequest, error)
-	ListExpiredDownloadLeases(ctx context.Context, arg ListExpiredDownloadLeasesParams) ([]DownloadLease, error)
+	ListExpiredDeliveryReservations(ctx context.Context, arg ListExpiredDeliveryReservationsParams) ([]ListExpiredDeliveryReservationsRow, error)
 	ListExpiredShares(ctx context.Context, arg ListExpiredSharesParams) ([]Share, error)
 	ListItemsByShare(ctx context.Context, shareID string) ([]Item, error)
 	ListPendingSharesPastDeadline(ctx context.Context, arg ListPendingSharesPastDeadlineParams) ([]Share, error)
+	ListPendingTransferJoinRequests(ctx context.Context, arg ListPendingTransferJoinRequestsParams) ([]TransferJoinRequest, error)
+	ListUnexpiredTransferSessions(ctx context.Context, now int64) ([]ListUnexpiredTransferSessionsRow, error)
 	ListUploadStorageKeys(ctx context.Context) ([]string, error)
 	ListUploadsByShare(ctx context.Context, shareID string) ([]Upload, error)
+	LockCapabilityByID(ctx context.Context, id string) (Capability, error)
 	LockShare(ctx context.Context, id string) (Share, error)
+	LockTransferJoinRequest(ctx context.Context, arg LockTransferJoinRequestParams) (TransferJoinRequest, error)
+	LockTransferSession(ctx context.Context, id string) (LockTransferSessionRow, error)
 	RejectAccessRequest(ctx context.Context, arg RejectAccessRequestParams) (int64, error)
-	ReleaseDownloadLease(ctx context.Context, arg ReleaseDownloadLeaseParams) (int64, error)
+	ReleaseDeliveryReservation(ctx context.Context, arg ReleaseDeliveryReservationParams) (int64, error)
 	RevokeAccessCode(ctx context.Context, arg RevokeAccessCodeParams) (int64, error)
 	RevokeCapability(ctx context.Context, arg RevokeCapabilityParams) (int64, error)
+	SetDeliveryReservationServerRoute(ctx context.Context, id string) (int64, error)
 	UpdateShare(ctx context.Context, arg UpdateShareParams) (int64, error)
+	UpdateTransferJoinRequest(ctx context.Context, arg UpdateTransferJoinRequestParams) (int64, error)
+	UpdateTransferSession(ctx context.Context, arg UpdateTransferSessionParams) (int64, error)
 	UpdateUploadProgress(ctx context.Context, arg UpdateUploadProgressParams) (int64, error)
 }
 

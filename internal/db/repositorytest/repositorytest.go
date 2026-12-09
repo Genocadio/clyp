@@ -282,8 +282,17 @@ func testItemRepository(t *testing.T, newRepository Factory) {
 		if err != nil {
 			t.Fatalf("NewTextItem() error = %v", err)
 		}
+		directItem, err := sessions.NewDirectItem(share.ID, "trf_test", sessions.FileMetadata{
+			Name:        "direct.txt",
+			ContentType: "text/plain",
+			Size:        5,
+			SHA256:      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		}, time.Now().UTC().Truncate(time.Millisecond))
+		if err != nil {
+			t.Fatalf("NewDirectItem() error = %v", err)
+		}
 
-		for _, item := range []sessions.Item{fileItem, textItem} {
+		for _, item := range []sessions.Item{fileItem, textItem, directItem} {
 			if err := repo.Items().Create(ctx, item); err != nil {
 				t.Fatalf("Create() error = %v", err)
 			}
@@ -294,6 +303,16 @@ func testItemRepository(t *testing.T, newRepository Factory) {
 			t.Fatalf("GetByID() error = %v", err)
 		}
 		assertItemEqual(t, got, textItem)
+		got, err = repo.Items().GetByTransferID(ctx, directItem.TransferID)
+		if err != nil {
+			t.Fatalf("GetByTransferID() error = %v", err)
+		}
+		assertItemEqual(t, got, directItem)
+		duplicateTransfer := directItem
+		duplicateTransfer.ID = "itm_direct_duplicate"
+		if err := repo.Items().Create(ctx, duplicateTransfer); !errors.Is(err, sessions.ErrItemConflict) {
+			t.Errorf("Create(duplicate transfer) error = %v, want ErrItemConflict", err)
+		}
 
 		if err := repo.Items().Create(ctx, fileItem); !errors.Is(err, sessions.ErrItemConflict) {
 			t.Errorf("Create(duplicate) error = %v, want ErrItemConflict", err)
@@ -303,8 +322,8 @@ func testItemRepository(t *testing.T, newRepository Factory) {
 		if err != nil {
 			t.Fatalf("ListByShare() error = %v", err)
 		}
-		if len(items) != 2 {
-			t.Fatalf("len(ListByShare()) = %d, want 2", len(items))
+		if len(items) != 3 {
+			t.Fatalf("len(ListByShare()) = %d, want 3", len(items))
 		}
 
 		if err := repo.Items().DeleteByShare(ctx, share.ID); err != nil {
@@ -319,6 +338,9 @@ func testItemRepository(t *testing.T, newRepository Factory) {
 		}
 		if _, err := repo.Items().GetByID(ctx, fileItem.ID); !errors.Is(err, sessions.ErrItemNotFound) {
 			t.Errorf("GetByID() after delete error = %v, want ErrItemNotFound", err)
+		}
+		if _, err := repo.Items().GetByTransferID(ctx, directItem.TransferID); !errors.Is(err, sessions.ErrItemNotFound) {
+			t.Errorf("GetByTransferID() after delete error = %v, want ErrItemNotFound", err)
 		}
 	})
 
@@ -410,6 +432,9 @@ func assertItemEqual(t *testing.T, got, want sessions.Item) {
 	if got.Kind != want.Kind {
 		t.Errorf("Kind = %q, want %q", got.Kind, want.Kind)
 	}
+	if got.Delivery != want.Delivery {
+		t.Errorf("Delivery = %q, want %q", got.Delivery, want.Delivery)
+	}
 	if got.Name != want.Name {
 		t.Errorf("Name = %q, want %q", got.Name, want.Name)
 	}
@@ -421,6 +446,12 @@ func assertItemEqual(t *testing.T, got, want sessions.Item) {
 	}
 	if got.StorageKey != want.StorageKey {
 		t.Errorf("StorageKey = %q, want %q", got.StorageKey, want.StorageKey)
+	}
+	if got.TransferID != want.TransferID {
+		t.Errorf("TransferID = %q, want %q", got.TransferID, want.TransferID)
+	}
+	if got.SHA256 != want.SHA256 {
+		t.Errorf("SHA256 = %q, want %q", got.SHA256, want.SHA256)
 	}
 	if got.Text != want.Text {
 		t.Errorf("Text = %q, want %q", got.Text, want.Text)

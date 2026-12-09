@@ -147,6 +147,7 @@ func sweep(ctx context.Context, logger *slog.Logger, runner *expiration.Runner, 
 		"purged_expired_shares":    stats.PurgedExpiredShares,
 		"retried_deletions":        stats.RetriedDeletions,
 		"deleted_objects":          stats.DeletedObjects,
+		"deleted_transfer_tickets": stats.DeletedTransferTickets,
 	})
 	if err != nil {
 		logger.Error("cleanup sweep failed", "error", err, "stats", stats)
@@ -163,6 +164,7 @@ func sweep(ctx context.Context, logger *slog.Logger, runner *expiration.Runner, 
 			"purged_expired_shares", stats.PurgedExpiredShares,
 			"retried_deletions", stats.RetriedDeletions,
 			"deleted_objects", stats.DeletedObjects,
+			"deleted_transfer_tickets", stats.DeletedTransferTickets,
 		)
 	}
 }

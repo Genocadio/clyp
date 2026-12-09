@@ -108,6 +108,30 @@ func (q *Queries) GetCapabilityByTokenHash(ctx context.Context, tokenHash []byte
 	return i, err
 }
 
+const lockCapabilityByID = `-- name: LockCapabilityByID :one
+SELECT id, share_id, kind, permissions, token_hash, created_at, expires_at, uses_left, revoked_at
+FROM capabilities
+WHERE id = $1
+FOR UPDATE
+`
+
+func (q *Queries) LockCapabilityByID(ctx context.Context, id string) (Capability, error) {
+	row := q.db.QueryRow(ctx, lockCapabilityByID, id)
+	var i Capability
+	err := row.Scan(
+		&i.ID,
+		&i.ShareID,
+		&i.Kind,
+		&i.Permissions,
+		&i.TokenHash,
+		&i.CreatedAt,
+		&i.ExpiresAt,
+		&i.UsesLeft,
+		&i.RevokedAt,
+	)
+	return i, err
+}
+
 const revokeCapability = `-- name: RevokeCapability :execrows
 UPDATE capabilities
 SET revoked_at = $1

@@ -22,6 +22,7 @@ type Repository interface {
 	Uploads() uploads.Repository
 	Access() access.Repository
 	Downloads() downloads.Repository
+	Transfers() TransferRepository
 }
 
 // Transactioner runs work inside a single database transaction. Implementations

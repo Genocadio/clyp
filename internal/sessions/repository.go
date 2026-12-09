@@ -25,6 +25,7 @@ type ShareRepository interface {
 type ItemRepository interface {
 	Create(ctx context.Context, item Item) error
 	GetByID(ctx context.Context, id string) (Item, error)
+	GetByTransferID(ctx context.Context, transferID string) (Item, error)
 	ListByShare(ctx context.Context, shareID string) ([]Item, error)
 	DeleteByShare(ctx context.Context, shareID string) error
 }

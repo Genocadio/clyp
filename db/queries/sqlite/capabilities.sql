@@ -21,6 +21,11 @@ SELECT *
 FROM capabilities
 WHERE id = ?;
 
+-- name: LockCapabilityByID :one
+SELECT *
+FROM capabilities
+WHERE id = ?;
+
 -- name: RevokeCapability :execrows
 UPDATE capabilities
 SET revoked_at = sqlc.arg(revoked_at)

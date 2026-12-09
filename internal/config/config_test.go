@@ -31,6 +31,10 @@ var envKeys = []string{
 	"CLYP_MAX_CONCURRENT_DOWNLOADS",
 	"CLYP_MAX_SESSIONS_PER_IP",
 	"CLYP_CLEANUP_INTERVAL",
+	"CLYP_STUN_URLS",
+	"CLYP_TURN_URLS",
+	"CLYP_TURN_SHARED_SECRET",
+	"CLYP_TURN_CREDENTIAL_LIFETIME",
 }
 
 func clearEnv(t *testing.T) {
@@ -71,6 +75,36 @@ func TestLoadDefaults(t *testing.T) {
 	}
 	if cfg.CleanupInterval != time.Minute {
 		t.Errorf("CleanupInterval = %s, want 1m", cfg.CleanupInterval)
+	}
+	if cfg.TURN.CredentialLifetime != DefaultTURNCredentialLifetime {
+		t.Errorf("TURN.CredentialLifetime = %s, want %s", cfg.TURN.CredentialLifetime, DefaultTURNCredentialLifetime)
+	}
+}
+
+func TestLoadTURNConfiguration(t *testing.T) {
+	clearEnv(t)
+	t.Setenv("CLYP_STUN_URLS", "stun:stun.example.test:3478")
+	t.Setenv("CLYP_TURN_URLS", "turn:turn.example.test:3478?transport=udp,turns:turn.example.test:5349")
+	t.Setenv("CLYP_TURN_SHARED_SECRET", "0123456789abcdef0123456789abcdef")
+	t.Setenv("CLYP_TURN_CREDENTIAL_LIFETIME", "5m")
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if len(cfg.TURN.STUNURLs) != 1 || cfg.TURN.STUNURLs[0] != "stun:stun.example.test:3478" {
+		t.Fatalf("STUN URLs = %#v", cfg.TURN.STUNURLs)
+	}
+	if len(cfg.TURN.TURNURLs) != 2 || cfg.TURN.CredentialLifetime != 5*time.Minute {
+		t.Fatalf("TURN config = %+v", cfg.TURN)
+	}
+}
+
+func TestLoadRejectsTURNWithoutSecret(t *testing.T) {
+	clearEnv(t)
+	t.Setenv("CLYP_TURN_URLS", "turn:turn.example.test:3478")
+	if _, err := Load(); err == nil {
+		t.Fatal("Load() error = nil, want missing TURN secret error")
 	}
 }
 

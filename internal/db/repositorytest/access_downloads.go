@@ -276,6 +276,7 @@ func testDownloadRepository(t *testing.T, newRepository Factory) {
 			ID:           "dll_one",
 			ShareID:      share.ID,
 			ItemID:       item.ID,
+			Route:        downloads.RouteServer,
 			CapabilityID: "cap_one",
 			Status:       downloads.StatusActive,
 			CreatedAt:    now,
@@ -305,6 +306,42 @@ func testDownloadRepository(t *testing.T, newRepository Factory) {
 		if active != 1 {
 			t.Errorf("CountActiveByShare() = %d, want 1", active)
 		}
+
+		direct := downloads.Lease{
+			ID:           "dvr_one",
+			ShareID:      share.ID,
+			TransferID:   "trf_one",
+			Route:        downloads.RouteDirect,
+			CapabilityID: "cap_recipient",
+			Status:       downloads.StatusActive,
+			CreatedAt:    now,
+			ExpiresAt:    now.Add(5 * time.Minute),
+		}
+		if err := repo.Downloads().Create(ctx, direct); err != nil {
+			t.Fatalf("Create(direct reservation) error = %v", err)
+		}
+		gotDirect, err := repo.Downloads().GetByTransferID(ctx, direct.TransferID)
+		if err != nil {
+			t.Fatalf("GetByTransferID() error = %v", err)
+		}
+		assertLeaseEqual(t, gotDirect, direct)
+		active, err = repo.Downloads().CountActiveByShare(ctx, share.ID, now)
+		if err != nil {
+			t.Fatalf("CountActiveByShare(after direct) error = %v", err)
+		}
+		if active != 2 {
+			t.Errorf("CountActiveByShare() = %d, want 2 across both routes", active)
+		}
+		if err := repo.Downloads().TransferToServer(ctx, direct.ID); err != nil {
+			t.Fatalf("TransferToServer() error = %v", err)
+		}
+		moved, err := repo.Downloads().GetByTransferID(ctx, direct.TransferID)
+		if err != nil {
+			t.Fatalf("GetByTransferID(after route change) error = %v", err)
+		}
+		if moved.Route != downloads.RouteServer || moved.TransferID != direct.TransferID || moved.ID != direct.ID {
+			t.Fatalf("reservation after route change = %+v, want same active reservation on server route", moved)
+		}
 	})
 
 	t.Run("complete release and expire", func(t *testing.T) {
@@ -318,6 +355,7 @@ func testDownloadRepository(t *testing.T, newRepository Factory) {
 			ID:        "dll_done",
 			ShareID:   share.ID,
 			ItemID:    item.ID,
+			Route:     downloads.RouteServer,
 			Status:    downloads.StatusActive,
 			CreatedAt: now,
 			ExpiresAt: now.Add(5 * time.Minute),
@@ -343,6 +381,7 @@ func testDownloadRepository(t *testing.T, newRepository Factory) {
 			ID:        "dll_free",
 			ShareID:   share.ID,
 			ItemID:    item.ID,
+			Route:     downloads.RouteServer,
 			Status:    downloads.StatusActive,
 			CreatedAt: now,
 			ExpiresAt: now.Add(5 * time.Minute),
@@ -368,6 +407,7 @@ func testDownloadRepository(t *testing.T, newRepository Factory) {
 			ID:        "dll_stale",
 			ShareID:   share.ID,
 			ItemID:    item.ID,
+			Route:     downloads.RouteServer,
 			Status:    downloads.StatusActive,
 			CreatedAt: now.Add(-10 * time.Minute),
 			ExpiresAt: now.Add(-time.Minute),
@@ -439,9 +479,15 @@ func assertCodeEqual(t *testing.T, got, want access.Code) {
 func assertLeaseEqual(t *testing.T, got, want downloads.Lease) {
 	t.Helper()
 
-	if got.ID != want.ID || got.ShareID != want.ShareID || got.ItemID != want.ItemID {
-		t.Errorf("lease identity = %q/%q/%q, want %q/%q/%q",
-			got.ID, got.ShareID, got.ItemID, want.ID, want.ShareID, want.ItemID)
+	wantRoute := want.Route
+	if wantRoute == "" {
+		wantRoute = downloads.RouteServer
+	}
+	if got.ID != want.ID || got.ShareID != want.ShareID || got.ItemID != want.ItemID ||
+		got.TransferID != want.TransferID || got.Route != wantRoute {
+		t.Errorf("reservation identity = %q/%q/%q/%q/%q, want %q/%q/%q/%q/%q",
+			got.ID, got.ShareID, got.ItemID, got.TransferID, got.Route,
+			want.ID, want.ShareID, want.ItemID, want.TransferID, wantRoute)
 	}
 	if got.CapabilityID != want.CapabilityID || got.Status != want.Status {
 		t.Errorf("lease = %q/%q, want %q/%q", got.CapabilityID, got.Status, want.CapabilityID, want.Status)

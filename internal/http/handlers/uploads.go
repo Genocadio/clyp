@@ -77,13 +77,15 @@ type completeUploadResponse struct {
 }
 
 type itemResponse struct {
-	ID          string    `json:"id"`
-	ShareID     string    `json:"share_id"`
-	Kind        string    `json:"kind"`
-	Name        string    `json:"name"`
-	ContentType string    `json:"content_type"`
-	Size        int64     `json:"size"`
-	CreatedAt   time.Time `json:"created_at"`
+	ID           string    `json:"id"`
+	ShareID      string    `json:"share_id"`
+	Kind         string    `json:"kind"`
+	DeliveryMode string    `json:"delivery_mode,omitempty"`
+	Name         string    `json:"name"`
+	ContentType  string    `json:"content_type"`
+	Size         int64     `json:"size"`
+	SHA256       string    `json:"sha256,omitempty"`
+	CreatedAt    time.Time `json:"created_at"`
 }
 
 func newUploadResponse(upload uploads.Upload) uploadResponse {
@@ -102,14 +104,20 @@ func newUploadResponse(upload uploads.Upload) uploadResponse {
 }
 
 func newItemResponse(item sessions.Item) itemResponse {
+	delivery := ""
+	if item.Delivery == sessions.DeliveryDirect {
+		delivery = string(item.Delivery)
+	}
 	return itemResponse{
-		ID:          item.ID,
-		ShareID:     item.ShareID,
-		Kind:        string(item.Kind),
-		Name:        item.Name,
-		ContentType: item.ContentType,
-		Size:        item.Size,
-		CreatedAt:   item.CreatedAt,
+		ID:           item.ID,
+		ShareID:      item.ShareID,
+		Kind:         string(item.Kind),
+		DeliveryMode: delivery,
+		Name:         item.Name,
+		ContentType:  item.ContentType,
+		Size:         item.Size,
+		SHA256:       item.SHA256,
+		CreatedAt:    item.CreatedAt,
 	}
 }
 
@@ -255,6 +263,10 @@ func AbortUpload(svc UploadAborter) http.HandlerFunc {
 
 func writeUploadError(w http.ResponseWriter, err error) {
 	switch {
+	case errors.Is(err, service.ErrFallbackDeadlineExceeded):
+		writeError(w, http.StatusGone, "fallback_deadline_exceeded", "the transfer fallback start deadline has elapsed")
+	case errors.Is(err, service.ErrFallbackUnavailable):
+		writeError(w, http.StatusConflict, "fallback_unavailable", "transfer is not eligible for fallback")
 	case errors.Is(err, uploads.ErrNotFound), errors.Is(err, sessions.ErrNotFound):
 		writeError(w, http.StatusNotFound, "not_found", "upload not found")
 	case errors.Is(err, sessions.ErrConflict):

@@ -32,6 +32,14 @@ const (
 	StatusExpired   Status = "EXPIRED"
 )
 
+// Route identifies the delivery path using a reservation.
+type Route string
+
+const (
+	RouteServer Route = "server"
+	RouteDirect Route = "direct"
+)
+
 // Valid reports whether s is a known lease status.
 func (s Status) Valid() bool {
 	switch s {
@@ -42,12 +50,14 @@ func (s Status) Valid() bool {
 	}
 }
 
-// Lease authorizes one logical download. Range requests and retries use the same
-// lease until it expires or is completed.
+// Lease reserves one logical delivery slot. Server downloads and direct
+// transfers share the same reservation record and quota accounting.
 type Lease struct {
 	ID           string
 	ShareID      string
 	ItemID       string
+	TransferID   string
+	Route        Route
 	CapabilityID string
 	Status       Status
 	CreatedAt    time.Time
@@ -63,8 +73,24 @@ func (l Lease) Active(now time.Time) bool {
 
 // Validate checks lease invariants.
 func (l Lease) Validate() error {
-	if l.ID == "" || l.ShareID == "" || l.ItemID == "" {
-		return fmt.Errorf("%w: id, share id, and item id are required", ErrInvalidLease)
+	if l.ID == "" || l.ShareID == "" {
+		return fmt.Errorf("%w: id and share id are required", ErrInvalidLease)
+	}
+	route := l.Route
+	if route == "" {
+		route = RouteServer
+	}
+	switch route {
+	case RouteServer:
+		if l.ItemID == "" && l.TransferID == "" {
+			return fmt.Errorf("%w: server route requires an item or transfer id", ErrInvalidLease)
+		}
+	case RouteDirect:
+		if l.ItemID != "" || l.TransferID == "" {
+			return fmt.Errorf("%w: direct route requires a transfer id and no item id", ErrInvalidLease)
+		}
+	default:
+		return fmt.Errorf("%w: unknown route %q", ErrInvalidLease, route)
 	}
 	if !l.Status.Valid() {
 		return fmt.Errorf("%w: unknown status %q", ErrInvalidLease, l.Status)
@@ -81,14 +107,16 @@ func (l Lease) Validate() error {
 	return nil
 }
 
-// Repository persists download leases.
+// Repository persists shared delivery reservations.
 type Repository interface {
 	Create(ctx context.Context, lease Lease) error
 	GetByID(ctx context.Context, id string) (Lease, error)
+	GetByTransferID(ctx context.Context, transferID string) (Lease, error)
 	CountActiveByShare(ctx context.Context, shareID string, now time.Time) (int, error)
 	Complete(ctx context.Context, id string, now time.Time) error
 	Release(ctx context.Context, id string, now time.Time) error
 	Expire(ctx context.Context, id string, now time.Time) error
+	TransferToServer(ctx context.Context, id string) error
 	DeleteByShare(ctx context.Context, shareID string) error
 	ListExpired(ctx context.Context, now time.Time, limit int) ([]Lease, error)
 }

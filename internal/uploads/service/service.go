@@ -13,6 +13,7 @@ import (
 	"time"
 
 	dbpkg "clyp.app/backend/internal/db"
+	"clyp.app/backend/internal/downloads"
 	"clyp.app/backend/internal/id"
 	"clyp.app/backend/internal/sessions"
 	"clyp.app/backend/internal/storage"
@@ -47,7 +48,9 @@ var (
 	// ErrUploadCompleted is returned when a completed upload is modified.
 	ErrUploadCompleted = errors.New("uploads: upload is already completed")
 	// ErrUploadAborted is returned when an aborted upload is used.
-	ErrUploadAborted = errors.New("uploads: upload was aborted")
+	ErrUploadAborted            = errors.New("uploads: upload was aborted")
+	ErrFallbackUnavailable      = errors.New("uploads: transfer fallback is unavailable")
+	ErrFallbackDeadlineExceeded = errors.New("uploads: transfer fallback start deadline exceeded")
 )
 
 // Repository is the persistence surface required by the upload service.
@@ -58,12 +61,13 @@ type Repository interface {
 
 // Limits contains the upload limits the service enforces.
 type Limits struct {
-	DefaultLifetime      time.Duration
-	MaxLifetime          time.Duration
-	MaxFileSize          int64
-	MaxShareSize         int64
-	MaxFilesPerShare     int
-	MaxConcurrentUploads int
+	DefaultLifetime       time.Duration
+	MaxLifetime           time.Duration
+	MaxFileSize           int64
+	MaxShareSize          int64
+	MaxFilesPerShare      int
+	MaxConcurrentUploads  int
+	FallbackStartLifetime time.Duration
 }
 
 // Service implements upload use cases.
@@ -183,6 +187,139 @@ func (s *Service) Create(ctx context.Context, shareID string, input CreateInput)
 	return upload, nil
 }
 
+// CreateFallback starts or returns the correlated resumable upload for a
+// hybrid transfer that has entered fallback state.
+func (s *Service) CreateFallback(ctx context.Context, shareID, transferID, ownerCapabilityID string, input CreateInput) (uploads.Upload, error) {
+	name := strings.TrimSpace(input.Name)
+	if name == "" {
+		return uploads.Upload{}, ErrInvalidName
+	}
+	if input.Size < 0 {
+		return uploads.Upload{}, ErrInvalidSize
+	}
+	if s.limits.MaxFileSize > 0 && input.Size > s.limits.MaxFileSize {
+		return uploads.Upload{}, ErrFileTooLarge
+	}
+	contentType := strings.TrimSpace(input.ContentType)
+	if contentType == "" {
+		contentType = "application/octet-stream"
+	}
+
+	now := s.now().UTC()
+	var existingID string
+	if err := s.repo.WithinTx(ctx, func(tx dbpkg.Repository) error {
+		transfer, err := tx.Transfers().LockSessionByID(ctx, transferID)
+		if err != nil {
+			if errors.Is(err, dbpkg.ErrTransferSessionNotFound) {
+				return ErrFallbackUnavailable
+			}
+			return err
+		}
+		if transfer.ShareID != shareID || transfer.OwnerCapabilityID != ownerCapabilityID ||
+			transfer.Route != "hybrid" || transfer.State != "fallback" ||
+			transfer.RecipientCapabilityID == "" || !now.Before(transfer.ExpiresAt) {
+			return ErrFallbackUnavailable
+		}
+		existingID = transfer.FallbackUploadID
+		return nil
+	}); err != nil {
+		return uploads.Upload{}, err
+	}
+	if existingID != "" {
+		existing, err := s.repo.Uploads().GetByID(ctx, existingID)
+		if err != nil {
+			return uploads.Upload{}, err
+		}
+		if existing.Status == uploads.StatusInProgress {
+			return existing, nil
+		}
+		if existing.Status == uploads.StatusCompleted {
+			return existing, nil
+		}
+		return uploads.Upload{}, uploads.ErrInvalidTransition
+	}
+
+	objectID, err := id.New("obj")
+	if err != nil {
+		return uploads.Upload{}, err
+	}
+	storageKey := shareID + "/" + objectID
+	handle, err := s.storage.BeginUpload(ctx, storageKey, storage.UploadOptions{
+		Size:        input.Size,
+		ContentType: contentType,
+	})
+	if err != nil {
+		return uploads.Upload{}, err
+	}
+	upload := uploads.Upload{
+		ID:          handle.ID,
+		ShareID:     shareID,
+		Name:        name,
+		ContentType: contentType,
+		Size:        input.Size,
+		Offset:      0,
+		StorageKey:  storageKey,
+		Status:      uploads.StatusInProgress,
+		CreatedAt:   now,
+		UpdatedAt:   now,
+	}
+
+	err = s.repo.WithinTx(ctx, func(tx dbpkg.Repository) error {
+		transfer, err := tx.Transfers().LockSessionByID(ctx, transferID)
+		if err != nil {
+			return err
+		}
+		if transfer.ShareID != shareID || transfer.OwnerCapabilityID != ownerCapabilityID ||
+			transfer.Route != "hybrid" || transfer.State != "fallback" ||
+			transfer.RecipientCapabilityID == "" || !now.Before(transfer.ExpiresAt) {
+			return ErrFallbackUnavailable
+		}
+		if transfer.FallbackUploadID != "" {
+			existingID = transfer.FallbackUploadID
+			return nil
+		}
+		if err := s.ensureFallbackStartDeadline(transfer.UpdatedAt, now); err != nil {
+			return err
+		}
+		reservation, err := tx.Downloads().GetByTransferID(ctx, transferID)
+		if err != nil {
+			if errors.Is(err, downloads.ErrNotFound) {
+				return ErrFallbackUnavailable
+			}
+			return err
+		}
+		if reservation.ShareID != shareID ||
+			reservation.CapabilityID != transfer.RecipientCapabilityID ||
+			reservation.Status != downloads.StatusActive ||
+			reservation.Route != downloads.RouteDirect {
+			return ErrFallbackUnavailable
+		}
+		if err := tx.Downloads().TransferToServer(ctx, reservation.ID); err != nil {
+			return err
+		}
+		if err := s.reserve(ctx, tx, upload, now); err != nil {
+			return err
+		}
+		transfer.FallbackUploadID = upload.ID
+		transfer.UpdatedAt = now
+		return tx.Transfers().UpdateSession(ctx, transfer)
+	})
+	if err != nil {
+		abortErr := s.storage.AbortUpload(ctx, handle)
+		if abortErr != nil {
+			return uploads.Upload{}, errors.Join(err, fmt.Errorf("uploads: abort fallback storage after transaction failure: %w", abortErr))
+		}
+		return uploads.Upload{}, err
+	}
+	if existingID != "" {
+		if abortErr := s.storage.AbortUpload(ctx, handle); abortErr != nil {
+			return uploads.Upload{}, fmt.Errorf("uploads: abort redundant fallback upload: %w", abortErr)
+		}
+		return s.repo.Uploads().GetByID(ctx, existingID)
+	}
+	return upload, nil
+}
+
 // CreateText adds an inline text item to a share. Inline text is admitted like
 // any other content: it draws on the share's file count and size quota, and it
 // activates a pending share on its first item, so a text-only share becomes
@@ -298,7 +435,7 @@ func (s *Service) usage(ctx context.Context, repo dbpkg.Repository, shareID stri
 		return contentUsage{}, err
 	}
 	for _, item := range items {
-		if item.Kind != sessions.ItemKindText {
+		if item.Kind != sessions.ItemKindText && item.Delivery != sessions.DeliveryDirect {
 			continue
 		}
 		usage.files++
@@ -555,7 +692,35 @@ func (s *Service) Abort(ctx context.Context, id string) (uploads.Upload, error) 
 	}
 
 	now := s.now().UTC()
-	if err := s.repo.Uploads().Abort(ctx, upload.ID, now); err != nil {
+	err = s.repo.WithinTx(ctx, func(tx dbpkg.Repository) error {
+		if err := tx.Uploads().Abort(ctx, upload.ID, now); err != nil {
+			return err
+		}
+		transfers, err := tx.Transfers().ListUnexpiredSessions(ctx, now)
+		if err != nil {
+			return err
+		}
+		for _, transfer := range transfers {
+			if transfer.FallbackUploadID == upload.ID {
+				if reservation, err := tx.Downloads().GetByTransferID(ctx, transfer.ID); err == nil &&
+					reservation.Status == downloads.StatusActive {
+					if err := tx.Downloads().Release(ctx, reservation.ID, now); err != nil {
+						return err
+					}
+				}
+				if transfer.State == "fallback" {
+					transfer.State = "failed"
+					transfer.UpdatedAt = now
+				}
+				if err := tx.Transfers().UpdateSession(ctx, transfer); err != nil {
+					return err
+				}
+				break
+			}
+		}
+		return nil
+	})
+	if err != nil {
 		if errors.Is(err, uploads.ErrInvalidTransition) {
 			latest, getErr := s.repo.Uploads().GetByID(ctx, id)
 			if getErr == nil && latest.Status == uploads.StatusCompleted {
@@ -629,6 +794,20 @@ func (s *Service) objectFinalized(ctx context.Context, upload uploads.Upload) er
 	}
 	if info.Size != upload.Size {
 		return fmt.Errorf("%w: stored object size %d does not match declared size %d", ErrUploadIncomplete, info.Size, upload.Size)
+	}
+	return nil
+}
+
+func (s *Service) ensureFallbackStartDeadline(fallbackAt, now time.Time) error {
+	deadline := s.limits.FallbackStartLifetime
+	if deadline <= 0 {
+		deadline = 2 * time.Minute
+	}
+	if now.Before(fallbackAt) {
+		return ErrFallbackUnavailable
+	}
+	if now.Sub(fallbackAt) > deadline {
+		return ErrFallbackDeadlineExceeded
 	}
 	return nil
 }

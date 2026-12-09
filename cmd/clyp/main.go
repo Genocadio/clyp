@@ -4,6 +4,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
@@ -25,8 +26,11 @@ import (
 	"clyp.app/backend/internal/http/routes"
 	"clyp.app/backend/internal/metrics"
 	"clyp.app/backend/internal/shares"
+	"clyp.app/backend/internal/signaling"
 	"clyp.app/backend/internal/storage"
 	storagefactory "clyp.app/backend/internal/storage/factory"
+	transferservice "clyp.app/backend/internal/transfers"
+	"clyp.app/backend/internal/turn"
 	uploadservice "clyp.app/backend/internal/uploads/service"
 )
 
@@ -73,12 +77,13 @@ func run() error {
 	}, nil, shares.WithObjectStorage(objectStorage))
 
 	uploadService := uploadservice.NewService(store, objectStorage, uploadservice.Limits{
-		DefaultLifetime:      cfg.Limits.DefaultShareLifetime,
-		MaxLifetime:          cfg.Limits.MaxShareLifetime,
-		MaxFileSize:          cfg.Limits.MaxFileSize,
-		MaxShareSize:         cfg.Limits.MaxShareSize,
-		MaxFilesPerShare:     cfg.Limits.MaxFilesPerShare,
-		MaxConcurrentUploads: cfg.Limits.MaxConcurrentUploads,
+		DefaultLifetime:       cfg.Limits.DefaultShareLifetime,
+		MaxLifetime:           cfg.Limits.MaxShareLifetime,
+		MaxFileSize:           cfg.Limits.MaxFileSize,
+		MaxShareSize:          cfg.Limits.MaxShareSize,
+		MaxFilesPerShare:      cfg.Limits.MaxFilesPerShare,
+		MaxConcurrentUploads:  cfg.Limits.MaxConcurrentUploads,
+		FallbackStartLifetime: cfg.Limits.FallbackStartLifetime,
 	}, nil)
 
 	codeManager, err := access.NewCodeManager(cfg.Limits.CodeLength, cfg.Security.CodeKeyVersion, cfg.Security.CodeKeys)
@@ -111,6 +116,63 @@ func run() error {
 		MaxConcurrent: cfg.Limits.MaxConcurrentDownloads,
 		LeaseLifetime: cfg.Limits.DownloadLeaseLifetime,
 	}, nil)
+	signalHub := signaling.NewHubWithLimits(nil, signaling.Limits{
+		SessionLifetime: cfg.Limits.TransferSessionLifetime,
+		TicketLifetime:  cfg.Limits.TransferTicketLifetime,
+	})
+	if cfg.Mode == config.ModeCloud {
+		brokerCtx, cancelBroker := context.WithTimeout(context.Background(), 15*time.Second)
+		broker, err := signaling.NewPostgresBroker(brokerCtx, cfg.Store.DatabaseURL)
+		cancelBroker()
+		if err != nil {
+			return err
+		}
+		defer func() {
+			if err := broker.Close(); err != nil {
+				logger.Error("close signaling broker", "error", err)
+			}
+		}()
+		if err := signalHub.SetBroker(broker); err != nil {
+			return err
+		}
+	}
+	transferService := transferservice.NewService(store, transferservice.Limits{
+		MaxFileSize:      cfg.Limits.MaxFileSize,
+		MaxShareSize:     cfg.Limits.MaxShareSize,
+		MaxFilesPerShare: cfg.Limits.MaxFilesPerShare,
+	}, nil, downloadService)
+	signalHub.SetSessionPersister(transferService.SaveSession)
+	signalHub.SetTicketStore(
+		transferService.PersistTicket,
+		func(ctx context.Context, transferID string, hash [32]byte, now time.Time) (string, string, string, string, string, [32]byte, error) {
+			capabilityID, shareID, role, kind, permission, tokenHash, err := transferService.ConsumeTicket(ctx, transferID, hash, now)
+			if err != nil {
+				if errors.Is(err, transferservice.ErrTicketNotFound) ||
+					errors.Is(err, transferservice.ErrTicketExpired) ||
+					errors.Is(err, shares.ErrUnauthenticated) {
+					return "", "", "", "", "", [32]byte{}, signaling.ErrUnauthenticated
+				}
+				return "", "", "", "", "", [32]byte{}, err
+			}
+			return capabilityID, shareID, role, kind, permission, tokenHash, nil
+		},
+	)
+	restoreCtx, cancelRestore := context.WithTimeout(context.Background(), 15*time.Second)
+	restoredTransfers, err := transferService.LoadSessions(restoreCtx)
+	cancelRestore()
+	if err != nil {
+		return fmt.Errorf("restore transfer sessions: %w", err)
+	}
+	if err := signalHub.RestoreSessions(restoredTransfers); err != nil {
+		return fmt.Errorf("restore signaling hub: %w", err)
+	}
+	turnIssuer := turn.NewIssuer(turn.Config{
+		STUNURLs:           cfg.TURN.STUNURLs,
+		TURNURLs:           cfg.TURN.TURNURLs,
+		SharedSecret:       cfg.TURN.SharedSecret,
+		CredentialLifetime: cfg.TURN.CredentialLifetime,
+	}, nil)
+	transferHandlers := handlers.NewTransferHandlers(signalHub, shareService, transferService, turnIssuer, downloadService, uploadService)
 
 	metricRegistry := metrics.New()
 	handler := routes.New(routes.Deps{
@@ -164,6 +226,22 @@ func run() error {
 		GetDownload:      handlers.GetDownload(downloadService),
 		CompleteDownload: handlers.CompleteDownload(downloadService),
 		ReleaseDownload:  handlers.ReleaseDownload(downloadService),
+
+		CreateTransfer:              transferHandlers.Create,
+		CreateTransferThrottle:      throttle.PerIP("transfers.create", perMinute(cfg.RateLimits.TransferCreatesPerMinute)),
+		StartFallbackUpload:         transferHandlers.StartFallback,
+		SenderTransferTicket:        transferHandlers.SenderTicket,
+		SenderICECredentials:        transferHandlers.ICECredentials,
+		ListRecipientJoinRequests:   transferHandlers.ListRecipientJoinRequests,
+		ApproveRecipientJoin:        transferHandlers.ApproveRecipientJoin,
+		RejectRecipientJoin:         transferHandlers.RejectRecipientJoin,
+		RequestRecipientJoin:        transferHandlers.RequestRecipientJoin,
+		RequestTransferJoinThrottle: throttle.PerIP("transfers.join", perMinute(cfg.RateLimits.TransferJoinsPerMinute)),
+		RecipientTransferTicket:     transferHandlers.RecipientTicket,
+		RecipientICECredentials:     transferHandlers.ICECredentials,
+		CompleteTransfer:            transferHandlers.Complete,
+		CancelTransfer:              transferHandlers.Cancel,
+		SignalTransfer:              transferHandlers.Signal,
 	})
 
 	server := &http.Server{

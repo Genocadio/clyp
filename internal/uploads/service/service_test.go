@@ -9,11 +9,15 @@ import (
 	"testing"
 	"time"
 
+	"clyp.app/backend/internal/capabilities"
 	sqlitedb "clyp.app/backend/internal/db/sqlite"
+	"clyp.app/backend/internal/downloads"
+	downloadservice "clyp.app/backend/internal/downloads/service"
 	"clyp.app/backend/internal/sessions"
 	"clyp.app/backend/internal/shares"
 	"clyp.app/backend/internal/storage"
 	"clyp.app/backend/internal/storage/filesystem"
+	transferservice "clyp.app/backend/internal/transfers"
 	"clyp.app/backend/internal/uploads"
 	"clyp.app/backend/internal/uploads/service"
 )
@@ -91,6 +95,117 @@ func (f *fixture) write(t *testing.T, uploadID string, offset int64, content str
 		t.Fatalf("WriteChunk() error = %v", err)
 	}
 	return updated
+}
+
+func TestCreateFallbackReusesOneUploadAndMovesReservation(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	share := f.createShare(t, time.Hour)
+	expectedVersion := share.Share.Version
+	if err := share.Share.BeginUploading(f.now); err != nil {
+		t.Fatalf("BeginUploading() error = %v", err)
+	}
+	if err := share.Share.Activate(f.now, time.Hour, 24*time.Hour); err != nil {
+		t.Fatalf("Activate() error = %v", err)
+	}
+	if err := f.store.Shares().Update(ctx, share.Share, expectedVersion); err != nil {
+		t.Fatalf("Shares().Update() error = %v", err)
+	}
+
+	owner, err := capabilities.Issue(
+		share.Share.ID, capabilities.KindManagement,
+		[]capabilities.Permission{capabilities.PermissionInvite},
+		f.now.Add(-time.Minute), *share.Share.ExpiresAt, nil,
+	)
+	if err != nil {
+		t.Fatalf("Issue(owner) error = %v", err)
+	}
+	recipient, err := capabilities.Issue(
+		share.Share.ID, capabilities.KindRecipient,
+		[]capabilities.Permission{capabilities.PermissionDownload},
+		f.now.Add(-time.Minute), *share.Share.ExpiresAt, nil,
+	)
+	if err != nil {
+		t.Fatalf("Issue(recipient) error = %v", err)
+	}
+	if err := f.store.Capabilities().Create(ctx, owner.Capability); err != nil {
+		t.Fatalf("Create(owner) error = %v", err)
+	}
+	if err := f.store.Capabilities().Create(ctx, recipient.Capability); err != nil {
+		t.Fatalf("Create(recipient) error = %v", err)
+	}
+
+	session, err := transferservice.NewSession(
+		share.Share.ID, transferservice.RouteHybrid, f.now, f.now.Add(5*time.Minute),
+		sessions.FileMetadata{
+			Name: "fallback.bin", ContentType: "application/octet-stream", Size: 5,
+			SHA256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		},
+	)
+	if err != nil {
+		t.Fatalf("NewSession() error = %v", err)
+	}
+	session.OwnerCapabilityID = owner.Capability.ID
+	session.RecipientCapabilityID = recipient.Capability.ID
+	session.State = transferservice.StateFallback
+	session.UpdatedAt = f.now
+
+	reservations := downloadservice.NewService(f.store, f.storage, downloadservice.Limits{
+		MaxConcurrent: 5,
+		LeaseLifetime: time.Minute,
+	}, func() time.Time { return f.now })
+	transferService := transferservice.NewService(
+		f.store, transferservice.Limits{}, func() time.Time { return f.now }, reservations,
+	)
+	if err := transferService.CreateSession(ctx, session); err != nil {
+		t.Fatalf("CreateSession() error = %v", err)
+	}
+	if _, created, err := reservations.ReserveDirect(
+		ctx, share.Share.ID, session.ID, recipient.Capability.ID, session.ExpiresAt,
+	); err != nil || !created {
+		t.Fatalf("ReserveDirect() created=%v error=%v", created, err)
+	}
+
+	originalNow := f.now
+	f.now = originalNow.Add(3 * time.Minute)
+	if _, err := f.uploads.CreateFallback(ctx, share.Share.ID, session.ID, owner.Capability.ID, service.CreateInput{
+		Name: "fallback.bin", Size: 5, ContentType: "application/octet-stream",
+	}); !errors.Is(err, service.ErrFallbackDeadlineExceeded) {
+		t.Fatalf("CreateFallback(after fallback deadline) error = %v, want ErrFallbackDeadlineExceeded", err)
+	}
+	f.now = originalNow
+
+	first, err := f.uploads.CreateFallback(ctx, share.Share.ID, session.ID, owner.Capability.ID, service.CreateInput{
+		Name: "fallback.bin", Size: 5, ContentType: "application/octet-stream",
+	})
+	if err != nil {
+		t.Fatalf("CreateFallback() error = %v", err)
+	}
+	second, err := f.uploads.CreateFallback(ctx, share.Share.ID, session.ID, owner.Capability.ID, service.CreateInput{
+		Name: "fallback.bin", Size: 5, ContentType: "application/octet-stream",
+	})
+	if err != nil {
+		t.Fatalf("CreateFallback(retry) error = %v", err)
+	}
+	if first.ID != second.ID {
+		t.Fatalf("fallback upload retry ID = %q, want %q", second.ID, first.ID)
+	}
+
+	reservation, err := f.store.Downloads().GetByTransferID(ctx, session.ID)
+	if err != nil {
+		t.Fatalf("GetByTransferID() error = %v", err)
+	}
+	if reservation.Route != downloads.RouteServer || reservation.Status != downloads.StatusActive ||
+		reservation.TransferID != session.ID {
+		t.Fatalf("fallback reservation = %+v", reservation)
+	}
+	persisted, err := f.store.Transfers().GetSessionByID(ctx, session.ID)
+	if err != nil {
+		t.Fatalf("GetSessionByID() error = %v", err)
+	}
+	if persisted.FallbackUploadID != first.ID {
+		t.Fatalf("FallbackUploadID = %q, want %q", persisted.FallbackUploadID, first.ID)
+	}
 }
 
 func TestCreateUpload(t *testing.T) {

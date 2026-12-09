@@ -100,6 +100,57 @@ func TestAuthenticateRejectsNonManagementAndRevoked(t *testing.T) {
 	}
 }
 
+func TestValidateCapabilityHashChecksCapabilityAndShareState(t *testing.T) {
+	now := time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)
+	service, store := newService(t, now)
+	ctx := context.Background()
+
+	result, err := service.Create(ctx, shares.CreateInput{})
+	if err != nil {
+		t.Fatalf("Create() error = %v", err)
+	}
+	activate(t, ctx, store, result.Share.ID, now)
+	capability, err := store.Capabilities().GetByTokenHash(ctx, capabilities.HashToken(result.ManagementToken))
+	if err != nil {
+		t.Fatalf("GetByTokenHash() error = %v", err)
+	}
+	tokenHash := capabilities.HashToken(result.ManagementToken)
+	validate := func(capabilityID, shareID string, hash [32]byte, kind capabilities.Kind, permission capabilities.Permission) error {
+		return service.ValidateCapabilityHash(ctx, capabilityID, shareID, hash, kind, permission)
+	}
+
+	if err := validate(capability.ID, result.Share.ID, tokenHash, capabilities.KindManagement, capabilities.PermissionInvite); err != nil {
+		t.Fatalf("ValidateCapabilityHash(valid) error = %v", err)
+	}
+	for _, test := range []struct {
+		name         string
+		capabilityID string
+		shareID      string
+		hash         [32]byte
+		kind         capabilities.Kind
+		permission   capabilities.Permission
+	}{
+		{name: "wrong capability", capabilityID: "cap_other", shareID: result.Share.ID, hash: tokenHash, kind: capabilities.KindManagement, permission: capabilities.PermissionInvite},
+		{name: "wrong share", capabilityID: capability.ID, shareID: "shr_other", hash: tokenHash, kind: capabilities.KindManagement, permission: capabilities.PermissionInvite},
+		{name: "wrong token hash", capabilityID: capability.ID, shareID: result.Share.ID, hash: capabilities.HashToken("clyp_wrong"), kind: capabilities.KindManagement, permission: capabilities.PermissionInvite},
+		{name: "wrong kind", capabilityID: capability.ID, shareID: result.Share.ID, hash: tokenHash, kind: capabilities.KindRecipient, permission: capabilities.PermissionInvite},
+		{name: "wrong permission", capabilityID: capability.ID, shareID: result.Share.ID, hash: tokenHash, kind: capabilities.KindManagement, permission: capabilities.PermissionDownload},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if err := validate(test.capabilityID, test.shareID, test.hash, test.kind, test.permission); !errors.Is(err, shares.ErrUnauthenticated) {
+				t.Fatalf("ValidateCapabilityHash() error = %v, want ErrUnauthenticated", err)
+			}
+		})
+	}
+
+	if _, err := service.Close(ctx, result.Share.ID); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+	if err := validate(capability.ID, result.Share.ID, tokenHash, capabilities.KindManagement, capabilities.PermissionInvite); !errors.Is(err, shares.ErrContentUnavailable) {
+		t.Fatalf("ValidateCapabilityHash(closed share) error = %v, want ErrContentUnavailable", err)
+	}
+}
+
 func TestCloseShare(t *testing.T) {
 	now := time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)
 	service, store := newService(t, now)

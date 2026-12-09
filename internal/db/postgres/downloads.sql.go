@@ -11,65 +11,67 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
-const completeDownloadLease = `-- name: CompleteDownloadLease :execrows
-UPDATE download_leases
+const completeDeliveryReservation = `-- name: CompleteDeliveryReservation :execrows
+UPDATE delivery_reservations
 SET status = 'COMPLETED',
     completed_at = $1
 WHERE id = $2
   AND status = 'ACTIVE'
 `
 
-type CompleteDownloadLeaseParams struct {
+type CompleteDeliveryReservationParams struct {
 	CompletedAt pgtype.Timestamptz
 	ID          string
 }
 
-func (q *Queries) CompleteDownloadLease(ctx context.Context, arg CompleteDownloadLeaseParams) (int64, error) {
-	result, err := q.db.Exec(ctx, completeDownloadLease, arg.CompletedAt, arg.ID)
+func (q *Queries) CompleteDeliveryReservation(ctx context.Context, arg CompleteDeliveryReservationParams) (int64, error) {
+	result, err := q.db.Exec(ctx, completeDeliveryReservation, arg.CompletedAt, arg.ID)
 	if err != nil {
 		return 0, err
 	}
 	return result.RowsAffected(), nil
 }
 
-const countActiveDownloadLeases = `-- name: CountActiveDownloadLeases :one
+const countActiveDeliveryReservations = `-- name: CountActiveDeliveryReservations :one
 SELECT COUNT(*)
-FROM download_leases
+FROM delivery_reservations
 WHERE share_id = $1
   AND status = 'ACTIVE'
   AND expires_at > $2
 `
 
-type CountActiveDownloadLeasesParams struct {
+type CountActiveDeliveryReservationsParams struct {
 	ShareID string
 	Now     pgtype.Timestamptz
 }
 
-func (q *Queries) CountActiveDownloadLeases(ctx context.Context, arg CountActiveDownloadLeasesParams) (int64, error) {
-	row := q.db.QueryRow(ctx, countActiveDownloadLeases, arg.ShareID, arg.Now)
+func (q *Queries) CountActiveDeliveryReservations(ctx context.Context, arg CountActiveDeliveryReservationsParams) (int64, error) {
+	row := q.db.QueryRow(ctx, countActiveDeliveryReservations, arg.ShareID, arg.Now)
 	var count int64
 	err := row.Scan(&count)
 	return count, err
 }
 
-const createDownloadLease = `-- name: CreateDownloadLease :exec
-INSERT INTO download_leases (
+const createDirectDeliveryReservation = `-- name: CreateDirectDeliveryReservation :exec
+INSERT INTO delivery_reservations (
     id,
     share_id,
     item_id,
+    transfer_id,
+    route,
     capability_id,
     status,
     created_at,
     expires_at,
     completed_at,
     released_at
-) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+) VALUES ($1, $2, NULL, $3, 'direct', $4, $5, $6, $7, $8, $9)
 `
 
-type CreateDownloadLeaseParams struct {
+type CreateDirectDeliveryReservationParams struct {
 	ID           string
 	ShareID      string
-	ItemID       string
+	TransferID   pgtype.Text
 	CapabilityID string
 	Status       string
 	CreatedAt    pgtype.Timestamptz
@@ -78,8 +80,94 @@ type CreateDownloadLeaseParams struct {
 	ReleasedAt   pgtype.Timestamptz
 }
 
-func (q *Queries) CreateDownloadLease(ctx context.Context, arg CreateDownloadLeaseParams) error {
-	_, err := q.db.Exec(ctx, createDownloadLease,
+func (q *Queries) CreateDirectDeliveryReservation(ctx context.Context, arg CreateDirectDeliveryReservationParams) error {
+	_, err := q.db.Exec(ctx, createDirectDeliveryReservation,
+		arg.ID,
+		arg.ShareID,
+		arg.TransferID,
+		arg.CapabilityID,
+		arg.Status,
+		arg.CreatedAt,
+		arg.ExpiresAt,
+		arg.CompletedAt,
+		arg.ReleasedAt,
+	)
+	return err
+}
+
+const createFallbackDeliveryReservation = `-- name: CreateFallbackDeliveryReservation :exec
+INSERT INTO delivery_reservations (
+    id,
+    share_id,
+    item_id,
+    transfer_id,
+    route,
+    capability_id,
+    status,
+    created_at,
+    expires_at,
+    completed_at,
+    released_at
+) VALUES ($1, $2, NULL, $3, 'server', $4, $5, $6, $7, $8, $9)
+`
+
+type CreateFallbackDeliveryReservationParams struct {
+	ID           string
+	ShareID      string
+	TransferID   pgtype.Text
+	CapabilityID string
+	Status       string
+	CreatedAt    pgtype.Timestamptz
+	ExpiresAt    pgtype.Timestamptz
+	CompletedAt  pgtype.Timestamptz
+	ReleasedAt   pgtype.Timestamptz
+}
+
+func (q *Queries) CreateFallbackDeliveryReservation(ctx context.Context, arg CreateFallbackDeliveryReservationParams) error {
+	_, err := q.db.Exec(ctx, createFallbackDeliveryReservation,
+		arg.ID,
+		arg.ShareID,
+		arg.TransferID,
+		arg.CapabilityID,
+		arg.Status,
+		arg.CreatedAt,
+		arg.ExpiresAt,
+		arg.CompletedAt,
+		arg.ReleasedAt,
+	)
+	return err
+}
+
+const createServerDeliveryReservation = `-- name: CreateServerDeliveryReservation :exec
+INSERT INTO delivery_reservations (
+    id,
+    share_id,
+    item_id,
+    transfer_id,
+    route,
+    capability_id,
+    status,
+    created_at,
+    expires_at,
+    completed_at,
+    released_at
+) VALUES ($1, $2, $3, NULL, 'server', $4, $5, $6, $7, $8, $9)
+`
+
+type CreateServerDeliveryReservationParams struct {
+	ID           string
+	ShareID      string
+	ItemID       pgtype.Text
+	CapabilityID string
+	Status       string
+	CreatedAt    pgtype.Timestamptz
+	ExpiresAt    pgtype.Timestamptz
+	CompletedAt  pgtype.Timestamptz
+	ReleasedAt   pgtype.Timestamptz
+}
+
+func (q *Queries) CreateServerDeliveryReservation(ctx context.Context, arg CreateServerDeliveryReservationParams) error {
+	_, err := q.db.Exec(ctx, createServerDeliveryReservation,
 		arg.ID,
 		arg.ShareID,
 		arg.ItemID,
@@ -93,44 +181,62 @@ func (q *Queries) CreateDownloadLease(ctx context.Context, arg CreateDownloadLea
 	return err
 }
 
-const deleteDownloadLeasesByShare = `-- name: DeleteDownloadLeasesByShare :exec
-DELETE FROM download_leases
+const deleteDeliveryReservationsByShare = `-- name: DeleteDeliveryReservationsByShare :exec
+DELETE FROM delivery_reservations
 WHERE share_id = $1
 `
 
-func (q *Queries) DeleteDownloadLeasesByShare(ctx context.Context, shareID string) error {
-	_, err := q.db.Exec(ctx, deleteDownloadLeasesByShare, shareID)
+func (q *Queries) DeleteDeliveryReservationsByShare(ctx context.Context, shareID string) error {
+	_, err := q.db.Exec(ctx, deleteDeliveryReservationsByShare, shareID)
 	return err
 }
 
-const expireDownloadLease = `-- name: ExpireDownloadLease :execrows
-UPDATE download_leases
+const expireDeliveryReservation = `-- name: ExpireDeliveryReservation :execrows
+UPDATE delivery_reservations
 SET status = 'EXPIRED'
 WHERE id = $1
   AND status = 'ACTIVE'
 `
 
-func (q *Queries) ExpireDownloadLease(ctx context.Context, id string) (int64, error) {
-	result, err := q.db.Exec(ctx, expireDownloadLease, id)
+func (q *Queries) ExpireDeliveryReservation(ctx context.Context, id string) (int64, error) {
+	result, err := q.db.Exec(ctx, expireDeliveryReservation, id)
 	if err != nil {
 		return 0, err
 	}
 	return result.RowsAffected(), nil
 }
 
-const getDownloadLease = `-- name: GetDownloadLease :one
-SELECT id, share_id, item_id, capability_id, status, created_at, expires_at, completed_at, released_at
-FROM download_leases
+const getDeliveryReservation = `-- name: GetDeliveryReservation :one
+SELECT id, share_id, COALESCE(item_id, '') AS item_id,
+       COALESCE(transfer_id, '') AS transfer_id, route, capability_id,
+       status, created_at, expires_at, completed_at, released_at
+FROM delivery_reservations
 WHERE id = $1
 `
 
-func (q *Queries) GetDownloadLease(ctx context.Context, id string) (DownloadLease, error) {
-	row := q.db.QueryRow(ctx, getDownloadLease, id)
-	var i DownloadLease
+type GetDeliveryReservationRow struct {
+	ID           string
+	ShareID      string
+	ItemID       string
+	TransferID   string
+	Route        string
+	CapabilityID string
+	Status       string
+	CreatedAt    pgtype.Timestamptz
+	ExpiresAt    pgtype.Timestamptz
+	CompletedAt  pgtype.Timestamptz
+	ReleasedAt   pgtype.Timestamptz
+}
+
+func (q *Queries) GetDeliveryReservation(ctx context.Context, id string) (GetDeliveryReservationRow, error) {
+	row := q.db.QueryRow(ctx, getDeliveryReservation, id)
+	var i GetDeliveryReservationRow
 	err := row.Scan(
 		&i.ID,
 		&i.ShareID,
 		&i.ItemID,
+		&i.TransferID,
+		&i.Route,
 		&i.CapabilityID,
 		&i.Status,
 		&i.CreatedAt,
@@ -141,33 +247,92 @@ func (q *Queries) GetDownloadLease(ctx context.Context, id string) (DownloadLeas
 	return i, err
 }
 
-const listExpiredDownloadLeases = `-- name: ListExpiredDownloadLeases :many
-SELECT id, share_id, item_id, capability_id, status, created_at, expires_at, completed_at, released_at
-FROM download_leases
+const getDeliveryReservationByTransfer = `-- name: GetDeliveryReservationByTransfer :one
+SELECT id, share_id, COALESCE(item_id, '') AS item_id,
+       COALESCE(transfer_id, '') AS transfer_id, route, capability_id,
+       status, created_at, expires_at, completed_at, released_at
+FROM delivery_reservations
+WHERE COALESCE(transfer_id, '') = $1
+`
+
+type GetDeliveryReservationByTransferRow struct {
+	ID           string
+	ShareID      string
+	ItemID       string
+	TransferID   string
+	Route        string
+	CapabilityID string
+	Status       string
+	CreatedAt    pgtype.Timestamptz
+	ExpiresAt    pgtype.Timestamptz
+	CompletedAt  pgtype.Timestamptz
+	ReleasedAt   pgtype.Timestamptz
+}
+
+func (q *Queries) GetDeliveryReservationByTransfer(ctx context.Context, transferID pgtype.Text) (GetDeliveryReservationByTransferRow, error) {
+	row := q.db.QueryRow(ctx, getDeliveryReservationByTransfer, transferID)
+	var i GetDeliveryReservationByTransferRow
+	err := row.Scan(
+		&i.ID,
+		&i.ShareID,
+		&i.ItemID,
+		&i.TransferID,
+		&i.Route,
+		&i.CapabilityID,
+		&i.Status,
+		&i.CreatedAt,
+		&i.ExpiresAt,
+		&i.CompletedAt,
+		&i.ReleasedAt,
+	)
+	return i, err
+}
+
+const listExpiredDeliveryReservations = `-- name: ListExpiredDeliveryReservations :many
+SELECT id, share_id, COALESCE(item_id, '') AS item_id,
+       COALESCE(transfer_id, '') AS transfer_id, route, capability_id,
+       status, created_at, expires_at, completed_at, released_at
+FROM delivery_reservations
 WHERE status = 'ACTIVE'
   AND expires_at <= $1
 ORDER BY expires_at ASC
 LIMIT $2
 `
 
-type ListExpiredDownloadLeasesParams struct {
+type ListExpiredDeliveryReservationsParams struct {
 	ExpiresAt pgtype.Timestamptz
 	RowLimit  int32
 }
 
-func (q *Queries) ListExpiredDownloadLeases(ctx context.Context, arg ListExpiredDownloadLeasesParams) ([]DownloadLease, error) {
-	rows, err := q.db.Query(ctx, listExpiredDownloadLeases, arg.ExpiresAt, arg.RowLimit)
+type ListExpiredDeliveryReservationsRow struct {
+	ID           string
+	ShareID      string
+	ItemID       string
+	TransferID   string
+	Route        string
+	CapabilityID string
+	Status       string
+	CreatedAt    pgtype.Timestamptz
+	ExpiresAt    pgtype.Timestamptz
+	CompletedAt  pgtype.Timestamptz
+	ReleasedAt   pgtype.Timestamptz
+}
+
+func (q *Queries) ListExpiredDeliveryReservations(ctx context.Context, arg ListExpiredDeliveryReservationsParams) ([]ListExpiredDeliveryReservationsRow, error) {
+	rows, err := q.db.Query(ctx, listExpiredDeliveryReservations, arg.ExpiresAt, arg.RowLimit)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	items := []DownloadLease{}
+	items := []ListExpiredDeliveryReservationsRow{}
 	for rows.Next() {
-		var i DownloadLease
+		var i ListExpiredDeliveryReservationsRow
 		if err := rows.Scan(
 			&i.ID,
 			&i.ShareID,
 			&i.ItemID,
+			&i.TransferID,
+			&i.Route,
 			&i.CapabilityID,
 			&i.Status,
 			&i.CreatedAt,
@@ -185,21 +350,37 @@ func (q *Queries) ListExpiredDownloadLeases(ctx context.Context, arg ListExpired
 	return items, nil
 }
 
-const releaseDownloadLease = `-- name: ReleaseDownloadLease :execrows
-UPDATE download_leases
+const releaseDeliveryReservation = `-- name: ReleaseDeliveryReservation :execrows
+UPDATE delivery_reservations
 SET status = 'RELEASED',
     released_at = $1
 WHERE id = $2
   AND status = 'ACTIVE'
 `
 
-type ReleaseDownloadLeaseParams struct {
+type ReleaseDeliveryReservationParams struct {
 	ReleasedAt pgtype.Timestamptz
 	ID         string
 }
 
-func (q *Queries) ReleaseDownloadLease(ctx context.Context, arg ReleaseDownloadLeaseParams) (int64, error) {
-	result, err := q.db.Exec(ctx, releaseDownloadLease, arg.ReleasedAt, arg.ID)
+func (q *Queries) ReleaseDeliveryReservation(ctx context.Context, arg ReleaseDeliveryReservationParams) (int64, error) {
+	result, err := q.db.Exec(ctx, releaseDeliveryReservation, arg.ReleasedAt, arg.ID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const setDeliveryReservationServerRoute = `-- name: SetDeliveryReservationServerRoute :execrows
+UPDATE delivery_reservations
+SET route = 'server'
+WHERE id = $1
+  AND route = 'direct'
+  AND status = 'ACTIVE'
+`
+
+func (q *Queries) SetDeliveryReservationServerRoute(ctx context.Context, id string) (int64, error) {
+	result, err := q.db.Exec(ctx, setDeliveryReservationServerRoute, id)
 	if err != nil {
 		return 0, err
 	}

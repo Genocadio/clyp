@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sort"
 
 	"github.com/jackc/pgx/v5"
 
@@ -19,6 +20,26 @@ var _ sessions.ItemRepository = itemRepository{}
 func (r itemRepository) Create(ctx context.Context, item sessions.Item) error {
 	if err := item.Validate(); err != nil {
 		return err
+	}
+	if item.Delivery == sessions.DeliveryDirect {
+		err := r.store.queries.CreateDirectItem(ctx, CreateDirectItemParams{
+			ID:                    item.ID,
+			ShareID:               item.ShareID,
+			TransferID:            item.TransferID,
+			Name:                  item.Name,
+			ContentType:           item.ContentType,
+			Size:                  item.Size,
+			Sha256:                item.SHA256,
+			RecipientCapabilityID: item.RecipientCapabilityID,
+			CreatedAt:             timestamp(item.CreatedAt),
+		})
+		if err != nil {
+			if isUniqueViolation(err) {
+				return sessions.ErrItemConflict
+			}
+			return fmt.Errorf("postgresdb: create direct item: %w", err)
+		}
+		return nil
 	}
 
 	err := r.store.queries.CreateItem(ctx, CreateItemParams{
@@ -45,11 +66,29 @@ func (r itemRepository) GetByID(ctx context.Context, id string) (sessions.Item, 
 	row, err := r.store.queries.GetItem(ctx, id)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return sessions.Item{}, sessions.ErrItemNotFound
+			directRow, directErr := r.store.queries.GetDirectItem(ctx, id)
+			if errors.Is(directErr, pgx.ErrNoRows) {
+				return sessions.Item{}, sessions.ErrItemNotFound
+			}
+			if directErr != nil {
+				return sessions.Item{}, fmt.Errorf("postgresdb: get direct item: %w", directErr)
+			}
+			return directItemFromRow(directRow)
 		}
 		return sessions.Item{}, fmt.Errorf("postgresdb: get item: %w", err)
 	}
 	return itemFromRow(row)
+}
+
+func (r itemRepository) GetByTransferID(ctx context.Context, transferID string) (sessions.Item, error) {
+	row, err := r.store.queries.GetDirectItemByTransferID(ctx, transferID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return sessions.Item{}, sessions.ErrItemNotFound
+		}
+		return sessions.Item{}, fmt.Errorf("postgresdb: get direct item by transfer: %w", err)
+	}
+	return directItemFromRow(row)
 }
 
 func (r itemRepository) ListByShare(ctx context.Context, shareID string) ([]sessions.Item, error) {
@@ -66,10 +105,30 @@ func (r itemRepository) ListByShare(ctx context.Context, shareID string) ([]sess
 		}
 		items = append(items, item)
 	}
+	directRows, err := r.store.queries.ListDirectItemsByShare(ctx, shareID)
+	if err != nil {
+		return nil, fmt.Errorf("postgresdb: list direct items: %w", err)
+	}
+	for _, row := range directRows {
+		item, err := directItemFromRow(row)
+		if err != nil {
+			return nil, err
+		}
+		items = append(items, item)
+	}
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].CreatedAt.Equal(items[j].CreatedAt) {
+			return items[i].ID < items[j].ID
+		}
+		return items[i].CreatedAt.Before(items[j].CreatedAt)
+	})
 	return items, nil
 }
 
 func (r itemRepository) DeleteByShare(ctx context.Context, shareID string) error {
+	if err := r.store.queries.DeleteDirectItemsByShare(ctx, shareID); err != nil {
+		return fmt.Errorf("postgresdb: delete direct items: %w", err)
+	}
 	if err := r.store.queries.DeleteItemsByShare(ctx, shareID); err != nil {
 		return fmt.Errorf("postgresdb: delete items: %w", err)
 	}
@@ -81,6 +140,7 @@ func itemFromRow(row Item) (sessions.Item, error) {
 		ID:          row.ID,
 		ShareID:     row.ShareID,
 		Kind:        sessions.ItemKind(row.Kind),
+		Delivery:    sessions.DeliveryServer,
 		Name:        row.Name,
 		ContentType: row.ContentType,
 		Size:        row.Size,
@@ -90,6 +150,26 @@ func itemFromRow(row Item) (sessions.Item, error) {
 	}
 	if err := item.Validate(); err != nil {
 		return sessions.Item{}, fmt.Errorf("postgresdb: invalid stored item %q: %w", row.ID, err)
+	}
+	return item, nil
+}
+
+func directItemFromRow(row DirectItem) (sessions.Item, error) {
+	item := sessions.Item{
+		ID:                    row.ID,
+		ShareID:               row.ShareID,
+		Kind:                  sessions.ItemKindFile,
+		Delivery:              sessions.DeliveryDirect,
+		Name:                  row.Name,
+		ContentType:           row.ContentType,
+		Size:                  row.Size,
+		TransferID:            row.TransferID,
+		RecipientCapabilityID: row.RecipientCapabilityID,
+		SHA256:                row.Sha256,
+		CreatedAt:             timeFromTimestamp(row.CreatedAt),
+	}
+	if err := item.Validate(); err != nil {
+		return sessions.Item{}, fmt.Errorf("postgresdb: invalid stored direct item %q: %w", row.ID, err)
 	}
 	return item, nil
 }

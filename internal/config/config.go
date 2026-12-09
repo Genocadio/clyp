@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -38,14 +39,20 @@ const (
 	DefaultMaxSessionsPerIP                  = 10
 	DefaultRecipientCapabilityLifetime       = 30 * time.Minute
 	DefaultDownloadLeaseLifetime             = 5 * time.Minute
+	DefaultTURNCredentialLifetime            = 10 * time.Minute
+	DefaultTransferSessionLifetime           = 30 * time.Minute
+	DefaultTransferTicketLifetime            = 30 * time.Second
+	DefaultFallbackStartLifetime             = 2 * time.Minute
 
-	DefaultResolvePerMinute  = 30
-	DefaultRequestsPerMinute = 10
-	DefaultClaimsPerMinute   = 20
-	DefaultPerCodeAttempts   = 60
-	DefaultPINFailures       = 5
-	DefaultPINBaseDelay      = time.Second
-	DefaultPINMaxDelay       = time.Minute
+	DefaultResolvePerMinute         = 30
+	DefaultRequestsPerMinute        = 10
+	DefaultClaimsPerMinute          = 20
+	DefaultTransferCreatesPerMinute = 10
+	DefaultTransferJoinsPerMinute   = 5
+	DefaultPerCodeAttempts          = 60
+	DefaultPINFailures              = 5
+	DefaultPINBaseDelay             = time.Second
+	DefaultPINMaxDelay              = time.Minute
 
 	// DefaultWorkerHTTPAddr is loopback-only so the worker's health and metrics
 	// endpoints are not exposed publicly by default.
@@ -60,6 +67,7 @@ type Config struct {
 	Storage         ObjectStorage
 	Limits          Limits
 	Security        Security
+	TURN            TURN
 	RateLimits      RateLimits
 	CleanupInterval time.Duration
 	Worker          Worker
@@ -77,7 +85,9 @@ type RateLimits struct {
 	// RequestsPerMinute bounds approval request creation per client address.
 	RequestsPerMinute int
 	// ClaimsPerMinute bounds claim attempts per client address.
-	ClaimsPerMinute int
+	ClaimsPerMinute          int
+	TransferCreatesPerMinute int
+	TransferJoinsPerMinute   int
 	// PerCode bounds attempts against one code from one client over its
 	// discovery lifetime, so a single client cannot exhaust a code for others.
 	PerCode int
@@ -96,6 +106,15 @@ type Security struct {
 	CodeKeyVersion int
 	// CodeKeys maps key version to HMAC key, allowing rotation overlap.
 	CodeKeys map[int][]byte
+}
+
+// TURN contains optional ICE server settings. The shared secret is server-only
+// and is used to mint short-lived TURN REST credentials.
+type TURN struct {
+	STUNURLs           []string
+	TURNURLs           []string
+	SharedSecret       string
+	CredentialLifetime time.Duration
 }
 
 // HTTP contains the HTTP server settings.
@@ -146,7 +165,10 @@ type Limits struct {
 	// RecipientCapabilityLifetime bounds a capability issued by an access claim.
 	RecipientCapabilityLifetime time.Duration
 	// DownloadLeaseLifetime bounds one logical download.
-	DownloadLeaseLifetime time.Duration
+	DownloadLeaseLifetime   time.Duration
+	TransferSessionLifetime time.Duration
+	TransferTicketLifetime  time.Duration
+	FallbackStartLifetime   time.Duration
 }
 
 // Load reads configuration from CLYP_* environment variables. It returns an
@@ -197,8 +219,12 @@ func Load() (Config, error) {
 
 			RecipientCapabilityLifetime: l.duration("CLYP_RECIPIENT_CAPABILITY_LIFETIME", DefaultRecipientCapabilityLifetime),
 			DownloadLeaseLifetime:       l.duration("CLYP_DOWNLOAD_LEASE_LIFETIME", DefaultDownloadLeaseLifetime),
+			TransferSessionLifetime:     l.duration("CLYP_TRANSFER_SESSION_LIFETIME", DefaultTransferSessionLifetime),
+			TransferTicketLifetime:      l.duration("CLYP_TRANSFER_TICKET_LIFETIME", DefaultTransferTicketLifetime),
+			FallbackStartLifetime:       l.duration("CLYP_FALLBACK_START_LIFETIME", DefaultFallbackStartLifetime),
 		},
 		Security:        l.security(mode),
+		TURN:            l.turn(),
 		RateLimits:      l.rateLimits(),
 		CleanupInterval: l.duration("CLYP_CLEANUP_INTERVAL", time.Minute),
 		Worker: Worker{
@@ -210,6 +236,50 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 	return cfg, nil
+}
+
+func (l *loader) turn() TURN {
+	stunURLs := l.iceURLs("CLYP_STUN_URLS", "stun", "stuns")
+	turnURLs := l.iceURLs("CLYP_TURN_URLS", "turn", "turns")
+	secret := strings.TrimSpace(envString("CLYP_TURN_SHARED_SECRET", ""))
+	if len(turnURLs) > 0 && len(secret) < 32 {
+		l.errs = append(l.errs, errors.New("CLYP_TURN_SHARED_SECRET must contain at least 32 characters when CLYP_TURN_URLS is set"))
+	}
+	if len(turnURLs) == 0 && secret != "" {
+		l.errs = append(l.errs, errors.New("CLYP_TURN_URLS is required when CLYP_TURN_SHARED_SECRET is set"))
+	}
+	return TURN{
+		STUNURLs:           stunURLs,
+		TURNURLs:           turnURLs,
+		SharedSecret:       secret,
+		CredentialLifetime: l.duration("CLYP_TURN_CREDENTIAL_LIFETIME", DefaultTURNCredentialLifetime),
+	}
+}
+
+func (l *loader) iceURLs(key string, allowedSchemes ...string) []string {
+	raw := strings.TrimSpace(envString(key, ""))
+	if raw == "" {
+		return nil
+	}
+	urls := strings.Split(raw, ",")
+	for i := range urls {
+		value := strings.TrimSpace(urls[i])
+		parsed, err := url.Parse(value)
+		validScheme := false
+		for _, scheme := range allowedSchemes {
+			if parsed != nil && parsed.Scheme == scheme {
+				validScheme = true
+				break
+			}
+		}
+		if err != nil || value == "" || strings.ContainsAny(value, "\r\n\t ") ||
+			!validScheme || (parsed.Host == "" && parsed.Opaque == "") {
+			l.errs = append(l.errs, fmt.Errorf("%s contains an invalid ICE URL", key))
+			continue
+		}
+		urls[i] = value
+	}
+	return urls
 }
 
 type loader struct {
@@ -281,14 +351,16 @@ func (l *loader) objectStorage(mode Mode) ObjectStorage {
 // rateLimits loads the public-endpoint throttling settings.
 func (l *loader) rateLimits() RateLimits {
 	return RateLimits{
-		TrustProxy:        l.boolValue("CLYP_RATE_LIMIT_TRUST_PROXY", false),
-		ResolvePerMinute:  l.intValue("CLYP_RATE_LIMIT_RESOLVE_PER_MINUTE", DefaultResolvePerMinute),
-		RequestsPerMinute: l.intValue("CLYP_RATE_LIMIT_REQUESTS_PER_MINUTE", DefaultRequestsPerMinute),
-		ClaimsPerMinute:   l.intValue("CLYP_RATE_LIMIT_CLAIMS_PER_MINUTE", DefaultClaimsPerMinute),
-		PerCode:           l.intValue("CLYP_RATE_LIMIT_PER_CODE", DefaultPerCodeAttempts),
-		PINFailures:       l.intValue("CLYP_RATE_LIMIT_PIN_FAILURES", DefaultPINFailures),
-		PINBaseDelay:      l.duration("CLYP_RATE_LIMIT_PIN_BASE_DELAY", DefaultPINBaseDelay),
-		PINMaxDelay:       l.duration("CLYP_RATE_LIMIT_PIN_MAX_DELAY", DefaultPINMaxDelay),
+		TrustProxy:               l.boolValue("CLYP_RATE_LIMIT_TRUST_PROXY", false),
+		ResolvePerMinute:         l.intValue("CLYP_RATE_LIMIT_RESOLVE_PER_MINUTE", DefaultResolvePerMinute),
+		RequestsPerMinute:        l.intValue("CLYP_RATE_LIMIT_REQUESTS_PER_MINUTE", DefaultRequestsPerMinute),
+		ClaimsPerMinute:          l.intValue("CLYP_RATE_LIMIT_CLAIMS_PER_MINUTE", DefaultClaimsPerMinute),
+		TransferCreatesPerMinute: l.intValue("CLYP_RATE_LIMIT_TRANSFER_CREATES_PER_MINUTE", DefaultTransferCreatesPerMinute),
+		TransferJoinsPerMinute:   l.intValue("CLYP_RATE_LIMIT_TRANSFER_JOINS_PER_MINUTE", DefaultTransferJoinsPerMinute),
+		PerCode:                  l.intValue("CLYP_RATE_LIMIT_PER_CODE", DefaultPerCodeAttempts),
+		PINFailures:              l.intValue("CLYP_RATE_LIMIT_PIN_FAILURES", DefaultPINFailures),
+		PINBaseDelay:             l.duration("CLYP_RATE_LIMIT_PIN_BASE_DELAY", DefaultPINBaseDelay),
+		PINMaxDelay:              l.duration("CLYP_RATE_LIMIT_PIN_MAX_DELAY", DefaultPINMaxDelay),
 	}
 }
 

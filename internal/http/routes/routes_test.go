@@ -26,6 +26,14 @@ func TestShareMetadataRoutesRequireExpectedPermissions(t *testing.T) {
 		{name: "list items", method: http.MethodGet, target: "/v1/shares/shr_test/items", permission: capabilities.PermissionView},
 		{name: "patch share", method: http.MethodPatch, target: "/v1/shares/shr_test", permission: capabilities.PermissionEdit},
 		{name: "delete share", method: http.MethodDelete, target: "/v1/shares/shr_test", permission: capabilities.PermissionDelete},
+		{name: "create transfer", method: http.MethodPost, target: "/v1/shares/shr_test/transfers", permission: capabilities.PermissionInvite},
+		{name: "sender ticket", method: http.MethodPost, target: "/v1/shares/shr_test/transfers/trf_test/sender-ticket", permission: capabilities.PermissionInvite},
+		{name: "sender ICE servers", method: http.MethodGet, target: "/v1/shares/shr_test/transfers/trf_test/sender-ice-servers", permission: capabilities.PermissionInvite},
+		{name: "list recipient join requests", method: http.MethodGet, target: "/v1/shares/shr_test/transfers/trf_test/join-requests", permission: capabilities.PermissionInvite},
+		{name: "approve recipient join request", method: http.MethodPost, target: "/v1/shares/shr_test/transfers/trf_test/join-requests/jnr_test/approve", permission: capabilities.PermissionInvite},
+		{name: "reject recipient join request", method: http.MethodPost, target: "/v1/shares/shr_test/transfers/trf_test/join-requests/jnr_test/reject", permission: capabilities.PermissionInvite},
+		{name: "cancel transfer", method: http.MethodDelete, target: "/v1/shares/shr_test/transfers/trf_test", permission: capabilities.PermissionInvite},
+		{name: "complete transfer", method: http.MethodPost, target: "/v1/shares/shr_test/transfers/trf_test/complete", permission: capabilities.PermissionDownload},
 	}
 
 	for _, tt := range tests {
@@ -48,12 +56,21 @@ func TestShareMetadataRoutesRequireExpectedPermissions(t *testing.T) {
 			}
 
 			router := New(Deps{
-				Logger:         slog.New(slog.NewTextHandler(io.Discard, nil)),
-				ManagementAuth: auth,
-				GetShare:       handler,
-				UpdateShare:    handler,
-				DeleteShare:    handler,
-				ListShareItems: handler,
+				Logger:                    slog.New(slog.NewTextHandler(io.Discard, nil)),
+				ManagementAuth:            auth,
+				RecipientAuth:             auth,
+				GetShare:                  handler,
+				UpdateShare:               handler,
+				DeleteShare:               handler,
+				ListShareItems:            handler,
+				CreateTransfer:            handler,
+				SenderTransferTicket:      handler,
+				SenderICECredentials:      handler,
+				ListRecipientJoinRequests: handler,
+				ApproveRecipientJoin:      handler,
+				RejectRecipientJoin:       handler,
+				CancelTransfer:            handler,
+				CompleteTransfer:          handler,
 			})
 
 			recorder := httptest.NewRecorder()
@@ -66,6 +83,120 @@ func TestShareMetadataRoutesRequireExpectedPermissions(t *testing.T) {
 				t.Errorf("permission = %q, want %q", gotPermission, tt.permission)
 			}
 		})
+	}
+}
+
+func TestRecipientTransferTicketRequiresDownloadPermission(t *testing.T) {
+	var gotPermission capabilities.Permission
+	called := false
+	router := New(Deps{
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		RecipientAuth: func(permission capabilities.Permission) func(http.Handler) http.Handler {
+			return func(next http.Handler) http.Handler {
+				return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					gotPermission = permission
+					next.ServeHTTP(w, r)
+				})
+			}
+		},
+		RequestRecipientJoin: func(w http.ResponseWriter, r *http.Request) {
+			called = true
+			w.WriteHeader(http.StatusNoContent)
+		},
+		RecipientTransferTicket: func(w http.ResponseWriter, r *http.Request) {
+			called = true
+			w.WriteHeader(http.StatusNoContent)
+		},
+	})
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, httptest.NewRequest(
+		http.MethodPost,
+		"/v1/shares/shr_test/transfers/trf_test/join-requests",
+		http.NoBody,
+	))
+	if !called || response.Code != http.StatusNoContent {
+		t.Fatalf("recipient join route called=%v status=%d", called, response.Code)
+	}
+	if gotPermission != capabilities.PermissionDownload {
+		t.Fatalf("join request permission = %q, want %q", gotPermission, capabilities.PermissionDownload)
+	}
+
+	called = false
+	response = httptest.NewRecorder()
+	router.ServeHTTP(response, httptest.NewRequest(
+		http.MethodPost,
+		"/v1/shares/shr_test/transfers/trf_test/recipient-ticket",
+		http.NoBody,
+	))
+	if !called || response.Code != http.StatusNoContent {
+		t.Fatalf("recipient ticket route called=%v status=%d", called, response.Code)
+	}
+	if gotPermission != capabilities.PermissionDownload {
+		t.Fatalf("permission = %q, want %q", gotPermission, capabilities.PermissionDownload)
+	}
+}
+
+func TestRecipientICECredentialsRequireDownloadPermission(t *testing.T) {
+	var gotPermission capabilities.Permission
+	called := false
+	router := New(Deps{
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		RecipientAuth: func(permission capabilities.Permission) func(http.Handler) http.Handler {
+			return func(next http.Handler) http.Handler {
+				return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					gotPermission = permission
+					next.ServeHTTP(w, r)
+				})
+			}
+		},
+		RecipientICECredentials: func(w http.ResponseWriter, r *http.Request) {
+			called = true
+			w.WriteHeader(http.StatusNoContent)
+		},
+	})
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, httptest.NewRequest(
+		http.MethodGet,
+		"/v1/shares/shr_test/transfers/trf_test/recipient-ice-servers",
+		http.NoBody,
+	))
+	if !called || response.Code != http.StatusNoContent {
+		t.Fatalf("recipient ICE route called=%v status=%d", called, response.Code)
+	}
+	if gotPermission != capabilities.PermissionDownload {
+		t.Fatalf("permission = %q, want %q", gotPermission, capabilities.PermissionDownload)
+	}
+}
+
+func TestCompleteTransferRequiresDownloadPermission(t *testing.T) {
+	var gotPermission capabilities.Permission
+	called := false
+	router := New(Deps{
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		RecipientAuth: func(permission capabilities.Permission) func(http.Handler) http.Handler {
+			return func(next http.Handler) http.Handler {
+				return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					gotPermission = permission
+					next.ServeHTTP(w, r)
+				})
+			}
+		},
+		CompleteTransfer: func(w http.ResponseWriter, r *http.Request) {
+			called = true
+			w.WriteHeader(http.StatusNoContent)
+		},
+	})
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, httptest.NewRequest(
+		http.MethodPost,
+		"/v1/shares/shr_test/transfers/trf_test/complete",
+		http.NoBody,
+	))
+	if !called || response.Code != http.StatusNoContent {
+		t.Fatalf("completion route called=%v status=%d", called, response.Code)
+	}
+	if gotPermission != capabilities.PermissionDownload {
+		t.Fatalf("permission = %q, want %q", gotPermission, capabilities.PermissionDownload)
 	}
 }
 

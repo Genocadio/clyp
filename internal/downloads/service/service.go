@@ -1,6 +1,5 @@
-// Package service implements download use cases: reserving a lease for one
-// logical download, serving content under that lease, and committing or
-// releasing the reservation.
+// Package service implements shared delivery reservations for server
+// downloads and direct transfers, plus server-side content streaming.
 //
 // A lease authorizes its own range requests and retries, so resuming a transfer
 // does not consume additional download slots.
@@ -84,6 +83,9 @@ func (s *Service) Claim(ctx context.Context, shareID, itemID, capabilityID strin
 	if item.ShareID != share.ID {
 		return downloads.Lease{}, sessions.Item{}, sessions.ErrItemNotFound
 	}
+	if item.Delivery == sessions.DeliveryDirect {
+		return downloads.Lease{}, sessions.Item{}, shares.ErrContentUnavailable
+	}
 
 	if s.limits.LeaseLifetime <= 0 {
 		return downloads.Lease{}, sessions.Item{}, errors.New("downloads: lease lifetime must be positive")
@@ -97,6 +99,7 @@ func (s *Service) Claim(ctx context.Context, shareID, itemID, capabilityID strin
 		ID:           leaseID,
 		ShareID:      share.ID,
 		ItemID:       item.ID,
+		Route:        downloads.RouteServer,
 		CapabilityID: capabilityID,
 		Status:       downloads.StatusActive,
 		CreatedAt:    now,
@@ -114,6 +117,139 @@ func (s *Service) Claim(ctx context.Context, shareID, itemID, capabilityID strin
 	return lease, item, nil
 }
 
+// ReserveDirect reserves the same share capacity used by server download
+// leases before a direct transfer begins. The transfer ID makes retries
+// idempotent and allows fallback to keep the same logical reservation.
+func (s *Service) ReserveDirect(ctx context.Context, shareID, transferID, capabilityID string, expiresAt time.Time) (downloads.Lease, bool, error) {
+	now := s.now().UTC()
+	if shareID == "" || transferID == "" || capabilityID == "" || !expiresAt.After(now) {
+		return downloads.Lease{}, false, downloads.ErrInvalidLease
+	}
+
+	existing, err := s.repo.Downloads().GetByTransferID(ctx, transferID)
+	if err == nil {
+		if existing.ShareID != shareID || existing.CapabilityID != capabilityID ||
+			existing.Route != downloads.RouteDirect || !existing.Active(now) {
+			return downloads.Lease{}, false, downloads.ErrConflict
+		}
+		return existing, false, nil
+	}
+	if !errors.Is(err, downloads.ErrNotFound) {
+		return downloads.Lease{}, false, err
+	}
+
+	reservationID, err := id.New("dvr")
+	if err != nil {
+		return downloads.Lease{}, false, err
+	}
+	reservation := downloads.Lease{
+		ID:           reservationID,
+		ShareID:      shareID,
+		TransferID:   transferID,
+		Route:        downloads.RouteDirect,
+		CapabilityID: capabilityID,
+		Status:       downloads.StatusActive,
+		CreatedAt:    now,
+		ExpiresAt:    expiresAt.UTC(),
+	}
+	err = s.repo.WithinTx(ctx, func(tx dbpkg.Repository) error {
+		return s.reserveSlot(ctx, tx, reservation, now)
+	})
+	if errors.Is(err, downloads.ErrConflict) {
+		existing, lookupErr := s.repo.Downloads().GetByTransferID(ctx, transferID)
+		if lookupErr == nil && existing.ShareID == shareID &&
+			existing.CapabilityID == capabilityID && existing.Route == downloads.RouteDirect &&
+			existing.Active(now) {
+			return existing, false, nil
+		}
+		if lookupErr != nil && !errors.Is(lookupErr, downloads.ErrNotFound) {
+			return downloads.Lease{}, false, lookupErr
+		}
+	}
+	if err != nil {
+		return downloads.Lease{}, false, err
+	}
+	return reservation, true, nil
+}
+
+// ReserveDirectInTx reserves a direct delivery inside the caller's database
+// transaction. It is used when recipient approval and binding must commit with
+// quota reservation as one operation.
+func (s *Service) ReserveDirectInTx(
+	ctx context.Context,
+	tx dbpkg.Repository,
+	shareID, transferID, capabilityID string,
+	expiresAt time.Time,
+	now time.Time,
+) (downloads.Lease, bool, error) {
+	now = now.UTC()
+	if shareID == "" || transferID == "" || capabilityID == "" || !expiresAt.After(now) {
+		return downloads.Lease{}, false, downloads.ErrInvalidLease
+	}
+	existing, err := tx.Downloads().GetByTransferID(ctx, transferID)
+	if err == nil {
+		if existing.ShareID != shareID || existing.CapabilityID != capabilityID ||
+			existing.Route != downloads.RouteDirect || !existing.Active(now) {
+			return downloads.Lease{}, false, downloads.ErrConflict
+		}
+		return existing, false, nil
+	}
+	if !errors.Is(err, downloads.ErrNotFound) {
+		return downloads.Lease{}, false, err
+	}
+	reservationID, err := id.New("dvr")
+	if err != nil {
+		return downloads.Lease{}, false, err
+	}
+	reservation := downloads.Lease{
+		ID:           reservationID,
+		ShareID:      shareID,
+		TransferID:   transferID,
+		Route:        downloads.RouteDirect,
+		CapabilityID: capabilityID,
+		Status:       downloads.StatusActive,
+		CreatedAt:    now,
+		ExpiresAt:    expiresAt.UTC(),
+	}
+	if err := s.reserveSlot(ctx, tx, reservation, now); err != nil {
+		return downloads.Lease{}, false, err
+	}
+	return reservation, true, nil
+}
+
+// ReleaseByTransfer releases an active reservation associated with a transfer.
+// It is safe to call when the transfer never acquired a reservation or has
+// already completed.
+func (s *Service) ReleaseByTransfer(ctx context.Context, transferID string) error {
+	reservation, err := s.repo.Downloads().GetByTransferID(ctx, transferID)
+	if errors.Is(err, downloads.ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if reservation.Status != downloads.StatusActive {
+		return nil
+	}
+	return s.repo.Downloads().Release(ctx, reservation.ID, s.now().UTC())
+}
+
+// TransferToServer changes the route of an active direct reservation without
+// allocating another slot.
+func (s *Service) TransferToServer(ctx context.Context, transferID string) error {
+	reservation, err := s.repo.Downloads().GetByTransferID(ctx, transferID)
+	if errors.Is(err, downloads.ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if reservation.Status != downloads.StatusActive {
+		return downloads.ErrNotActive
+	}
+	return s.repo.Downloads().TransferToServer(ctx, reservation.ID)
+}
+
 // reserveSlot re-checks the share while holding its row lock and records the
 // lease in the same transaction. Racing claims serialize on the share, so they
 // cannot overshoot its download limit or its concurrent-slot count.
@@ -125,17 +261,15 @@ func (s *Service) reserveSlot(ctx context.Context, tx dbpkg.Repository, lease do
 	if !share.Accessible(now) {
 		return shares.ErrContentUnavailable
 	}
-	if share.DownloadLimit != nil && share.DownloadsUsed >= *share.DownloadLimit {
+	active, err := tx.Downloads().CountActiveByShare(ctx, lease.ShareID, now)
+	if err != nil {
+		return err
+	}
+	if share.DownloadLimit != nil && share.DownloadsUsed+active >= *share.DownloadLimit {
 		return downloads.ErrDownloadLimitReached
 	}
-	if s.limits.MaxConcurrent > 0 {
-		active, err := tx.Downloads().CountActiveByShare(ctx, lease.ShareID, now)
-		if err != nil {
-			return err
-		}
-		if active >= s.limits.MaxConcurrent {
-			return downloads.ErrTooManyConcurrent
-		}
+	if s.limits.MaxConcurrent > 0 && active >= s.limits.MaxConcurrent {
+		return downloads.ErrTooManyConcurrent
 	}
 	return tx.Downloads().Create(ctx, lease)
 }
@@ -181,6 +315,9 @@ func (s *Service) ItemForLease(ctx context.Context, leaseID, shareID string) (se
 // bytes it will yield. A negative length reads to the end of the item; a range
 // past the end is clamped. Inline text items are served from the database.
 func (s *Service) Open(ctx context.Context, item sessions.Item, offset, length int64) (io.ReadCloser, int64, error) {
+	if item.Delivery == sessions.DeliveryDirect {
+		return nil, 0, shares.ErrContentUnavailable
+	}
 	if offset < 0 || offset > item.Size {
 		return nil, 0, storage.ErrInvalidSize
 	}
@@ -253,6 +390,20 @@ func (s *Service) Complete(ctx context.Context, leaseID, shareID string) (downlo
 		}
 		if err := tx.Downloads().Complete(ctx, leaseID, now); err != nil {
 			return err
+		}
+		if current.TransferID != "" && current.Route == downloads.RouteServer {
+			transfer, err := tx.Transfers().LockSessionByID(ctx, current.TransferID)
+			if err != nil {
+				return err
+			}
+			if transfer.State == "fallback" && transfer.Route == "hybrid" &&
+				transfer.FallbackUploadID != "" {
+				transfer.State = "completed"
+				transfer.UpdatedAt = now
+				if err := tx.Transfers().UpdateSession(ctx, transfer); err != nil {
+					return err
+				}
+			}
 		}
 
 		lease = current

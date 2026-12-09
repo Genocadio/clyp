@@ -1,6 +1,6 @@
 // Package expiration implements idempotent lifecycle sweeps: expiring active
 // shares, cancelling shares that never finished uploading, retiring expired
-// approval requests and download leases, aborting abandoned uploads, deleting
+// approval requests and delivery reservations, aborting abandoned uploads, deleting
 // expired access codes, retrying incomplete deletions, and removing finalized
 // objects that no upload session references.
 //
@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"clyp.app/backend/internal/access"
+	dbpkg "clyp.app/backend/internal/db"
 	"clyp.app/backend/internal/downloads"
 	"clyp.app/backend/internal/sessions"
 	"clyp.app/backend/internal/storage"
@@ -28,6 +29,7 @@ type Repository interface {
 	Access() access.Repository
 	Downloads() downloads.Repository
 	Uploads() uploads.Repository
+	Transfers() dbpkg.TransferRepository
 }
 
 // Purger removes everything a deleted share still holds. The shares service
@@ -62,6 +64,7 @@ type Stats struct {
 	PurgedExpiredShares    int
 	RetriedDeletions       int
 	DeletedObjects         int
+	DeletedTransferTickets int
 }
 
 // Runner performs lifecycle sweeps.
@@ -147,6 +150,7 @@ func (r *Runner) Run(ctx context.Context) (Stats, error) {
 	expiredLeases, errLeases := r.expireLeases(ctx, now)
 	abortedUploads, errUploads := r.abortAbandonedUploads(ctx, now)
 	deletedCodes, errCodes := r.deleteExpiredCodes(ctx, now)
+	deletedTickets, errTickets := r.deleteExpiredTransferTickets(ctx, now)
 	purgedExpiredShares, retriedDeletions, errDeletions := r.retryDeletions(ctx)
 	// Objects run last so anything freed by the sweeps above is reclaimed in the
 	// same pass.
@@ -162,6 +166,7 @@ func (r *Runner) Run(ctx context.Context) (Stats, error) {
 		PurgedExpiredShares:    purgedExpiredShares,
 		RetriedDeletions:       retriedDeletions,
 		DeletedObjects:         deletedObjects,
+		DeletedTransferTickets: deletedTickets,
 	}, errors.Join(
 		errExpire,
 		errPending,
@@ -171,7 +176,18 @@ func (r *Runner) Run(ctx context.Context) (Stats, error) {
 		errCodes,
 		errDeletions,
 		errObjects,
+		errTickets,
 	)
+}
+
+func (r *Runner) deleteExpiredTransferTickets(ctx context.Context, now time.Time) (int, error) {
+	if r.repo.Transfers() == nil {
+		return 0, nil
+	}
+	if err := r.repo.Transfers().DeleteExpiredTickets(ctx, now); err != nil {
+		return 0, fmt.Errorf("expiration: delete expired transfer tickets: %w", err)
+	}
+	return 0, nil
 }
 
 func (r *Runner) expireShares(ctx context.Context, now time.Time) (int, error) {

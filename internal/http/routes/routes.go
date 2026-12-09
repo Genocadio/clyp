@@ -70,6 +70,22 @@ type Deps struct {
 	GetDownload      http.HandlerFunc
 	CompleteDownload http.HandlerFunc
 	ReleaseDownload  http.HandlerFunc
+
+	CreateTransfer              http.HandlerFunc
+	CreateTransferThrottle      func(http.Handler) http.Handler
+	StartFallbackUpload         http.HandlerFunc
+	RequestTransferJoinThrottle func(http.Handler) http.Handler
+	SenderTransferTicket        http.HandlerFunc
+	SenderICECredentials        http.HandlerFunc
+	ListRecipientJoinRequests   http.HandlerFunc
+	ApproveRecipientJoin        http.HandlerFunc
+	RejectRecipientJoin         http.HandlerFunc
+	RequestRecipientJoin        http.HandlerFunc
+	RecipientTransferTicket     http.HandlerFunc
+	RecipientICECredentials     http.HandlerFunc
+	CompleteTransfer            http.HandlerFunc
+	CancelTransfer              http.HandlerFunc
+	SignalTransfer              http.HandlerFunc
 }
 
 // withThrottle applies an optional per-route attempt limiter.
@@ -158,6 +174,37 @@ func New(d Deps) http.Handler {
 					r.Delete("/shares/{id}", d.DeleteShare)
 				}
 			})
+			r.Group(func(r chi.Router) {
+				r.Use(d.ManagementAuth(capabilities.PermissionInvite))
+				if d.CreateTransfer != nil {
+					handler := d.CreateTransfer
+					if d.CreateTransferThrottle != nil {
+						handler = withThrottle(d.CreateTransferThrottle, handler)
+					}
+					r.Post("/shares/{id}/transfers", handler)
+				}
+				if d.StartFallbackUpload != nil {
+					r.Post("/shares/{id}/transfers/{transferID}/fallback-upload", d.StartFallbackUpload)
+				}
+				if d.SenderTransferTicket != nil {
+					r.Post("/shares/{id}/transfers/{transferID}/sender-ticket", d.SenderTransferTicket)
+				}
+				if d.SenderICECredentials != nil {
+					r.Get("/shares/{id}/transfers/{transferID}/sender-ice-servers", d.SenderICECredentials)
+				}
+				if d.ListRecipientJoinRequests != nil {
+					r.Get("/shares/{id}/transfers/{transferID}/join-requests", d.ListRecipientJoinRequests)
+				}
+				if d.ApproveRecipientJoin != nil {
+					r.Post("/shares/{id}/transfers/{transferID}/join-requests/{requestID}/approve", d.ApproveRecipientJoin)
+				}
+				if d.RejectRecipientJoin != nil {
+					r.Post("/shares/{id}/transfers/{transferID}/join-requests/{requestID}/reject", d.RejectRecipientJoin)
+				}
+				if d.CancelTransfer != nil {
+					r.Delete("/shares/{id}/transfers/{transferID}", d.CancelTransfer)
+				}
+			})
 		}
 
 		// Recipient access endpoints. Resolution is read-only so a link scanner
@@ -176,6 +223,22 @@ func New(d Deps) http.Handler {
 		if d.RecipientAuth != nil {
 			r.Group(func(r chi.Router) {
 				r.Use(d.RecipientAuth(capabilities.PermissionDownload))
+				if d.RequestRecipientJoin != nil {
+					handler := d.RequestRecipientJoin
+					if d.RequestTransferJoinThrottle != nil {
+						handler = withThrottle(d.RequestTransferJoinThrottle, handler)
+					}
+					r.Post("/shares/{id}/transfers/{transferID}/join-requests", handler)
+				}
+				if d.RecipientTransferTicket != nil {
+					r.Post("/shares/{id}/transfers/{transferID}/recipient-ticket", d.RecipientTransferTicket)
+				}
+				if d.RecipientICECredentials != nil {
+					r.Get("/shares/{id}/transfers/{transferID}/recipient-ice-servers", d.RecipientICECredentials)
+				}
+				if d.CompleteTransfer != nil {
+					r.Post("/shares/{id}/transfers/{transferID}/complete", d.CompleteTransfer)
+				}
 				if d.ClaimDownload != nil {
 					r.Post("/items/{itemID}/download-claims", d.ClaimDownload)
 				}
@@ -189,6 +252,9 @@ func New(d Deps) http.Handler {
 					r.Delete("/downloads/{leaseID}", d.ReleaseDownload)
 				}
 			})
+		}
+		if d.SignalTransfer != nil {
+			r.Get("/transfers/{transferID}/signal", d.SignalTransfer)
 		}
 
 		if d.UploadAuth == nil {

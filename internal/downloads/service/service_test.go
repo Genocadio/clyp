@@ -133,6 +133,94 @@ func TestClaimAndCompleteCountsDownloads(t *testing.T) {
 	}
 }
 
+func TestClaimReservesDownloadLimitBeforeCompletion(t *testing.T) {
+	ctx := context.Background()
+	store, svc, now := newHarness(t, downloadservice.Limits{MaxConcurrent: 5})
+	share := newActiveShare(t, ctx, store, *now)
+	item := newTextItem(t, ctx, store, share.ID, "content", *now)
+	setDownloadLimit(t, ctx, store, share.ID, 1)
+
+	lease, _, err := svc.Claim(ctx, share.ID, item.ID, "cap_a")
+	if err != nil {
+		t.Fatalf("Claim(first) error = %v", err)
+	}
+	if _, _, err := svc.Claim(ctx, share.ID, item.ID, "cap_b"); !errors.Is(err, downloads.ErrDownloadLimitReached) {
+		t.Fatalf("Claim(second) error = %v, want ErrDownloadLimitReached", err)
+	}
+	if _, err := svc.Release(ctx, lease.ID, share.ID); err != nil {
+		t.Fatalf("Release(first) error = %v", err)
+	}
+	if _, _, err := svc.Claim(ctx, share.ID, item.ID, "cap_b"); err != nil {
+		t.Fatalf("Claim(after release) error = %v, want nil", err)
+	}
+}
+
+func TestDirectReservationSharesQuotaAndCanBeReleased(t *testing.T) {
+	ctx := context.Background()
+	store, svc, now := newHarness(t, downloadservice.Limits{MaxConcurrent: 5})
+	share := newActiveShare(t, ctx, store, *now)
+	item := newTextItem(t, ctx, store, share.ID, "content", *now)
+	setDownloadLimit(t, ctx, store, share.ID, 1)
+
+	expiry := now.Add(time.Minute)
+	reservation, created, err := svc.ReserveDirect(ctx, share.ID, "trf_direct", "cap_direct", expiry)
+	if err != nil || !created {
+		t.Fatalf("ReserveDirect() created=%v error=%v", created, err)
+	}
+	retry, created, err := svc.ReserveDirect(ctx, share.ID, "trf_direct", "cap_direct", expiry)
+	if err != nil || created || retry.ID != reservation.ID {
+		t.Fatalf("ReserveDirect(retry) = (%+v, %v, %v), want original reservation and created=false", retry, created, err)
+	}
+	if _, _, err := svc.Claim(ctx, share.ID, item.ID, "cap_server"); !errors.Is(err, downloads.ErrDownloadLimitReached) {
+		t.Fatalf("Claim(server while direct reserved) error = %v, want ErrDownloadLimitReached", err)
+	}
+	if err := svc.ReleaseByTransfer(ctx, "trf_direct"); err != nil {
+		t.Fatalf("ReleaseByTransfer() error = %v", err)
+	}
+	if _, _, err := svc.Claim(ctx, share.ID, item.ID, "cap_server"); err != nil {
+		t.Fatalf("Claim(server after direct release) error = %v, want nil", err)
+	}
+}
+
+func TestDirectAndServerReservationsRaceForFinalDownloadSlot(t *testing.T) {
+	ctx := context.Background()
+	store, svc, now := newHarness(t, downloadservice.Limits{MaxConcurrent: 5})
+	share := newActiveShare(t, ctx, store, *now)
+	item := newTextItem(t, ctx, store, share.ID, "content", *now)
+	setDownloadLimit(t, ctx, store, share.ID, 1)
+
+	start := make(chan struct{})
+	results := make(chan error, 2)
+	go func() {
+		<-start
+		_, _, err := svc.ReserveDirect(ctx, share.ID, "trf_race", "cap_direct", now.Add(time.Minute))
+		results <- err
+	}()
+	go func() {
+		<-start
+		_, _, err := svc.Claim(ctx, share.ID, item.ID, "cap_server")
+		results <- err
+	}()
+	close(start)
+
+	successes := 0
+	limitRejections := 0
+	for range 2 {
+		err := <-results
+		switch {
+		case err == nil:
+			successes++
+		case errors.Is(err, downloads.ErrDownloadLimitReached):
+			limitRejections++
+		default:
+			t.Fatalf("reservation race error = %v, want success or ErrDownloadLimitReached", err)
+		}
+	}
+	if successes != 1 || limitRejections != 1 {
+		t.Fatalf("reservation race successes=%d limit rejections=%d, want 1 each", successes, limitRejections)
+	}
+}
+
 func TestClaimEnforcesConcurrencyLimit(t *testing.T) {
 	ctx := context.Background()
 	store, svc, now := newHarness(t, downloadservice.Limits{MaxConcurrent: 1})

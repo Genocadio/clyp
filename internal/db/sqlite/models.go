@@ -41,16 +41,30 @@ type Capability struct {
 	RevokedAt   sql.NullInt64
 }
 
-type DownloadLease struct {
+type DeliveryReservation struct {
 	ID           string
 	ShareID      string
-	ItemID       string
+	ItemID       sql.NullString
+	TransferID   sql.NullString
+	Route        string
 	CapabilityID string
 	Status       string
 	CreatedAt    int64
 	ExpiresAt    int64
 	CompletedAt  sql.NullInt64
 	ReleasedAt   sql.NullInt64
+}
+
+type DirectItem struct {
+	ID                    string
+	ShareID               string
+	TransferID            string
+	Name                  string
+	ContentType           string
+	Size                  int64
+	Sha256                string
+	CreatedAt             int64
+	RecipientCapabilityID string
 }
 
 type Item struct {
@@ -81,6 +95,48 @@ type Share struct {
 	RequireApproval   int64
 	DownloadLimit     sql.NullInt64
 	DownloadsUsed     int64
+}
+
+type TransferJoinRequest struct {
+	ID           string
+	TransferID   string
+	CapabilityID string
+	Status       string
+	CreatedAt    int64
+	ExpiresAt    int64
+	DecidedAt    sql.NullInt64
+}
+
+type TransferSession struct {
+	ID                    string
+	ShareID               string
+	OwnerCapabilityID     string
+	RecipientCapabilityID sql.NullString
+	Route                 string
+	RelayOnly             int64
+	State                 string
+	CreatedAt             int64
+	UpdatedAt             int64
+	ExpiresAt             int64
+	FileName              sql.NullString
+	FileContentType       sql.NullString
+	FileSize              sql.NullInt64
+	FileSha256            sql.NullString
+	DirectItemID          sql.NullString
+	FallbackUploadID      sql.NullString
+}
+
+type TransferTicket struct {
+	TokenHash       string
+	TransferID      string
+	CapabilityID    string
+	ShareID         string
+	ParentTokenHash string
+	Role            string
+	Kind            string
+	Permission      string
+	ExpiresAt       int64
+	ConsumedAt      sql.NullInt64
 }
 
 type Upload struct {

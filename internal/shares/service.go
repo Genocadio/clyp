@@ -226,6 +226,35 @@ func (s *Service) AuthenticateRecipient(ctx context.Context, token string) (sess
 	return share, capability, nil
 }
 
+// ValidateCapabilityHash revalidates a capability during a long-lived
+// signaling connection without retaining its bearer token.
+func (s *Service) ValidateCapabilityHash(ctx context.Context, capabilityID, shareID string, tokenHash [32]byte, kind capabilities.Kind, permission capabilities.Permission) error {
+	capability, err := s.repo.Capabilities().GetByTokenHash(ctx, tokenHash)
+	if err != nil {
+		if errors.Is(err, capabilities.ErrNotFound) {
+			return ErrUnauthenticated
+		}
+		return err
+	}
+	now := s.now().UTC()
+	if capability.ID != capabilityID || capability.ShareID != shareID ||
+		capability.Kind != kind || !capability.Has(permission) || !capability.Active(now) {
+		return ErrUnauthenticated
+	}
+
+	share, err := s.repo.Shares().GetByID(ctx, shareID)
+	if err != nil {
+		if errors.Is(err, sessions.ErrNotFound) {
+			return ErrContentUnavailable
+		}
+		return err
+	}
+	if share.Status != sessions.StatusActive || share.ExpiresAt == nil || !now.Before(*share.ExpiresAt) {
+		return ErrContentUnavailable
+	}
+	return nil
+}
+
 // Close ends an active share by creator action.
 func (s *Service) Close(ctx context.Context, id string) (sessions.Share, error) {
 	return s.mutate(ctx, id, func(share *sessions.Share, now time.Time) error {
@@ -322,7 +351,17 @@ func (s *Service) ListItems(ctx context.Context, id string) ([]sessions.Item, er
 	if !share.Accessible(s.now().UTC()) {
 		return nil, ErrContentUnavailable
 	}
-	return s.repo.Items().ListByShare(ctx, id)
+	items, err := s.repo.Items().ListByShare(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	visible := make([]sessions.Item, 0, len(items))
+	for _, item := range items {
+		if item.Delivery != sessions.DeliveryDirect {
+			visible = append(visible, item)
+		}
+	}
+	return visible, nil
 }
 
 // Delete permanently removes a share's content. Access is denied immediately by
