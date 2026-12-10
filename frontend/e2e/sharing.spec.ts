@@ -24,8 +24,13 @@ interface ConnectionEvidence {
 
 const baseURL = process.env.CLYP_BASE_URL ?? 'http://127.0.0.1:18082'
 const base = new URL(baseURL)
+const appBasePath = base.pathname.replace(/\/+$/, '')
 const senderOrigin = process.env.CLYP_SENDER_URL ?? originWithHost('localhost')
 const receiverOrigin = process.env.CLYP_RECEIVER_URL ?? originWithHost('127.0.0.1')
+
+function appURL(path: string, origin: string): string {
+  return new URL(`${appBasePath}${path.startsWith('/') ? path : `/${path}`}`, origin).href
+}
 
 function originWithHost(host: string): string {
   const url = new URL(base)
@@ -103,7 +108,7 @@ async function createRoomPair(browser: Browser, pin?: string): Promise<RoomPair>
 
   const sender = await senderContext.newPage()
   const receiver = await receiverContext.newPage()
-  await sender.goto(senderOrigin)
+  await sender.goto(appURL('/', senderOrigin))
 
   if (pin) {
     await sender.getByRole('button', { name: 'Options' }).click()
@@ -115,7 +120,7 @@ async function createRoomPair(browser: Browser, pin?: string): Promise<RoomPair>
   }
 
   const roomCode = await readPairingCode(sender)
-  const roomURL = new URL('/receive', receiverOrigin)
+  const roomURL = new URL(appURL('/receive', receiverOrigin))
   roomURL.hash = `code=${roomCode}`
   await receiver.goto(roomURL.href)
 
@@ -252,7 +257,7 @@ test('converts a direct transfer into a protected share and downloads it after a
     expect(recoveryPath).not.toBeNull()
 
     const recipient = await linkReceiverContext.newPage()
-    const shareURL = new URL('/receive', receiverOrigin)
+    const shareURL = new URL(appURL('/receive', receiverOrigin))
     shareURL.hash = `code=${shareCode}`
     await recipient.goto(shareURL.href)
     await expect(recipient.getByRole('heading', { name: 'Open share' })).toBeVisible()
@@ -260,7 +265,7 @@ test('converts a direct transfer into a protected share and downloads it after a
     await recipient.getByRole('button', { name: 'Request access' }).click()
     await expect(recipient.getByRole('status', { name: 'Waiting for approval' })).toBeVisible()
 
-    const manageURL = new URL(`/manage/${shareId}`, senderOrigin)
+    const manageURL = new URL(appURL(`/manage/${shareId}`, senderOrigin))
     await pair.sender.goto(manageURL.href)
     await expect(pair.sender.getByRole('button', { name: 'Choose recovery file' })).toBeVisible()
     await pair.sender.locator('#manage-recovery-file').setInputFiles({

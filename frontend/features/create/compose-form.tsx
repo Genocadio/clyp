@@ -5,6 +5,7 @@ import { Check, ClipboardPaste, FileUp, Files, Link2, Send, SlidersHorizontal, S
 import { Button } from '@/components/ui/button'
 import { SegmentedTabs } from '@/components/ui/segmented-tabs'
 import { formatBytes } from '@/lib/format'
+import { appPath } from '@/lib/config/runtime-config'
 import type { RoomJoinRequest } from '@/lib/api/types'
 import { LIFETIME_OPTIONS, MAX_FILE_BYTES, MAX_TEXT_BYTES, PIN_PATTERN, utf8ByteLength } from '@/lib/validation'
 import { PairingStage } from './pairing-stage'
@@ -112,7 +113,7 @@ export function ComposeForm({
       setQrValue('')
       return
     }
-    const url = new URL('/receive', window.location.origin)
+    const url = new URL(appPath('/receive'), window.location.origin)
     url.hash = `code=${reservation.roomCode}`
     setQrValue(url.toString())
   }, [reservation])

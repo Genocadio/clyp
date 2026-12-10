@@ -10,6 +10,7 @@ import { TextField } from '@/components/ui/field'
 import { QrCode } from '@/components/ui/qr-code'
 import type { ApiClient } from '@/lib/api/client'
 import { formatBytes } from '@/lib/format'
+import { appPath } from '@/lib/config/runtime-config'
 import { LIFETIME_OPTIONS, MAX_DIRECT_BYTES, MAX_DIRECT_FILES, MAX_FILE_BYTES, PIN_PATTERN } from '@/lib/validation'
 import {
   clearRoomFiles,
@@ -76,7 +77,7 @@ export function LiveRoomPanel({
   const hasSentFiles = state.sentFiles.some((file) => file.status === 'sent')
 
   useEffect(() => {
-    const url = new URL('/receive', window.location.origin)
+    const url = new URL(appPath('/receive'), window.location.origin)
     url.hash = `code=${roomCode}`
     setQrValue(url.toString())
   }, [roomCode])

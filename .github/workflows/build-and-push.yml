@@ -110,6 +110,14 @@ jobs:
       - name: Build container image
         run: docker build --tag clyp:ci -f backend/Dockerfile .
 
+      - name: Build subpath cloud image
+        run: >-
+          docker build
+          --build-arg CLYP_BASE_PATH=/clyp
+          --build-arg CLYP_DEPLOYMENT=cloud
+          --tag clyp:subpath-ci
+          -f backend/Dockerfile .
+
   publish:
     name: Publish Docker Hub image
     runs-on: ubuntu-latest
@@ -166,6 +174,9 @@ jobs:
           context: .
           file: ./backend/Dockerfile
           push: true
+          build-args: |
+            CLYP_BASE_PATH=/clyp
+            CLYP_DEPLOYMENT=cloud
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha

@@ -66,6 +66,17 @@ Build the image from the monorepo root:
 docker build -f backend/Dockerfile .
 ```
 
+Docker builds accept `CLYP_BASE_PATH` (default empty) and `CLYP_DEPLOYMENT`
+(default `local`) to configure the exported frontend. For a cloud deployment
+mounted at `/clyp`, build with:
+
+```sh
+docker build \
+  --build-arg CLYP_BASE_PATH=/clyp \
+  --build-arg CLYP_DEPLOYMENT=cloud \
+  -f backend/Dockerfile .
+```
+
 The default mode is `local`: SQLite at `data/clyp.db` and filesystem objects
 under `data/`. Cloud mode defaults to S3-compatible storage and requires
 `CLYP_DATABASE_URL`, `CLYP_CODE_HMAC_KEY`, and the S3 settings below.
@@ -190,14 +201,13 @@ Implemented:
   resolution, approval requests, and claims, one shared attempt budget per code
   and client, and progressive delays after repeated wrong PINs.
 
-Not yet implemented: STUN/TURN deployment and connectivity verification, browser
-DataChannels, transfer of file bytes, automatic hybrid fallback, shared
-throttling across instances, durable security records, and cross-instance
-upload locking. The static frontend is built into and served by the Docker
-image. Direct completion currently records only a metadata-only item and
-recipient-attested SHA-256; it cannot prove the browser transferred those bytes.
-File uploads and downloads still go through the backend and configured object
-storage. See `../PROGRESS.md` for the full tracker.
+Room-to-room WebRTC DataChannel transfers are implemented in the frontend.
+Production TURN provisioning and internet-distance connectivity verification
+are not configured by this repository. Hybrid fallback is not exposed by the
+frontend; throttling is per-process, and upload locking is not shared across
+instances. The backend's separate direct/hybrid transfer API remains a
+signaling prototype and records metadata rather than receiving file bytes.
+See `../PROGRESS.md` for the full tracker.
 
 ### Direct/hybrid signaling prototype
 
@@ -269,7 +279,11 @@ coturn/STUN provisioning, firewall restrictions, relay quotas, destination
 restrictions, health monitoring, and browser connectivity tests remain
 operational requirements. Do not expose a TURN server as an unrestricted relay.
 
-Do not expose this endpoint through a separate-origin frontend until an
-explicit origin allowlist is configured, and do not deploy it until the reverse
-proxy forwards WebSocket upgrade headers. No proxy or production deployment
-changes have been made for signaling.
+The production image supports a configured frontend base path. For a `/clyp/`
+deployment, the reverse proxy must strip `/clyp` before forwarding, set
+`X-Forwarded-Prefix: /clyp`, and forward WebSocket `Upgrade` and `Connection`
+headers for room signaling. Keep the API bound to a private interface behind
+the proxy. Set `CLYP_RATE_LIMIT_TRUST_PROXY=true` only when every request
+arrives through that trusted proxy.
+The matching Nginx example is
+[deploy/nginx/server.nexxserve.dev.conf](../deploy/nginx/server.nexxserve.dev.conf).

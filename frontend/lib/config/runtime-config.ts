@@ -1,4 +1,9 @@
-export const RUNTIME_CONFIG_PATH = '/clyp-config.json'
+export const APP_BASE_PATH = process.env.NEXT_PUBLIC_CLYP_BASE_PATH ?? ''
+export const RUNTIME_CONFIG_PATH = `${APP_BASE_PATH}/clyp-config.json`
+
+export function appPath(path: string): string {
+  return `${APP_BASE_PATH}${path.startsWith('/') ? path : `/${path}`}`
+}
 
 export type Deployment = 'cloud' | 'local'
 export type Transport = 'http'

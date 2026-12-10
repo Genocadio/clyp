@@ -4,11 +4,17 @@ FROM oven/bun:1-alpine AS frontend
 
 WORKDIR /src/frontend
 
+ARG CLYP_BASE_PATH=""
+ARG CLYP_DEPLOYMENT="local"
+ENV NEXT_PUBLIC_CLYP_BASE_PATH=${CLYP_BASE_PATH}
+ENV CLYP_DEPLOYMENT=${CLYP_DEPLOYMENT}
+
 COPY frontend/package.json frontend/bun.lock ./
 RUN bun install --frozen-lockfile
 
 COPY frontend/ ./
-RUN bun run build && chmod -R a+rX out
+RUN node -e 'const fs = require("node:fs"); const path = "public/clyp-config.json"; const config = JSON.parse(fs.readFileSync(path, "utf8")); config.apiBasePath = process.env.NEXT_PUBLIC_CLYP_BASE_PATH; config.deployment = process.env.CLYP_DEPLOYMENT; fs.writeFileSync(path, `${JSON.stringify(config, null, 2)}\n`);' && \
+    bun run build && chmod -R a+rX out
 
 FROM golang:1.27-alpine AS build
 

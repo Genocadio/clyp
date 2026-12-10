@@ -39,6 +39,10 @@ into the image served by the backend. Build it from the repository root:
 docker build -f backend/Dockerfile .
 ```
 
+The published cloud image is configured for the server's `/clyp/` mount.
+Reverse-proxy requirements, including WebSocket upgrades, are documented in
+[backend/README.md](backend/README.md).
+
 ### Frontend checks
 
 Requires Bun.
