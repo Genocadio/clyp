@@ -45,8 +45,12 @@ function normalizeAccessRequest<T extends AccessRequest>(request: T): T {
   return { ...request, status: request.status.toLowerCase() as AccessRequest['status'] }
 }
 
+function normalizeShareStatus(status: Share['status']): Share['status'] {
+  return status.toLowerCase() as Share['status']
+}
+
 function normalizeShare(share: Share): Share {
-  return { ...share, status: share.status.toLowerCase() as Share['status'] }
+  return { ...share, status: normalizeShareStatus(share.status) }
 }
 
 function normalizeUpload(upload: Upload): Upload {
@@ -312,7 +316,11 @@ export function createApiClient(apiBasePath: string, transport: Transport) {
         requires_approval: boolean
       }>('/v1/access/resolve', { method: 'POST', json: { code } })
       return {
-        share: { id: result.share_id, status: result.share_status, expires_at: result.expires_at ?? null },
+        share: {
+          id: result.share_id,
+          status: normalizeShareStatus(result.share_status),
+          expires_at: result.expires_at ?? null,
+        },
         code_expires_at: result.code_expires_at,
         requires_pin: result.requires_pin,
         requires_approval: result.requires_approval,

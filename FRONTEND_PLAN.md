@@ -755,9 +755,9 @@ copy for display.
 
 ### Phase 0 — Contract and deployment readiness
 
-- Confirm the frontend repository and static export path. Use same-origin
-  hosting by default: app at the web root, Cloud API at `/clyp`, and Clyp Local
-  API at the root. Define any exception before implementation.
+- Build the frontend as a static export in CI and include it in the backend
+  image. The backend serves the app and API from the same origin. Keep Cloud API
+  prefix and Clyp Local root routing as deployment configuration.
 - Define and test versioned request/response/error contracts for every MVP
   endpoint. Include auth scope, cache behavior, expiry, retry/idempotency, and
   rate-limit behavior.
@@ -831,12 +831,12 @@ current room prototype is not a production-readiness exit.
 
 ### Phase 4 — Static deployment and operations
 
-- Build a reproducible static export and deploy it with immutable assets and
-  suitable cache rules. Keep sensitive API responses uncacheable.
-- Serve the app at the deployment web root with a validated runtime config;
-  configure Cloud `/clyp` API routing, Local root API routing, and deep-link
-  rewrites. Add WebSocket upgrade forwarding only when direct transfer is
-  approved.
+- Build a reproducible static export in the backend image with immutable asset
+  caching and uncacheable HTML/runtime configuration. Keep sensitive API
+  responses uncacheable.
+- Serve the app and API from the backend origin with a validated runtime
+  configuration and backend deep-link fallback for share and manage URLs. Add
+  WebSocket upgrade forwarding only when direct transfer is approved.
 - Configure a restrictive Content Security Policy compatible with the
   application; avoid unsafe inline scripts where practical.
 - Verify production TLS, health/readiness, upload-size/time limits, CORS/origin

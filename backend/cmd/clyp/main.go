@@ -33,6 +33,7 @@ import (
 	transferservice "clyp.app/backend/internal/transfers"
 	"clyp.app/backend/internal/turn"
 	uploadservice "clyp.app/backend/internal/uploads/service"
+	webassets "clyp.app/backend/internal/web"
 )
 
 func main() {
@@ -52,6 +53,14 @@ func run() error {
 		Level: slog.LevelInfo,
 	}))
 	slog.SetDefault(logger)
+	webDir := os.Getenv("CLYP_WEB_DIR")
+	if webDir == "" {
+		webDir = "/app/web"
+	}
+	webHandler, err := webassets.NewDir(webDir)
+	if err != nil {
+		return err
+	}
 
 	store, err := openStore(cfg)
 	if err != nil {
@@ -185,6 +194,7 @@ func run() error {
 	metricRegistry := metrics.New()
 	handler := routes.New(routes.Deps{
 		Logger: logger,
+		Web:    webHandler,
 		Health: handlers.Health(),
 		Ready: handlers.Ready(logger, 0,
 			handlers.Check{Name: "database", Probe: store.Ping},

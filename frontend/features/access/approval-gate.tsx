@@ -132,8 +132,8 @@ export function ApprovalGate({ code, resolution, onClaimed, onUseDifferentCode }
   }
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-8 md:grid md:grid-cols-2 md:gap-12">
-      <h2 className="sr-only">Open share</h2>
+    <section className="mx-auto flex min-h-0 w-full max-w-xl flex-1 flex-col items-center justify-center gap-8 rounded-3xl bg-background p-6 neu-raised sm:p-8">
+      <h2 className="text-xl font-semibold text-foreground">Open share</h2>
 
       <div className="flex flex-col items-center gap-4">
         <ShareStatusBadge status={resolution.share.status} />
@@ -159,7 +159,7 @@ export function ApprovalGate({ code, resolution, onClaimed, onUseDifferentCode }
             }}
             aria-invalid={pinError ? true : undefined}
             aria-describedby={pinError ? 'access-pin-error' : undefined}
-            className="h-14 rounded-2xl border border-input bg-surface text-center font-mono text-2xl tracking-[0.4em] text-foreground outline-none placeholder:text-base placeholder:tracking-normal placeholder:text-muted-foreground focus-visible:ring-2 focus-visible:ring-ring aria-invalid:border-destructive"
+            className="h-14 rounded-2xl border border-input bg-background text-center font-mono text-2xl tracking-[0.4em] text-foreground outline-none neu-pressed placeholder:text-base placeholder:tracking-normal placeholder:text-muted-foreground focus-visible:ring-2 focus-visible:ring-ring aria-invalid:border-destructive"
           />
         ) : null}
         {pinError ? (
@@ -194,6 +194,6 @@ export function ApprovalGate({ code, resolution, onClaimed, onUseDifferentCode }
           </Button>
         </div>
       </div>
-    </div>
+    </section>
   )
 }

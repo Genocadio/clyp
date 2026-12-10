@@ -71,6 +71,44 @@ func TestSenderCodeReservationAndReceiverApprovalAPI(t *testing.T) {
 	}
 }
 
+func TestRoomICECredentialsReturnsEmptyArrayWithoutConfiguredServers(t *testing.T) {
+	hub := rooms.NewHub(nil)
+	handler := NewRoomHandlers(hub, nil, nil)
+	router := chi.NewRouter()
+	router.Post("/v1/rooms", handler.Create)
+	router.Get("/v1/rooms/{roomID}/ice-servers", handler.ICECredentials)
+
+	create := httptest.NewRecorder()
+	router.ServeHTTP(create, httptest.NewRequest(http.MethodPost, "/v1/rooms", bytes.NewBufferString("{}")))
+	if create.Code != http.StatusCreated {
+		t.Fatalf("create status = %d, want %d: %s", create.Code, http.StatusCreated, create.Body.String())
+	}
+	var created rooms.Created
+	if err := json.Unmarshal(create.Body.Bytes(), &created); err != nil {
+		t.Fatalf("decode created reservation: %v", err)
+	}
+	if _, err := hub.Activate(created.Room.ID, created.ParticipantToken); err != nil {
+		t.Fatalf("activate room: %v", err)
+	}
+
+	ice := httptest.NewRecorder()
+	request := httptest.NewRequest(http.MethodGet, "/v1/rooms/"+created.Room.ID+"/ice-servers", http.NoBody)
+	request.Header.Set("Authorization", "Bearer "+created.ParticipantToken)
+	router.ServeHTTP(ice, request)
+	if ice.Code != http.StatusOK {
+		t.Fatalf("ICE status = %d, want %d: %s", ice.Code, http.StatusOK, ice.Body.String())
+	}
+	var response struct {
+		ICEServers []json.RawMessage `json:"ice_servers"`
+	}
+	if err := json.Unmarshal(ice.Body.Bytes(), &response); err != nil {
+		t.Fatalf("decode ICE response: %v", err)
+	}
+	if response.ICEServers == nil || len(response.ICEServers) != 0 {
+		t.Fatalf("ice_servers = %s, want an empty array", ice.Body.String())
+	}
+}
+
 func TestRoomPINAPIRequiresPINBeforeCreatingJoinRequest(t *testing.T) {
 	hub := rooms.NewHub(nil)
 	handler := NewRoomHandlers(hub, nil, nil)

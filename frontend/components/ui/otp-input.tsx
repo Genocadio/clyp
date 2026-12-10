@@ -40,7 +40,7 @@ export function OtpInput({ label, value, onChange, length = 6, invalid, disabled
   }
 
   return (
-    <div role="group" aria-label={label} className="flex justify-center gap-2">
+    <div role="group" aria-label={label} className="flex justify-center gap-1 sm:gap-2">
       {Array.from({ length }, (_, index) => (
         <input
           key={index}
@@ -56,7 +56,7 @@ export function OtpInput({ label, value, onChange, length = 6, invalid, disabled
           onChange={(event) => handleChange(index, event)}
           onKeyDown={(event) => handleKeyDown(index, event)}
           onFocus={(event) => event.currentTarget.select()}
-          className="size-12 rounded-2xl border border-input bg-surface text-center font-mono text-2xl font-semibold text-foreground outline-none transition-colors focus:border-primary focus:ring-2 focus:ring-ring aria-invalid:border-destructive disabled:opacity-60 sm:size-14"
+          className="size-7 rounded-xl border border-input bg-background text-center font-mono text-lg font-semibold text-foreground outline-none neu-pressed transition-colors focus:border-primary focus:ring-2 focus:ring-ring aria-invalid:border-destructive disabled:opacity-60 sm:size-12 sm:rounded-2xl sm:text-2xl"
         />
       ))}
     </div>

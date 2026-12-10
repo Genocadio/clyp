@@ -13,7 +13,8 @@ import { ACCESS_CODE_PATTERN } from '@/lib/validation'
 import { QrScannerSheet, type ScanTarget } from './qr-scanner-sheet'
 import type { RoomJoinResponse } from '@/lib/api/types'
 
-const CODE_LENGTH = 6
+const ROOM_CODE_LENGTH = 6
+const SHARE_CODE_LENGTH = 8
 
 interface CodeFormProps {
   expectedShareId?: string
@@ -26,6 +27,9 @@ interface CodeFormProps {
 export function CodeForm({ expectedShareId, initialCode = '', onResolved, onRoomRequested, onScanned }: CodeFormProps) {
   const { api } = useApi()
   const [code, setCode] = useState(initialCode)
+  const [codeLength, setCodeLength] = useState(
+    initialCode.length === SHARE_CODE_LENGTH || Boolean(expectedShareId) ? SHARE_CODE_LENGTH : ROOM_CODE_LENGTH,
+  )
   const [fieldError, setFieldError] = useState<string | null>(null)
   const [error, setError] = useState<unknown>(null)
   const [busy, setBusy] = useState(false)
@@ -36,14 +40,14 @@ export function CodeForm({ expectedShareId, initialCode = '', onResolved, onRoom
 
   const resolve = useCallback(async (value: string, pin = '') => {
     if (!ACCESS_CODE_PATTERN.test(value)) {
-      setFieldError('6 digits.')
+      setFieldError('Enter a 6-digit room code or an 8-digit share code.')
       return
     }
     setFieldError(null)
     setError(null)
     setBusy(true)
     try {
-      if (!expectedShareId) {
+      if (!expectedShareId && value.length === ROOM_CODE_LENGTH) {
         try {
           const roomRequest = await api.requestRoomJoin(value, pin)
           setRoomPinRequired(false)
@@ -86,15 +90,24 @@ export function CodeForm({ expectedShareId, initialCode = '', onResolved, onRoom
     setRoomPinRequired(false)
     setRoomPin('')
     setRoomPinError(null)
-    if (next.length === CODE_LENGTH && !busy) void resolve(next)
-  }, [busy, resolve])
+    if (next.length === codeLength && !busy) void resolve(next)
+  }, [busy, codeLength, resolve])
 
   useEffect(() => {
     if (initialCode) {
       setCode(initialCode)
+      setCodeLength(initialCode.length === SHARE_CODE_LENGTH ? SHARE_CODE_LENGTH : ROOM_CODE_LENGTH)
       void resolve(initialCode)
     }
   }, [initialCode, resolve])
+
+  useEffect(() => {
+    if (!expectedShareId) return
+    setCodeLength(SHARE_CODE_LENGTH)
+    setCode('')
+    setFieldError(null)
+    setError(null)
+  }, [expectedShareId])
 
   const handleScanned = useCallback(
     (target: ScanTarget) => {
@@ -111,8 +124,8 @@ export function CodeForm({ expectedShareId, initialCode = '', onResolved, onRoom
   }
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-8 md:grid md:grid-cols-2 md:gap-12">
-      <h2 className="sr-only">Enter code</h2>
+    <section className="mx-auto flex min-h-0 w-full max-w-xl flex-1 flex-col items-center justify-center gap-8 rounded-3xl bg-background p-4 neu-raised sm:p-8">
+      <h2 className="text-xl font-semibold text-foreground">Enter code</h2>
       <div className="flex justify-center">
         <Radar>
           <Inbox className="size-8" aria-hidden />
@@ -120,7 +133,28 @@ export function CodeForm({ expectedShareId, initialCode = '', onResolved, onRoom
       </div>
 
       <form onSubmit={handleSubmit} noValidate className="flex w-full flex-col items-center gap-6">
-        <OtpInput label="Access code" value={code} onChange={handleCodeChange} invalid={Boolean(fieldError)} disabled={busy} />
+        <OtpInput
+          label="Access code"
+          value={code}
+          onChange={handleCodeChange}
+          length={codeLength}
+          invalid={Boolean(fieldError)}
+          disabled={busy}
+        />
+        <button
+          type="button"
+          className="text-sm text-muted-foreground underline-offset-4 hover:text-foreground hover:underline"
+          onClick={() => {
+            setCodeLength((current) => current === ROOM_CODE_LENGTH ? SHARE_CODE_LENGTH : ROOM_CODE_LENGTH)
+            setCode('')
+            setFieldError(null)
+            setError(null)
+            setRoomPinRequired(false)
+            setRoomPin('')
+          }}
+        >
+          {codeLength === ROOM_CODE_LENGTH ? 'Use an 8-digit share code' : 'Use a 6-digit room code'}
+        </button>
         {fieldError ? <p role="alert" className="text-sm text-destructive">{fieldError}</p> : null}
         {roomPinRequired ? (
           <div className="flex w-full flex-col gap-2">
@@ -139,7 +173,7 @@ export function CodeForm({ expectedShareId, initialCode = '', onResolved, onRoom
               }}
               aria-invalid={roomPinError ? true : undefined}
               aria-describedby={roomPinError ? 'room-pin-error' : undefined}
-              className="h-14 rounded-2xl border border-input bg-surface text-center font-mono text-2xl tracking-[0.4em] text-foreground outline-none placeholder:text-base placeholder:tracking-normal placeholder:text-muted-foreground focus-visible:ring-2 focus-visible:ring-ring aria-invalid:border-destructive"
+              className="h-14 rounded-2xl border border-input bg-background text-center font-mono text-2xl tracking-[0.4em] text-foreground outline-none neu-pressed placeholder:text-base placeholder:tracking-normal placeholder:text-muted-foreground focus-visible:ring-2 focus-visible:ring-ring aria-invalid:border-destructive"
             />
             {roomPinError ? <p id="room-pin-error" role="alert" className="text-sm text-destructive">{roomPinError}</p> : null}
           </div>
@@ -165,7 +199,7 @@ export function CodeForm({ expectedShareId, initialCode = '', onResolved, onRoom
             type="submit"
             size="icon-lg"
             className="size-14 rounded-full"
-            disabled={busy || code.length < CODE_LENGTH || (roomPinRequired && roomPin.length < 4)}
+            disabled={busy || code.length !== codeLength || (roomPinRequired && roomPin.length < 4)}
             aria-label="Continue"
             title="Continue"
           >
@@ -175,6 +209,6 @@ export function CodeForm({ expectedShareId, initialCode = '', onResolved, onRoom
       </form>
 
       <QrScannerSheet open={scannerOpen} onClose={() => setScannerOpen(false)} onScan={handleScanned} />
-    </div>
+    </section>
   )
 }

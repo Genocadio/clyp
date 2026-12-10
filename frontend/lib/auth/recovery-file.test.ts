@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { buildRecoveryFile, parseRecoveryFile, RecoveryFileError } from './recovery-file'
 
-const shareID = 'shr_abcdefghijkl'
+const shareID = 'shr_abcdefghijklmnopqrstuv2345'
 const managementKey = `clyp_${'a'.repeat(43)}`
 
 async function checksum(expiresAt: string): Promise<string> {
@@ -15,7 +15,7 @@ async function run() {
   const contents = buildRecoveryFile(shareID, managementKey, expiresAt, await checksum(expiresAt))
   assert.equal(
     await checksum('2026-12-10T00:00:00Z'),
-    'd9f067500d1ff03f22e5e65640a11a1917fa920f5448b69217a3f06b14c30079',
+    '16a19bc1e222d9502300d3381a28cadede9e8989b6e77da44e13e396cc65f394',
   )
 
   const parsed = await parseRecoveryFile(contents, Date.parse('2026-12-10T00:00:00Z'))

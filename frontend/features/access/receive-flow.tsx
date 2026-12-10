@@ -144,7 +144,7 @@ export function ReceiveFlow({ expectedShareId }: ReceiveFlowProps) {
         publishSessionState(null)
       }
 
-      const code = /^#(?:code|room)=(\d{6})$/.exec(window.location.hash)?.[1] ?? ''
+      const code = /^#(?:code|room)=(\d{6}|\d{8})$/.exec(window.location.hash)?.[1] ?? ''
       if (!code || !activeEffect) return
       setInitialCode(code)
       window.history.replaceState(null, '', `${window.location.pathname}${window.location.search}`)

@@ -307,7 +307,7 @@ func (h *RoomHandlers) ICECredentials(w http.ResponseWriter, r *http.Request) {
 		writeRoomError(w, err)
 		return
 	}
-	var servers []turn.ICEServer
+	servers := make([]turn.ICEServer, 0)
 	if h.turnIssuer != nil && h.turnIssuer.Configured() {
 		servers, err = h.turnIssuer.IssueWithPolicy(room.ID, room.ExpiresAt, false)
 		if err != nil {

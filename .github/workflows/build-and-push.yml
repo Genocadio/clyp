@@ -108,7 +108,7 @@ jobs:
         working-directory: backend
 
       - name: Build container image
-        run: docker build --tag clyp-backend:ci -f backend/Dockerfile backend
+        run: docker build --tag clyp:ci -f backend/Dockerfile .
 
   publish:
     name: Publish Docker Hub image
@@ -163,7 +163,7 @@ jobs:
         if: steps.dockerhub.outputs.enabled == 'true'
         uses: docker/build-push-action@v6
         with:
-          context: ./backend
+          context: .
           file: ./backend/Dockerfile
           push: true
           tags: ${{ steps.meta.outputs.tags }}

@@ -130,7 +130,7 @@ export function CreateShareFlow() {
           const validUntil = share.status === 'active' ? share.expires_at : share.upload_deadline
           const resumableStatus = share.status === 'active' || share.status === 'pending'
           if (!resumableStatus || !validUntil || Date.parse(validUntil) <= Date.now()) {
-            router.replace(`/manage/${encodeURIComponent(resumeShareId)}`)
+            window.location.replace(`/manage/${encodeURIComponent(resumeShareId)}`)
             return
           }
           if (activeEffect) {
@@ -309,7 +309,7 @@ export function CreateShareFlow() {
       } catch (error) {
         if (activeEffect) {
           if (resumeShareId && SHARE_ID_PATTERN.test(resumeShareId)) {
-            router.replace(`/manage/${encodeURIComponent(resumeShareId)}`)
+            window.location.replace(`/manage/${encodeURIComponent(resumeShareId)}`)
           } else {
             setCreateError(error)
           }

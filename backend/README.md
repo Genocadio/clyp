@@ -3,12 +3,13 @@
 [![Build, Test, and Publish](https://github.com/Genocadio/clyp/actions/workflows/build-and-push.yml/badge.svg)](https://github.com/Genocadio/clyp/actions/workflows/build-and-push.yml)
 
 Go modular monolith for Clyp Cloud and Clyp Local. The Next.js web frontend is
-in the sibling `frontend/` directory; the backend owns all authorization and
-business logic.
+in the sibling `frontend/` directory; every Docker image builds its static
+export and serves it from the Go backend at the same origin.
 
 The GitHub Actions workflow runs the full test suite against disposable
-PostgreSQL and MinIO services, then runs `go vet`, builds the Go binaries, and
-builds the Docker image. Pushes to `main` and version tags (`v*`) publish
+PostgreSQL and MinIO services, then runs frontend checks, `go vet`, builds the
+Go binaries, and builds the backend image with the static frontend export.
+Pushes to `main` and version tags (`v*`) publish
 `DOCKERHUB_USERNAME/clyp-backend` to Docker Hub. Configure the repository
 secrets `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN` with a Docker Hub access
 token before enabling image publishing; create the public `clyp-backend`
@@ -43,13 +44,26 @@ db/queries                  sqlc queries, split per engine
 
 Requires Go 1.27+.
 
+Build the static frontend and run the backend from the monorepo root:
+
 ```sh
-make test      # unit tests
-make run       # API on :8080
-make worker    # cleanup worker
-curl localhost:8080/healthz  # process liveness
-curl localhost:8080/readyz   # database and storage readiness
-curl localhost:8080/metrics  # Prometheus metrics
+cd frontend
+bun install
+bun run build
+
+cd ../backend
+go test ./...
+CLYP_WEB_DIR=../frontend/out go run ./cmd/clyp
+```
+
+The backend serves the static export and API from one origin. The production
+container builds both frontend and backend stages and serves the export from
+`/app/web`; set `CLYP_WEB_DIR` when running the API outside the container.
+
+Build the image from the monorepo root:
+
+```sh
+docker build -f backend/Dockerfile .
 ```
 
 The default mode is `local`: SQLite at `data/clyp.db` and filesystem objects
@@ -178,12 +192,12 @@ Implemented:
 
 Not yet implemented: STUN/TURN deployment and connectivity verification, browser
 DataChannels, transfer of file bytes, automatic hybrid fallback, shared
-throttling across instances, durable security records, cross-instance upload
-locking, and the embedded frontend. Direct completion currently records only a
-metadata-only item and recipient-attested SHA-256; it cannot prove the browser
-transferred those bytes. File uploads and downloads still go through the
-backend and configured object storage. See `../PROGRESS.md` for the full
-tracker.
+throttling across instances, durable security records, and cross-instance
+upload locking. The static frontend is built into and served by the Docker
+image. Direct completion currently records only a metadata-only item and
+recipient-attested SHA-256; it cannot prove the browser transferred those bytes.
+File uploads and downloads still go through the backend and configured object
+storage. See `../PROGRESS.md` for the full tracker.
 
 ### Direct/hybrid signaling prototype
 

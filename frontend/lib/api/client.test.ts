@@ -4,7 +4,7 @@ import { createApiClient } from './client'
 async function run() {
   const shareClient = createApiClient('/api', async () => Response.json({
     share: {
-      id: 'shr_abcdefghijkl',
+      id: 'shr_abcdefghijklmnopqrstuv2345',
       status: 'ACTIVE',
       created_at: '2026-12-10T00:00:00Z',
       lifetime_seconds: 3600,
@@ -14,13 +14,24 @@ async function run() {
       pin_set: false,
     },
   }))
-  const { share } = await shareClient.getShare('shr_abcdefghijkl', 'clyp_token')
+  const { share } = await shareClient.getShare('shr_abcdefghijklmnopqrstuv2345', 'clyp_token')
   assert.equal(share.status, 'active')
+
+  const resolveClient = createApiClient('/api', async () => Response.json({
+    share_id: 'shr_abcdefghijklmnopqrstuv2345',
+    share_status: 'ACTIVE',
+    expires_at: '2026-12-10T01:00:00Z',
+    code_expires_at: '2026-12-10T00:10:00Z',
+    requires_pin: false,
+    requires_approval: true,
+  }))
+  const resolved = await resolveClient.resolveCode('12345678')
+  assert.equal(resolved.share.status, 'active')
 
   const uploadClient = createApiClient('/api', async () => Response.json({
     uploads: [{
       id: 'upl_abcdefghijkl',
-      share_id: 'shr_abcdefghijkl',
+      share_id: 'shr_abcdefghijklmnopqrstuv2345',
       name: 'file.txt',
       content_type: 'text/plain',
       size: 4,
@@ -30,7 +41,7 @@ async function run() {
       created_at: '2026-12-10T00:00:00Z',
     }],
   }))
-  const { uploads } = await uploadClient.listUploads('shr_abcdefghijkl', 'clyp_token')
+  const { uploads } = await uploadClient.listUploads('shr_abcdefghijklmnopqrstuv2345', 'clyp_token')
   assert.equal(uploads[0]?.status, 'in_progress')
 }
 

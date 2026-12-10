@@ -100,7 +100,7 @@ export function AccessSection({ shareId, managementKey, share, requests, onChang
             {requests.map((request) => (
               <li
                 key={request.id}
-                className="flex flex-col gap-3 rounded-lg border border-border bg-surface p-4 sm:flex-row sm:items-center sm:justify-between"
+                className="flex flex-col gap-3 rounded-2xl bg-background p-4 neu-raised sm:flex-row sm:items-center sm:justify-between"
               >
                 <div className="text-sm">
                   <p className="font-medium text-foreground">

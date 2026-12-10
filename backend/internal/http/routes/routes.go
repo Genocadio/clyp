@@ -23,6 +23,8 @@ type Deps struct {
 	Metrics http.HandlerFunc
 	// Instrument wraps every route with request instrumentation. Optional.
 	Instrument func(http.Handler) http.Handler
+	// Web serves the static frontend export for non-API paths. Optional in tests.
+	Web http.Handler
 
 	CreateShare http.HandlerFunc
 
@@ -367,6 +369,10 @@ func New(d Deps) http.Handler {
 			}
 		})
 	})
+
+	if d.Web != nil {
+		r.NotFound(d.Web.ServeHTTP)
+	}
 
 	return r
 }

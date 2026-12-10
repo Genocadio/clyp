@@ -8,11 +8,13 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/fstest"
 
 	"clyp.app/backend/internal/capabilities"
 	"clyp.app/backend/internal/http/handlers"
 	"clyp.app/backend/internal/http/middleware"
 	"clyp.app/backend/internal/metrics"
+	webassets "clyp.app/backend/internal/web"
 )
 
 func TestShareMetadataRoutesRequireExpectedPermissions(t *testing.T) {
@@ -289,6 +291,37 @@ func TestOperationalEndpointsAreMountedAndInstrumented(t *testing.T) {
 	for _, want := range []string{`route="/healthz"`, `route="/readyz"`, `route="/v1/shares",status="500"`} {
 		if !strings.Contains(response.Body.String(), want) {
 			t.Errorf("/metrics output does not contain %q:\n%s", want, response.Body.String())
+		}
+	}
+}
+
+func TestRouterServesStaticFrontendAndDoesNotMaskAPINotFound(t *testing.T) {
+	router := New(Deps{
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Health: handlers.Health(),
+		Web: webassets.New(fstest.MapFS{
+			"index.html":          {Data: []byte("frontend shell")},
+			"404.html":            {Data: []byte("not found page")},
+			"clyp-config.json":    {Data: []byte(`{"schemaVersion":1}`)},
+			"_next/static/app.js": {Data: []byte("asset")},
+		}),
+	})
+	for _, test := range []struct {
+		path   string
+		status int
+		body   string
+	}{
+		{path: "/", status: http.StatusOK, body: "frontend shell"},
+		{path: "/v1/unknown", status: http.StatusNotFound, body: "404 page not found"},
+		{path: "/healthz", status: http.StatusOK, body: "ok"},
+	} {
+		response := httptest.NewRecorder()
+		router.ServeHTTP(response, httptest.NewRequest(http.MethodGet, test.path, nil))
+		if response.Code != test.status {
+			t.Errorf("GET %s status = %d, want %d", test.path, response.Code, test.status)
+		}
+		if !strings.Contains(response.Body.String(), test.body) {
+			t.Errorf("GET %s body %q does not contain %q", test.path, response.Body.String(), test.body)
 		}
 	}
 }
