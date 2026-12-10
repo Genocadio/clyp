@@ -1,256 +1,54 @@
-# Clyp Backend
+# Clyp
 
-[![Build, Test, and Publish](https://github.com/Genocadio/clyp/actions/workflows/build-and-push.yml/badge.svg)](https://github.com/Genocadio/clyp/actions/workflows/build-and-push.yml)
+Clyp is a file-sharing monorepo with a Go backend and a Next.js web frontend.
 
-Go modular monolith for Clyp Cloud and Clyp Local. The Next.js frontend is a
-separate static export; the backend owns all authorization and business logic.
+## Repository layout
 
-The GitHub Actions workflow runs the full test suite against disposable
-PostgreSQL and MinIO services, then runs `go vet`, builds the Go binaries, and
-builds the Docker image. Pushes to `main` and version tags (`v*`) publish
-`DOCKERHUB_USERNAME/clyp-backend` to Docker Hub. Configure the repository
-secrets `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN` with a Docker Hub access
-token before enabling image publishing; create the public `clyp-backend`
-repository in that Docker Hub account. The publish step stays skipped until
-both secrets are set in [GitHub Actions settings](https://github.com/Genocadio/clyp/settings/secrets/actions).
-
-## Layout
-
-```text
-cmd/clyp                    HTTP server entry point
-cmd/worker                  Background cleanup / expiration worker
-internal/config             Environment configuration and limits
-internal/http               Middleware, handlers, route assembly
-internal/sessions           Share sessions and lifecycle
-internal/capabilities       Scoped capability issuance and validation
-internal/access             Codes, PINs, approvals, and access claims
-internal/uploads            Upload sessions, quotas, and finalization
-internal/downloads          Download claims, leases, and quotas
-internal/storage            ObjectStorage abstraction (filesystem, S3)
-internal/transfers          Server-mediated, WebRTC, and hybrid routing
-internal/signaling          WebSocket signaling for direct transfers
-internal/encryption         E2EE envelope and segmented encryption
-internal/expiration         Expiration sweeps and cleanup tasks
-internal/abuse              Rate limiting and abuse reporting
-internal/administration     Operator tooling
-internal/db                 sqlc-generated PostgreSQL and SQLite code
-db/migrations               goose migrations, split per engine
-db/queries                  sqlc queries, split per engine
-```
+- `backend/` — API, background worker, PostgreSQL/SQLite persistence, and
+  S3-compatible storage.
+- `frontend/` — Next.js web application.
 
 ## Development
 
-Requires Go 1.27+.
+### Backend
+
+Requires Go 1.27 or later.
 
 ```sh
-make test      # unit tests
-make run       # API on :8080
-make worker    # cleanup worker
-curl localhost:8080/healthz  # process liveness
-curl localhost:8080/readyz   # database and storage readiness
-curl localhost:8080/metrics  # Prometheus metrics
+cd backend
+go test ./...
+go vet ./...
+go run ./cmd/clyp
 ```
 
-The default mode is `local`: SQLite at `data/clyp.db` and filesystem objects
-under `data/`. Cloud mode defaults to S3-compatible storage and requires
-`CLYP_DATABASE_URL`, `CLYP_CODE_HMAC_KEY`, and the S3 settings below.
+The backend defaults to local SQLite and filesystem storage. Cloud mode uses
+PostgreSQL and S3-compatible storage; see [backend/README.md](backend/README.md)
+for configuration.
 
-## Configuration
+Build the backend container from the repository root with:
 
-| Variable | Default | Notes |
-|---|---|---|
-| `CLYP_MODE` | `local` | `cloud` or `local` |
-| `CLYP_HTTP_ADDR` | `:8080` | API listen address |
-| `CLYP_HTTP_SHUTDOWN_TIMEOUT` | `10s` | Graceful shutdown timeout |
-| `CLYP_DATA_DIR` | `data` | Local data directory |
-| `CLYP_DATABASE_URL` | `data/clyp.db` | Required in cloud mode |
-| `CLYP_STORAGE_DRIVER` | `filesystem` locally, `s3` in cloud mode | `filesystem` or `s3` |
-| `CLYP_S3_ENDPOINT` | — | S3 endpoint URL, e.g. `https://minio.example.com` |
-| `CLYP_S3_BUCKET` | — | Existing bucket; the app does not create buckets |
-| `CLYP_S3_ACCESS_KEY` | — | MinIO/S3 access key |
-| `CLYP_S3_SECRET_KEY` | — | MinIO/S3 secret key |
-| `CLYP_S3_SESSION_TOKEN` | — | Optional temporary credential token |
-| `CLYP_S3_REGION` | `us-east-1` | Must match the MinIO/S3 deployment region |
-| `CLYP_MAX_FILE_SIZE` | `250MB` | Per-file limit |
-| `CLYP_MAX_FILES_PER_SHARE` | `20` | Files per share |
-| `CLYP_MAX_SHARE_SIZE` | `500MB` | Total share size |
-| `CLYP_DEFAULT_SHARE_LIFETIME` | `2h` | Default expiration |
-| `CLYP_MAX_SHARE_LIFETIME` | `24h` | Hard maximum |
-| `CLYP_UPLOAD_WINDOW` | `1h` | Pending-upload deadline |
-| `CLYP_CODE_LENGTH` | `8` | Numeric code digits |
-| `CLYP_CODE_DISCOVERY_LIFETIME` | `10m` | Code discovery window |
-| `CLYP_PENDING_ACCESS_LIFETIME` | `5m` | Pending approval window |
-| `CLYP_MAX_CONCURRENT_UPLOADS` | `3` | Per share |
-| `CLYP_MAX_CONCURRENT_DOWNLOADS` | `5` | Per share |
-| `CLYP_MAX_SESSIONS_PER_IP` | `10` | Active sessions |
-| `CLYP_RECIPIENT_CAPABILITY_LIFETIME` | `30m` | Access-claim capability lifetime |
-| `CLYP_DOWNLOAD_LEASE_LIFETIME` | `5m` | One logical download |
-| `CLYP_CODE_KEY_VERSION` | `1` | HMAC key version for new codes |
-| `CLYP_CODE_HMAC_KEY` | generated in local mode | Base64 or hex; required in cloud mode |
-| `CLYP_CODE_HMAC_KEY_PREVIOUS` | — | Previous key for rotation overlap |
-| `CLYP_STUN_URLS` | — | Comma-separated STUN URLs |
-| `CLYP_TURN_URLS` | — | Comma-separated TURN/TURNS URLs; requires shared secret |
-| `CLYP_TURN_SHARED_SECRET` | — | Server-only coturn REST secret; minimum 16 characters |
-| `CLYP_TURN_CREDENTIAL_LIFETIME` | `10m` | Maximum lifetime for issued TURN credentials |
-| `CLYP_CLEANUP_INTERVAL` | `1m` | Worker sweep interval |
-| `CLYP_RATE_LIMIT_TRUST_PROXY` | `false` | Honor `X-Forwarded-For` / `X-Real-IP` |
-| `CLYP_RATE_LIMIT_RESOLVE_PER_MINUTE` | `30` | Code resolutions per client address |
-| `CLYP_RATE_LIMIT_REQUESTS_PER_MINUTE` | `10` | Approval requests per client address |
-| `CLYP_RATE_LIMIT_CLAIMS_PER_MINUTE` | `20` | Claims per client address |
-| `CLYP_RATE_LIMIT_PER_CODE` | `60` | Attempts per code over its discovery lifetime |
-| `CLYP_RATE_LIMIT_PIN_FAILURES` | `5` | Wrong PINs tolerated before delays |
-| `CLYP_RATE_LIMIT_PIN_BASE_DELAY` | `1s` | First PIN penalty, doubling thereafter |
-| `CLYP_RATE_LIMIT_PIN_MAX_DELAY` | `1m` | PIN penalty cap |
-| `CLYP_WORKER_HTTP_ADDR` | `127.0.0.1:8081` | Worker liveness, readiness, and metrics listener; `off` disables it |
+```sh
+docker build -f backend/Dockerfile backend
+```
 
-Local mode generates an ephemeral code key on start, so codes issued before a
-restart stop resolving. Supply `CLYP_CODE_HMAC_KEY` to keep code lookup stable
-across restarts.
+### Frontend
 
-Throttling counters are in memory: they reset on restart and are not shared
-between instances. Enable `CLYP_RATE_LIMIT_TRUST_PROXY` only when every request
-arrives through a reverse proxy you control; otherwise a client can forge its
-forwarded address.
+Requires Bun.
 
-Sizes accept plain byte counts or `KB`, `MB`, `GB`, and `TB` suffixes.
+```sh
+cd frontend
+bun install
+bun run dev
+bunx tsc --noEmit
+```
 
-For S3/MinIO, configure the endpoint with an `http://` or `https://` scheme.
-Create the bucket before starting the API and worker; the application checks
-that it exists but will not create it or change its policy. The credentials
-need bucket listing/location access and object read, write, and delete access;
-large-object writes also use S3 multipart operations. In-progress chunks and
-metadata are stored under the reserved `.__clyp-internal/` prefix and excluded
-from normal object listing. Keep bucket versioning disabled, or configure a
-version-expiration lifecycle policy: deleting an object in a versioned bucket
-can leave older versions stored. Use reasonably sized upload chunks (for
-example, 5 MiB or larger) to avoid excessive temporary objects. The current
-storage adapter serializes writes within one process, so run one API instance
-until cross-instance upload locking is implemented.
+Focused frontend checks can also be run with Bun:
 
-The API and worker expose `/healthz` for liveness and `/readyz` for readiness;
-readiness checks the database and writable object storage. The worker's
-observability listener is loopback-only by default. Both processes expose
-Prometheus text metrics at `/metrics`, including request counts and durations;
-the worker also reports sweep attempts, failures, last-success time, duration,
-and cleanup changes.
+```sh
+bun lib/api/client.test.ts
+bun lib/auth/recovery-file.test.ts
+bun lib/format.test.ts
+```
 
-## Status
-
-Implemented:
-
-- Share creation with a one-time management capability, management
-  authentication, scope checks, close/revoke/extend lifecycle routes, pre-
-  activation metadata updates, and deletion that clears uploads, items, download
-  leases, approval requests, access codes and capabilities while keeping only the
-  `DELETED` share row.
-- Item listing for accessible shares through `GET /v1/shares/{id}/items`.
-- Inline text and note items through `POST /v1/shares/{id}/items`. They count
-  against the share's file and size limits, activate a pending share on their
-  first item, and list and download beside file items.
-- SQLite (local) and PostgreSQL (cloud) persistence with goose migrations, sqlc,
-  and a shared repository conformance suite.
-- Filesystem resumable storage with offset/size enforcement, atomic
-  finalization, range reads, and cleanup primitives.
-- S3-compatible storage for MinIO/cloud with durable resumable chunks, range
-  reads, object listing, health checks, and integration tests.
-- Resumable upload sessions: create, read, chunk write via `Upload-Offset`,
-  complete into an item, and abort; completion activates the share.
-- Numeric access codes with HMAC lookup over a versioned key ring, read-only
-  resolution, sender approval requests, PIN verification, and single-use claims
-  that issue a share-scoped recipient capability.
-- Download claims and leases: one logical download per lease, range-scoped
-  streaming as an attachment, completion that counts against the share's
-  download limit, and release without counting.
-- Cleanup worker sweeping expired shares, stalled pending shares, expired
-  approval requests, expired delivery reservations, abandoned in-progress uploads
-  (which release the quota they hold), expired access codes, deletions whose
-  purge did not finish, and finalized objects no upload session references.
-  Expired shares are purged from configured object storage; interrupted purges
-  are retried. Sweep metrics distinguish these purges from deletion retries.
-- Throttling on the public access endpoints: per-IP attempt budgets for
-  resolution, approval requests, and claims, one shared attempt budget per code
-  and client, and progressive delays after repeated wrong PINs.
-
-Not yet implemented: STUN/TURN deployment and connectivity verification, browser
-DataChannels, transfer of file bytes, automatic hybrid fallback, shared
-throttling across instances, durable security records, cross-instance upload
-locking, and the embedded frontend. Direct completion currently records only a
-metadata-only item and recipient-attested SHA-256; it cannot prove the browser
-transferred those bytes. File uploads and downloads still go through the
-backend and configured object storage. See `../PROGRESS.md` for the full
-tracker.
-
-### Direct/hybrid signaling prototype
-
-The backend has a single-process signaling prototype; it is not deployed and
-does not move file content. Management callers with the invite permission
-create a direct or hybrid session at
-`POST /v1/shares/{id}/transfers`. The response contains a short-lived sender
-ticket. An authorized recipient first requests approval at
-`POST /v1/shares/{id}/transfers/{transferID}/join-requests`. The sender can
-poll pending requests at
-`GET /v1/shares/{id}/transfers/{transferID}/join-requests`, then approve or
-reject one with `POST .../join-requests/{requestID}/approve` or `/reject`.
-Requests expire after two minutes, are idempotent per recipient capability,
-and are limited to ten per transfer. Approval revalidates the recipient
-capability, reserves shared delivery capacity, binds the capability, and
-approves the request in one database transaction. Only after approval can the
-recipient request a ticket at
-`POST /v1/shares/{id}/transfers/{transferID}/recipient-ticket`. The sender can
-request a replacement ticket at
-`POST /v1/shares/{id}/transfers/{transferID}/sender-ticket`.
-Transfer sessions and join requests are persisted in PostgreSQL/SQLite.
-Unexpired sessions, approvals, and persisted ticket hashes survive an API
-restart. Live ticket maps, WebSocket peers, and signaling payloads do not.
-The Hub remains process-local, so this is not multi-instance signaling.
-
-Both participants connect to
-`GET /v1/transfers/{transferID}/signal` and send the ticket in the first
-WebSocket text frame as `{"type":"authenticate","ticket":"..."}`. Tickets are
-single-use, expire after at most 30 seconds, and are not accepted in URLs.
-Their SHA-256 hashes and consuming state are durable in PostgreSQL/SQLite.
-Cloud mode also fans signaling and lifecycle messages through PostgreSQL
-`LISTEN/NOTIFY`; local mode uses an in-process broker. WebSocket peers themselves
-remain attached to their API process.
-signaling currently relays role-checked offers, answers, and ICE candidates,
-tracks transport connection state, and permits sender cancellation or a
-transition of a hybrid session into fallback state. A hybrid sender can start
-fallback with `POST /v1/shares/{id}/transfers/{transferID}/fallback-upload`;
-the endpoint returns or creates the correlated resumable upload and atomically
-transfers the existing delivery reservation from direct to server route.
-The first fallback upload must start within `CLYP_FALLBACK_START_LIFETIME`
-(default two minutes); existing uploads remain resumable.
-Lifecycle changes are persisted; a restart restores session metadata but not
-live connections or signaling order. Parent capability and share state are
-revalidated on connection and for every message.
-The in-memory coordinator supports only one API instance.
-
-After a direct transfer, the recipient can call
-`POST /v1/shares/{id}/transfers/{transferID}/complete` with the received
-SHA-256. The server verifies the recipient capability bound to the session,
-commits the direct reservation created during sender approval, stores a
-metadata-only direct item, and increments the share's download count once in the
-same PostgreSQL/SQLite transaction. Server claims and direct transfers use the
-same `delivery_reservations` table and quota accounting. Repeating the request
-returns the same item without incrementing the count again. Because the server
-never receives direct bytes, the hash is a recipient attestation rather than an
-independently verified integrity check. Server-mediated download endpoints do
-not attempt to stream direct items.
-
-An authorized sender or recipient can request ICE server configuration from
-`GET /v1/shares/{id}/transfers/{transferID}/sender-ice-servers` or
-`GET /v1/shares/{id}/transfers/{transferID}/recipient-ice-servers`. The
-recipient ICE `GET` is read-only and requires prior sender approval and a
-recipient ticket for the bound capability. TURN credentials use the coturn REST
-HMAC-SHA1 format and expire no later than either the configured
-credential lifetime or the transfer expiry. Create a transfer with
-`"relay_only": true` to require TURN; this is rejected unless TURN URLs and a
-valid shared secret are configured. These settings issue credentials only:
-coturn/STUN provisioning, firewall restrictions, relay quotas, destination
-restrictions, health monitoring, and browser connectivity tests remain
-operational requirements. Do not expose a TURN server as an unrestricted relay.
-
-Do not expose this endpoint through a separate-origin frontend until an
-explicit origin allowlist is configured, and do not deploy it until the reverse
-proxy forwards WebSocket upgrade headers. No proxy or production deployment
-changes have been made for signaling.
+The frontend reads its API base URL from its runtime configuration; see
+`frontend/`.

@@ -1,0 +1,28 @@
+export const SHARE_ID_PATTERN = /^shr_[a-z0-9]{12}$/
+export const MANAGEMENT_KEY_PATTERN = /^clyp_[A-Za-z0-9_-]{43}$/
+export const ACCESS_CODE_PATTERN = /^\d{6}$/
+export const PIN_PATTERN = /^\d{4,8}$/
+
+export const MAX_FILE_BYTES = 50 * 1024 * 1024
+export const MAX_DIRECT_FILES = 20
+export const MAX_DIRECT_BYTES = 250 * 1024 * 1024
+export const MAX_TEXT_BYTES = 100_000
+export const MAX_NAME_LENGTH = 255
+
+export const LIFETIME_OPTIONS = [
+  { seconds: 3600, label: '1 hour' },
+  { seconds: 7200, label: '2 hours' },
+  { seconds: 86_400, label: '1 day' },
+] as const
+
+export function validateFileName(name: string): string | null {
+  const trimmed = name.trim()
+  if (trimmed.length === 0) return 'Enter a name for this item.'
+  if (trimmed.length > MAX_NAME_LENGTH) return `Names can be up to ${MAX_NAME_LENGTH} characters.`
+  if (/[\\/]/.test(trimmed)) return 'Names cannot contain slashes.'
+  return null
+}
+
+export function utf8ByteLength(text: string): number {
+  return new TextEncoder().encode(text).byteLength
+}

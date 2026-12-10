@@ -1,0 +1,6 @@
+{
+  "schemaVersion": 1,
+  "deployment": "local",
+  "apiBasePath": "",
+  "transport": "http"
+}

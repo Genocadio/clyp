@@ -1,0 +1,307 @@
+'use client'
+
+import { useCallback, useEffect, useState } from 'react'
+import { Alert } from '@/components/ui/alert'
+import { ApprovalGate } from '@/features/access/approval-gate'
+import { CodeForm } from '@/features/access/code-form'
+import { RecipientItems } from '@/features/access/recipient-items'
+import { LiveRoomPanel } from '@/features/create/live-room-panel'
+import { RoomApprovalWait } from '@/features/create/room-approval-wait'
+import { useApi } from '@/lib/api/api-context'
+import type { RecipientSession, ResolveResult, RoomJoinResponse } from '@/lib/api/types'
+import type { ScanTarget } from './qr-scanner-sheet'
+import {
+  publishSessionState,
+  RECEIVE_ROOM_SESSION_KEY,
+  RECIPIENT_SHARE_SESSION_KEY,
+  useSessionUi,
+} from '@/lib/session/session-ui-context'
+import {
+  loadOutgoingRoomFiles,
+  loadReceivedRoomFiles,
+  purgeExpiredRoomFiles,
+} from '@/lib/session/room-file-storage'
+import type { ReceivedLiveFile } from '@/features/create/use-live-room'
+
+interface ResolvedCode {
+  code: string
+  resolution: ResolveResult
+}
+
+interface PersistedRoomSession {
+  phase?: string
+  code?: string
+  roomID?: string
+  participantToken?: string
+  statusToken?: string
+  response?: RoomJoinResponse
+}
+
+interface ReceiveFlowProps {
+  /** Set on /s/{shareId}, or after scanning a share link, so the code must belong to that share. */
+  expectedShareId?: string
+}
+
+export function ReceiveFlow({ expectedShareId }: ReceiveFlowProps) {
+  const { api } = useApi()
+  const { clearRoomStorageError } = useSessionUi()
+  const [linkShareId, setLinkShareId] = useState<string | undefined>(expectedShareId)
+  const [resolved, setResolved] = useState<ResolvedCode | null>(null)
+  const [session, setSession] = useState<RecipientSession | null>(null)
+  const [initialCode, setInitialCode] = useState('')
+  const [roomJoin, setRoomJoin] = useState<{ code: string; response: RoomJoinResponse } | null>(null)
+  const [sessionPersistenceError, setSessionPersistenceError] = useState<string | null>(null)
+  const [liveRoom, setLiveRoom] = useState<{
+    roomID: string
+    roomCode: string
+    participantToken: string
+    files: File[]
+    receivedFiles: ReceivedLiveFile[]
+  } | null>(null)
+
+  const persistReceiveRoom = useCallback((record: unknown) => {
+    try {
+      window.sessionStorage.setItem(RECEIVE_ROOM_SESSION_KEY, JSON.stringify(record))
+      setSessionPersistenceError(null)
+    } catch (error) {
+      setSessionPersistenceError(error instanceof Error ? error.message : 'Could not save this session for refresh.')
+    }
+    publishSessionState('receive')
+  }, [])
+
+  useEffect(() => {
+    let activeEffect = true
+    async function initialize() {
+      const savedRecipient = window.sessionStorage.getItem(RECIPIENT_SHARE_SESSION_KEY)
+      if (savedRecipient) {
+        let record: RecipientSession | null = null
+        try {
+          record = JSON.parse(savedRecipient) as RecipientSession
+        } catch {
+          record = null
+        }
+        if (
+          record?.share_id &&
+          record.capability_token &&
+          record.expires_at &&
+          Date.parse(record.expires_at) > Date.now()
+        ) {
+          if (activeEffect) {
+            setSession(record)
+            publishSessionState('receive')
+          }
+          return
+        }
+        window.sessionStorage.removeItem(RECIPIENT_SHARE_SESSION_KEY)
+        publishSessionState(null)
+      }
+
+      const savedRoom = window.sessionStorage.getItem(RECEIVE_ROOM_SESSION_KEY)
+      if (savedRoom) {
+        let record: PersistedRoomSession | null = null
+        try {
+          record = JSON.parse(savedRoom) as PersistedRoomSession
+        } catch {
+          record = null
+        }
+        if (record?.phase === 'active' && record.code && record.roomID && record.participantToken) {
+          let files: File[] = []
+          let receivedFiles: ReceivedLiveFile[] = []
+          try {
+            await purgeExpiredRoomFiles()
+            clearRoomStorageError()
+            const restoredFiles = await Promise.all([
+              loadOutgoingRoomFiles(record.roomID),
+              loadReceivedRoomFiles(record.roomID),
+            ])
+            files = restoredFiles[0]
+            receivedFiles = restoredFiles[1]
+          } catch (error) {
+            if (activeEffect) {
+              setSessionPersistenceError(error instanceof Error ? error.message : 'Could not restore local room files.')
+            }
+          }
+          if (activeEffect) {
+            setLiveRoom({
+              roomID: record.roomID,
+              roomCode: record.code,
+              participantToken: record.participantToken,
+              files,
+              receivedFiles,
+            })
+            publishSessionState('receive')
+          }
+          return
+        }
+        if (record?.phase === 'pending' && record.code && record.statusToken && record.response?.request) {
+          if (activeEffect) {
+            setRoomJoin({ code: record.code, response: record.response })
+            publishSessionState('receive')
+          }
+          return
+        }
+        window.sessionStorage.removeItem(RECEIVE_ROOM_SESSION_KEY)
+        publishSessionState(null)
+      }
+
+      const code = /^#(?:code|room)=(\d{6})$/.exec(window.location.hash)?.[1] ?? ''
+      if (!code || !activeEffect) return
+      setInitialCode(code)
+      window.history.replaceState(null, '', `${window.location.pathname}${window.location.search}`)
+    }
+    void initialize()
+    return () => {
+      activeEffect = false
+    }
+  }, [clearRoomStorageError])
+
+  function reset() {
+    setResolved(null)
+    setSession(null)
+    setRoomJoin(null)
+    setLiveRoom(null)
+    window.sessionStorage.removeItem(RECEIVE_ROOM_SESSION_KEY)
+    window.sessionStorage.removeItem(RECIPIENT_SHARE_SESSION_KEY)
+    setSessionPersistenceError(null)
+    publishSessionState(null)
+  }
+
+  const handleResolved = useCallback((code: string, resolution: ResolveResult) => {
+    setInitialCode('')
+    setResolved({ code, resolution })
+  }, [])
+
+  const handleRoomRequested = useCallback((code: string, response: RoomJoinResponse) => {
+    setInitialCode('')
+    setRoomJoin({ code, response })
+    persistReceiveRoom({
+      phase: 'pending',
+      code,
+      response,
+      statusToken: response.status_token,
+    })
+  }, [persistReceiveRoom])
+
+  const handleClaimed = useCallback((claimed: RecipientSession) => {
+    setSession(claimed)
+    try {
+      window.sessionStorage.setItem(RECIPIENT_SHARE_SESSION_KEY, JSON.stringify(claimed))
+      setSessionPersistenceError(null)
+    } catch (error) {
+      setSessionPersistenceError(error instanceof Error ? error.message : 'Could not save this session for refresh.')
+    }
+    publishSessionState('receive')
+  }, [])
+
+  const handleScanned = useCallback((target: ScanTarget) => {
+    if ('roomCode' in target) {
+      setInitialCode(target.roomCode)
+      return
+    }
+    setLinkShareId(target.shareId)
+  }, [])
+
+  if (session) {
+    return (
+      <div className="flex min-h-0 flex-1 flex-col gap-3">
+        {sessionPersistenceError ? (
+          <Alert tone="danger" role="alert">
+            This session could not be saved for refresh: {sessionPersistenceError}. It will end if you reload this tab.
+          </Alert>
+        ) : null}
+        <RecipientItems session={session} onEnd={reset} />
+      </div>
+    )
+  }
+
+  if (liveRoom) {
+    return (
+      <div className="flex min-h-0 flex-1 flex-col gap-3">
+        {sessionPersistenceError ? (
+          <Alert tone="danger" role="alert">
+            This session could not be saved for refresh: {sessionPersistenceError}.
+          </Alert>
+        ) : null}
+        <LiveRoomPanel
+          roomID={liveRoom.roomID}
+          roomCode={liveRoom.roomCode}
+          participantToken={liveRoom.participantToken}
+          files={liveRoom.files}
+          initialReceivedFiles={liveRoom.receivedFiles}
+          api={api}
+          onLeave={() => {
+            setLiveRoom(null)
+            setRoomJoin(null)
+            setSessionPersistenceError(null)
+            window.sessionStorage.removeItem(RECEIVE_ROOM_SESSION_KEY)
+            publishSessionState(null)
+          }}
+          onFilesAdded={(files) => setLiveRoom((current) => current ? { ...current, files: [...current.files, ...files] } : current)}
+        />
+      </div>
+    )
+  }
+
+  if (roomJoin) {
+    const { request, status_token: statusToken, participant_token: participantToken } = roomJoin.response
+    return (
+      <div className="flex min-h-0 flex-1 flex-col gap-3">
+        {sessionPersistenceError ? (
+          <Alert tone="danger" role="alert">
+            This connection request could not be saved for refresh: {sessionPersistenceError}.
+          </Alert>
+        ) : null}
+        <RoomApprovalWait
+          api={api}
+          request={request}
+          statusToken={statusToken}
+          onApproved={() => {
+            const room = {
+              roomID: request.room_id,
+              roomCode: roomJoin.code,
+              participantToken,
+              files: [],
+              receivedFiles: [],
+            }
+            persistReceiveRoom({
+              phase: 'active',
+              code: room.roomCode,
+              roomID: room.roomID,
+              participantToken: room.participantToken,
+            })
+            setLiveRoom(room)
+            setRoomJoin(null)
+          }}
+          onCancel={() => {
+            setRoomJoin(null)
+            setInitialCode('')
+            setSessionPersistenceError(null)
+            window.sessionStorage.removeItem(RECEIVE_ROOM_SESSION_KEY)
+            publishSessionState(null)
+          }}
+        />
+      </div>
+    )
+  }
+
+  if (resolved) {
+    return (
+      <ApprovalGate
+        code={resolved.code}
+        resolution={resolved.resolution}
+        onClaimed={handleClaimed}
+        onUseDifferentCode={reset}
+      />
+    )
+  }
+
+  return (
+    <CodeForm
+      expectedShareId={linkShareId}
+      initialCode={initialCode}
+      onScanned={handleScanned}
+      onRoomRequested={handleRoomRequested}
+      onResolved={handleResolved}
+    />
+  )
+}

@@ -1,0 +1,207 @@
+@import 'tailwindcss';
+@import 'tw-animate-css';
+@import 'shadcn/tailwind.css';
+
+/* Light is the default palette; the .dark class (set from the system or the menu) swaps in the dark ramp. */
+:root {
+  color-scheme: light;
+  --background: #e8edf2;
+  --foreground: #17212b;
+  --surface: #e8edf2;
+  --muted: #dbe2e9;
+  --muted-foreground: #526273;
+  --border: #cfd8e1;
+  --input: #b9c5d1;
+  --primary: #0b7a68;
+  --primary-foreground: #ffffff;
+  --secondary: #dbe2e9;
+  --secondary-foreground: #17212b;
+  --accent: #d3ece6;
+  --accent-foreground: #0b5f51;
+  --ring: #0b7a68;
+  --destructive: #c2412d;
+  --destructive-foreground: #ffffff;
+  --success: #1d7f56;
+  --warning: #9a6612;
+  --qr-surface: #f5f8f7;
+  --neu-light: #ffffff;
+  --neu-dark: #c2cbd5;
+  --radius: 1rem;
+}
+
+.dark {
+  color-scheme: dark;
+  --background: #0a0e13;
+  --foreground: #eaf1f6;
+  --surface: #0a0e13;
+  --muted: #1d2732;
+  --muted-foreground: #94a3b3;
+  --border: #26323f;
+  --input: #3d4b5b;
+  --primary: #5ad9bd;
+  --primary-foreground: #04201a;
+  --secondary: #1d2732;
+  --secondary-foreground: #eaf1f6;
+  --accent: #14312d;
+  --accent-foreground: #a9f2df;
+  --ring: #5ad9bd;
+  --destructive: #ff8072;
+  --destructive-foreground: #2a0c08;
+  --success: #6fe3a4;
+  --warning: #f7c96e;
+  --qr-surface: #f5f8f7;
+  --neu-light: #1a222c;
+  --neu-dark: #05080c;
+}
+
+@theme inline {
+  --font-sans: var(--font-plex-sans), ui-sans-serif, system-ui, sans-serif;
+  --font-mono: var(--font-plex-mono), ui-monospace, monospace;
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-surface: var(--surface);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-ring: var(--ring);
+  --color-destructive: var(--destructive);
+  --color-destructive-foreground: var(--destructive-foreground);
+  --color-success: var(--success);
+  --color-warning: var(--warning);
+  --color-qr: var(--qr-surface);
+  --radius-sm: calc(var(--radius) - 4px);
+  --radius-md: calc(var(--radius) - 2px);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) + 4px);
+  --animate-radar: radar 2.8s cubic-bezier(0.2, 0.6, 0.3, 1) infinite;
+  --animate-pop: pop 0.45s cubic-bezier(0.2, 0.9, 0.3, 1.2) both;
+  --animate-rise: rise 0.4s cubic-bezier(0.2, 0.8, 0.2, 1) both;
+  --animate-key: key-bob 3.2s ease-in-out infinite;
+}
+
+/* Neumorphism: a raised surface and a pressed (inset) surface, both lit from the top left. */
+@utility neu-raised {
+  box-shadow: 6px 6px 14px var(--neu-dark), -6px -6px 14px var(--neu-light);
+}
+
+@utility neu-pressed {
+  box-shadow: inset 4px 4px 9px var(--neu-dark), inset -4px -4px 9px var(--neu-light);
+}
+
+@keyframes key-bob {
+  0%,
+  100% {
+    transform: translateY(0) rotate(-10deg);
+  }
+  50% {
+    transform: translateY(-6px) rotate(8deg);
+  }
+}
+
+@keyframes radar {
+  0% {
+    transform: scale(0.35);
+    opacity: 0.7;
+  }
+  100% {
+    transform: scale(1.7);
+    opacity: 0;
+  }
+}
+
+@keyframes pop {
+  from {
+    transform: scale(0.6);
+    opacity: 0;
+  }
+  to {
+    transform: scale(1);
+    opacity: 1;
+  }
+}
+
+@keyframes rise {
+  from {
+    opacity: 0;
+    transform: translateY(10px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes sheet-up {
+  from {
+    transform: translateY(100%);
+  }
+  to {
+    transform: none;
+  }
+}
+
+/* Bottom sheet built on the native dialog. Unlayered so Tailwind preflight cannot reset its placement. */
+dialog.clyp-sheet {
+  margin: auto 0 0;
+  width: 100%;
+  max-width: 28rem;
+  max-height: 88dvh;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-bottom: 0;
+  border-radius: 1.5rem 1.5rem 0 0;
+  background: var(--surface);
+  color: var(--foreground);
+  overflow: auto;
+}
+
+dialog.clyp-sheet[open] {
+  animation: sheet-up 0.32s cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+dialog.clyp-sheet::backdrop {
+  background: rgb(0 0 0 / 0.6);
+}
+
+@media (min-width: 768px) {
+  dialog.clyp-sheet {
+    margin: auto;
+    border-bottom: 1px solid var(--border);
+    border-radius: 1.5rem;
+    max-height: 80dvh;
+  }
+}
+
+@layer base {
+  html {
+    -webkit-text-size-adjust: 100%;
+  }
+  body {
+    @apply bg-background text-foreground;
+    line-height: 1.5;
+    -webkit-tap-highlight-color: transparent;
+  }
+  :focus-visible {
+    outline: 2px solid var(--ring);
+    outline-offset: 2px;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    *,
+    *::before,
+    *::after {
+      animation-duration: 0.01ms !important;
+      transition-duration: 0.01ms !important;
+    }
+    .animate-radar,
+    .animate-key {
+      animation: none;
+    }
+  }
+}
