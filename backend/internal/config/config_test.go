@@ -81,6 +81,9 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.Storage.Driver != "filesystem" {
 		t.Errorf("Storage.Driver = %q, want filesystem", cfg.Storage.Driver)
 	}
+	if cfg.Limits.CodeLength != 6 {
+		t.Errorf("CodeLength = %d, want 6", cfg.Limits.CodeLength)
+	}
 	if cfg.Limits.MaxFileSize != DefaultMaxFileSize {
 		t.Errorf("MaxFileSize = %d, want %d", cfg.Limits.MaxFileSize, DefaultMaxFileSize)
 	}
@@ -92,6 +95,15 @@ func TestLoadDefaults(t *testing.T) {
 	}
 	if cfg.TURN.CredentialLifetime != DefaultTURNCredentialLifetime {
 		t.Errorf("TURN.CredentialLifetime = %s, want %s", cfg.TURN.CredentialLifetime, DefaultTURNCredentialLifetime)
+	}
+}
+
+func TestLoadRejectsNonSixDigitCodeLength(t *testing.T) {
+	clearEnv(t)
+	t.Setenv("CLYP_CODE_LENGTH", "8")
+
+	if _, err := Load(); err == nil {
+		t.Fatal("Load() error = nil, want rejection of non-six-digit codes")
 	}
 }
 

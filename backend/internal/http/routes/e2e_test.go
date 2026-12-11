@@ -63,7 +63,7 @@ func newStack(t *testing.T) *httptest.Server {
 		MaxConcurrentUploads: 3,
 	}, nil)
 
-	codeManager, err := access.NewCodeManager(8, 1, map[int][]byte{1: bytes.Repeat([]byte{0x2b}, 32)})
+	codeManager, err := access.NewCodeManager(6, 1, map[int][]byte{1: bytes.Repeat([]byte{0x2b}, 32)})
 	if err != nil {
 		t.Fatalf("NewCodeManager() error = %v", err)
 	}
@@ -240,8 +240,8 @@ func TestAccessAndDownloadFlow(t *testing.T) {
 		t.Fatalf("issue code status = %d, want %d", status, http.StatusCreated)
 	}
 	code := stringField(t, issued, "code")
-	if len(code) != 8 {
-		t.Fatalf("code = %q, want 8 digits", code)
+	if len(code) != 6 {
+		t.Fatalf("code = %q, want 6 digits", code)
 	}
 
 	// 4. Resolving is read-only, so it is safe for link scanners to hit twice.

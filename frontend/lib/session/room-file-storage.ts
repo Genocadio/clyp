@@ -4,6 +4,7 @@ export interface PersistedReceivedFile {
   fromID: string
   blob: Blob
   sha256: string
+  receivedAt?: number
 }
 
 interface RoomFileRecord {

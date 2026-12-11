@@ -40,7 +40,7 @@ func newHarnessWith(t *testing.T, limits accessservice.Limits) (dbpkg.Store, *ac
 		}
 	})
 
-	manager, err := access.NewCodeManager(8, 1, map[int][]byte{1: bytes.Repeat([]byte{0x11}, 32)})
+	manager, err := access.NewCodeManager(6, 1, map[int][]byte{1: bytes.Repeat([]byte{0x11}, 32)})
 	if err != nil {
 		t.Fatalf("NewCodeManager() error = %v", err)
 	}
@@ -98,8 +98,8 @@ func TestIssueAndResolveCode(t *testing.T) {
 	if err != nil {
 		t.Fatalf("IssueCode() error = %v", err)
 	}
-	if len(issued.Plaintext) != 8 {
-		t.Fatalf("code length = %d, want 8", len(issued.Plaintext))
+	if len(issued.Plaintext) != 6 {
+		t.Fatalf("code length = %d, want 6", len(issued.Plaintext))
 	}
 	for _, r := range issued.Plaintext {
 		if r < '0' || r > '9' {

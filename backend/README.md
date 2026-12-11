@@ -107,7 +107,7 @@ under `data/`. Cloud mode defaults to S3-compatible storage and requires
 | `CLYP_DEFAULT_SHARE_LIFETIME` | `2h` | Default expiration |
 | `CLYP_MAX_SHARE_LIFETIME` | `24h` | Hard maximum |
 | `CLYP_UPLOAD_WINDOW` | `1h` | Pending-upload deadline |
-| `CLYP_CODE_LENGTH` | `8` | Numeric code digits |
+| `CLYP_CODE_LENGTH` | `6` | Room and share codes use six digits; other values are rejected |
 | `CLYP_CODE_DISCOVERY_LIFETIME` | `10m` | Code discovery window |
 | `CLYP_PENDING_ACCESS_LIFETIME` | `5m` | Pending approval window |
 | `CLYP_MAX_CONCURRENT_UPLOADS` | `3` | Per share |

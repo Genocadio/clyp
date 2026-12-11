@@ -4,6 +4,7 @@ import { expect, test, type Browser, type BrowserContext, type Page } from '@pla
 declare global {
   interface Window {
     __clypPeerConnections: RTCPeerConnection[]
+    __clypRoomSockets: WebSocket[]
   }
 }
 
@@ -41,6 +42,7 @@ function originWithHost(host: string): string {
 async function monitorWebRTC(context: BrowserContext): Promise<void> {
   await context.addInitScript(() => {
     const peers: RTCPeerConnection[] = []
+    const sockets: WebSocket[] = []
     const NativePeerConnection = window.RTCPeerConnection
     const TrackedPeerConnection = new Proxy(NativePeerConnection, {
       construct(target, args, newTarget) {
@@ -58,6 +60,23 @@ async function monitorWebRTC(context: BrowserContext): Promise<void> {
       configurable: true,
       writable: true,
       value: TrackedPeerConnection,
+    })
+    const NativeWebSocket = window.WebSocket
+    const TrackedWebSocket = new Proxy(NativeWebSocket, {
+      construct(target, args, newTarget) {
+        const socket = Reflect.construct(target, args, newTarget) as WebSocket
+        window.__clypRoomSockets.push(socket)
+        return socket
+      },
+    })
+    Object.defineProperty(window, '__clypRoomSockets', {
+      configurable: true,
+      value: sockets,
+    })
+    Object.defineProperty(window, 'WebSocket', {
+      configurable: true,
+      writable: true,
+      value: TrackedWebSocket,
     })
   })
 }
@@ -135,7 +154,7 @@ async function createRoomPair(browser: Browser, pin?: string): Promise<RoomPair>
   }
 
   await expect(receiver.getByRole('heading', { name: 'Waiting for approval' })).toBeVisible()
-  await sender.getByRole('button', { name: 'Accept & start' }).click()
+  await sender.getByRole('button', { name: 'Accept & start for receiver 1' }).click()
   await expect(sender.getByText('2 participants connected')).toBeVisible()
   await expect(receiver.getByText('2 participants connected')).toBeVisible()
   await expect.poll(async () => getConnectionEvidence(sender), { timeout: 30_000 }).toEqual(
@@ -158,19 +177,16 @@ async function sendTestFile(sender: Page, name: string, content: string): Promis
     mimeType: 'text/plain',
     buffer: Buffer.from(content),
   })
-  await expect(sender.getByText('sent', { exact: true })).toBeVisible({ timeout: 45_000 })
+  const transfer = sender.getByRole('list', { name: 'Room activity' })
+    .getByRole('listitem')
+    .filter({ has: sender.getByRole('button', { name: `Expand filename ${name}` }) })
+  await expect(transfer).toContainText(/Sent to Peer 1/, { timeout: 45_000 })
 }
 
 async function approveRejoin(owner: Page, rejoining: Page): Promise<void> {
   const approve = owner.getByRole('button', { name: /Approve participant/ })
-  await expect.poll(async () => {
-    return (
-      (await approve.count()) > 0 ||
-      (await owner.getByText('2 participants connected').count()) > 0
-    )
-  }, { timeout: 30_000 }).toBe(true)
-
-  if (await approve.count()) await approve.first().click()
+  await expect(approve.first()).toBeVisible({ timeout: 30_000 })
+  await approve.first().click()
   await expect(rejoining.getByText('2 participants connected')).toBeVisible({ timeout: 30_000 })
 }
 
@@ -204,10 +220,258 @@ test('discovers a PIN-protected room from its QR URL, transfers directly, and re
     expect(await readFile(directDownloadPath!)).toEqual(Buffer.from(content))
 
     await pair.sender.reload()
-    await expect(pair.sender.getByRole('heading', { name: 'Live room' })).toBeVisible()
+    await expect(pair.sender.getByRole('button', { name: 'Add member' })).toBeVisible()
+    await expect(pair.sender.getByRole('button', { name: 'Choose files to send' })).toBeDisabled()
+    await expect(pair.sender.getByRole('button', { name: 'Write a note' })).toBeDisabled()
+    await pair.sender.getByRole('button', { name: 'Add member' }).click()
+    await expect(pair.sender.getByText(pair.roomCode, { exact: true })).toBeVisible()
+    const qrDialog = pair.sender.getByRole('dialog', { name: 'Scan to join this room' })
+    await pair.sender.getByRole('button', { name: 'Add member' }).hover()
+    await pair.sender.mouse.down()
+    await pair.sender.waitForTimeout(700)
+    await pair.sender.mouse.up()
+    await expect(qrDialog).toBeVisible()
+    await qrDialog.getByRole('button', { name: 'Close' }).click()
+    await approveRejoin(pair.receiver, pair.sender)
+    await expect(pair.receiver.getByText(fileName, { exact: true })).toBeVisible()
+
+    const restoredFile = 'after-signaling-reconnect.txt'
+    await sendTestFile(pair.sender, restoredFile, 'sent after signaling reconnection')
+    await expect(pair.receiver.getByRole('button', { name: `Download ${restoredFile}` })).toBeVisible()
+
+    await pair.sender.evaluate(() => {
+      const socket = [...window.__clypRoomSockets].reverse().find((candidate) =>
+        candidate.readyState === WebSocket.OPEN && new URL(candidate.url).pathname.endsWith('/signal'),
+      )
+      if (!socket) throw new Error('No open signaling socket to interrupt.')
+      socket.close()
+    })
+    await expect(pair.sender.getByRole('button', { name: 'Attach files' })).toBeDisabled()
+    await expect(pair.sender.getByRole('button', { name: 'Write a note' })).toBeDisabled()
+    await approveRejoin(pair.receiver, pair.sender)
+    const signalingRecoveryFile = 'after-socket-reconnect.txt'
+    await sendTestFile(pair.sender, signalingRecoveryFile, 'sent after same-session signaling recovery')
+    await expect(pair.receiver.getByRole('button', { name: `Download ${signalingRecoveryFile}` })).toBeVisible()
+
+    await pair.sender.getByRole('button', { name: 'Write a note' }).click()
+    await pair.sender.getByRole('textbox', { name: 'Note for connected peers' }).fill('note waits for the connection')
+    await pair.sender.evaluate(() => {
+      const peer = window.__clypPeerConnections.find((connection) => connection.connectionState === 'connected')
+      if (!peer) throw new Error('No connected peer to interrupt.')
+      peer.close()
+    })
+    await expect(pair.sender.getByRole('button', { name: 'Send note' })).toBeDisabled()
+    await expect(pair.sender.getByRole('button', { name: 'Send note' })).toBeEnabled({ timeout: 30_000 })
+    await pair.sender.getByRole('button', { name: 'Send note' }).click()
+    await expect(pair.receiver.getByRole('button', { name: /Expand note Note-\d+\.txt/ })).toContainText('note waits for the connection')
+
+    const reconnectedFile = 'after-reconnect.txt'
+    await sendTestFile(pair.sender, reconnectedFile, 'sent after WebRTC reconnection')
+    await expect(pair.receiver.getByRole('button', { name: `Download ${reconnectedFile}` })).toBeVisible()
+  } finally {
+    await Promise.all([pair.senderContext.close(), pair.receiverContext.close()])
+  }
+})
+
+test('room composer keeps file selection compact and supports drag and drop', async ({ browser }) => {
+  const pair = await createRoomPair(browser)
+  try {
+    await pair.senderContext.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: senderOrigin })
+    await expect(pair.sender.getByRole('button', { name: 'Choose files to send' })).toBeVisible()
+    await expect(pair.sender.getByRole('button', { name: 'Write a note' })).toBeVisible()
+    await expect(pair.sender.getByRole('button', { name: 'Attach files' })).toBeHidden()
+    const addMember = pair.sender.getByRole('button', { name: 'Add member' })
+    await addMember.click()
+    await expect(pair.sender.getByText(pair.roomCode, { exact: true })).toBeVisible()
+    await expect.poll(() => pair.sender.evaluate(() => navigator.clipboard.readText())).toBe(pair.roomCode)
+
+    await addMember.hover()
+    await pair.sender.mouse.down()
+    await pair.sender.waitForTimeout(700)
+    await pair.sender.mouse.up()
+    const qrDialog = pair.sender.getByRole('dialog', { name: 'Scan to join this room' })
+    await expect(qrDialog).toBeVisible()
+    await qrDialog.getByRole('button', { name: 'Close' }).click()
+
+    const chosenFile = 'chat-attachment.txt'
+    const fileChooser = pair.sender.waitForEvent('filechooser')
+    await pair.sender.getByRole('button', { name: 'Choose files to send' }).click()
+    await (await fileChooser).setFiles({
+      name: chosenFile,
+      mimeType: 'text/plain',
+      buffer: Buffer.from('sent from the central button'),
+    })
+    await expect(pair.receiver.getByRole('button', { name: `Download ${chosenFile}` })).toBeVisible()
+    await expect(pair.sender.getByRole('button', { name: 'Attach files' })).toBeVisible()
+    await expect(pair.sender.getByRole('list', { name: 'Room activity' })).toContainText(chosenFile)
+    await expect(pair.receiver.getByRole('list', { name: 'Room activity' })).toContainText(chosenFile)
+
+    const droppedFile = 'dropped-room-file.txt'
+    const dataTransfer = await pair.sender.evaluateHandle(({ name, content }) => {
+      const transfer = new DataTransfer()
+      transfer.items.add(new File([content], name, { type: 'text/plain' }))
+      return transfer
+    }, { name: droppedFile, content: 'sent by dropping onto the room' })
+    await pair.sender.evaluate((transfer) => {
+      window.dispatchEvent(new DragEvent('dragenter', { bubbles: true, dataTransfer: transfer }))
+    }, dataTransfer)
+    await expect(pair.sender.getByText('Drop files to send directly')).toBeVisible()
+    await pair.sender.evaluate((transfer) => {
+      window.dispatchEvent(new DragEvent('drop', { bubbles: true, dataTransfer: transfer }))
+    }, dataTransfer)
+    await expect(pair.receiver.getByRole('button', { name: `Download ${droppedFile}` })).toBeVisible()
+
+    await pair.sender.reload()
+    await expect(pair.sender.getByRole('button', { name: 'Add member' })).toBeVisible()
+    await pair.sender.getByRole('button', { name: 'Add member' }).click()
     await expect(pair.sender.getByText(pair.roomCode, { exact: true })).toBeVisible()
     await approveRejoin(pair.receiver, pair.sender)
-    await expect(pair.receiver.getByText(`${fileName} · ${Buffer.byteLength(content)} B`)).toBeVisible()
+    await expect(pair.receiver.getByRole('button', { name: `Download ${droppedFile}` })).toBeVisible()
+  } finally {
+    await Promise.all([pair.senderContext.close(), pair.receiverContext.close()])
+  }
+})
+
+test('shows outbound and inbound progress in the room chat', async ({ browser }) => {
+  const pair = await createRoomPair(browser)
+  const fileName = 'large-progress-e2e-file-with-long-name-for-expansion.bin'
+
+  try {
+    const fileChooser = pair.sender.waitForEvent('filechooser')
+    await pair.sender.getByRole('button', { name: 'Attach files' }).click()
+    await (await fileChooser).setFiles({
+      name: fileName,
+      mimeType: 'application/octet-stream',
+      buffer: Buffer.alloc(12 * 1024 * 1024, 97),
+    })
+
+    await expect(pair.sender.getByRole('progressbar', { name: `Sending ${fileName} to Peer 1` })).toBeVisible()
+    await expect(pair.receiver.getByRole('progressbar', { name: `Receiving ${fileName} from Peer 1` })).toBeVisible()
+    const senderFileName = pair.sender.getByRole('button', { name: `Expand filename ${fileName}` })
+    const receiverFileName = pair.receiver.getByRole('button', { name: `Expand filename ${fileName}` })
+    const senderActivityItem = pair.sender.getByRole('list', { name: 'Room activity' }).getByRole('listitem').filter({ has: senderFileName })
+    const receiverActivityItem = pair.receiver.getByRole('list', { name: 'Room activity' }).getByRole('listitem').filter({ has: receiverFileName })
+    await expect(senderActivityItem).toContainText('Started')
+    await expect(receiverActivityItem).toContainText(/Started|Received/)
+    await expect(senderFileName).not.toContainText(fileName)
+    await senderFileName.click()
+    await expect(pair.sender.getByRole('button', { name: `Shorten filename ${fileName}` })).toContainText(fileName)
+    await expect(receiverFileName).toBeVisible()
+    await expect(pair.receiver.getByRole('button', { name: `Download ${fileName}` })).toBeVisible({ timeout: 30_000 })
+    await pair.receiver.getByRole('button', { name: `Expand filename ${fileName}` }).click()
+    await expect(pair.receiver.getByRole('button', { name: `Shorten filename ${fileName}` })).toContainText(fileName)
+  } finally {
+    await Promise.all([pair.senderContext.close(), pair.receiverContext.close()])
+  }
+})
+
+test('room host can disconnect a peer from the expanded avatar stack', async ({ browser }) => {
+  const pair = await createRoomPair(browser)
+  const thirdContext = await browser.newContext()
+  await monitorWebRTC(thirdContext)
+  const thirdPeer = await thirdContext.newPage()
+
+  try {
+    const joinURL = new URL(appURL('/receive', receiverOrigin))
+    joinURL.hash = `code=${pair.roomCode}`
+    await thirdPeer.goto(joinURL.href)
+    await expect(thirdPeer.getByRole('heading', { name: 'Waiting for approval' })).toBeVisible()
+
+    const approveButton = pair.sender.getByRole('button', { name: 'Approve participant 1' })
+    await expect(approveButton).toBeVisible({ timeout: 30_000 })
+    await approveButton.click()
+    await expect(pair.sender.getByText('3 participants connected')).toBeVisible()
+    await expect(thirdPeer.getByText('3 participants connected')).toBeVisible()
+
+    await pair.sender.getByRole('button', { name: 'Expand avatars for 3 participants' }).click()
+    const disconnectButton = pair.sender.getByRole('button', { name: 'Disconnect peer 1' })
+    await expect(disconnectButton).toBeVisible()
+    await disconnectButton.click()
+
+    await expect(pair.receiver.getByText('You were removed from this room.')).toBeVisible()
+    await expect(pair.sender.getByText('2 participants connected')).toBeVisible()
+    await expect(thirdPeer.getByText('2 participants connected')).toBeVisible()
+  } finally {
+    await Promise.all([pair.senderContext.close(), pair.receiverContext.close(), thirdContext.close()])
+  }
+})
+
+test('returns to compose with a fresh room QR when the active room is unavailable', async ({ browser }) => {
+  const pair = await createRoomPair(browser)
+  try {
+    await pair.sender.route('**/v1/rooms/*/ice-servers', (route) => route.fulfill({
+      status: 404,
+      contentType: 'application/json',
+      body: JSON.stringify({ error: { code: 'room_unavailable', message: 'room is unavailable' } }),
+    }))
+    await pair.sender.evaluate(() => {
+      const socket = [...window.__clypRoomSockets].reverse().find((candidate) =>
+        candidate.readyState === WebSocket.OPEN && new URL(candidate.url).pathname.endsWith('/signal'),
+      )
+      if (!socket) throw new Error('No open signaling socket to interrupt.')
+      socket.close()
+    })
+
+    await expect(pair.sender.getByRole('button', { name: 'Send directly' })).toBeVisible({ timeout: 15_000 })
+    await expect(pair.sender.getByRole('button', { name: 'Add member' })).toBeHidden()
+    await expect.poll(() => readPairingCode(pair.sender)).not.toBe(pair.roomCode)
+  } finally {
+    await Promise.all([pair.senderContext.close(), pair.receiverContext.close()])
+  }
+})
+
+test('exits the room when its only peer is explicitly disconnected', async ({ browser }) => {
+  const pair = await createRoomPair(browser)
+  try {
+    await pair.sender.getByRole('button', { name: 'Expand avatars for 2 participants' }).click()
+    await pair.sender.getByRole('button', { name: 'Disconnect peer 1' }).click()
+
+    await expect(pair.sender.getByRole('button', { name: 'Send directly' })).toBeVisible({ timeout: 15_000 })
+    await expect.poll(() => readPairingCode(pair.sender)).not.toBe(pair.roomCode)
+  } finally {
+    await Promise.all([pair.senderContext.close(), pair.receiverContext.close()])
+  }
+})
+
+test('sends live-room notes as selectable and copyable text', async ({ browser }) => {
+  const pair = await createRoomPair(browser)
+  const noteText = 'const roomCode = "123456"\nawait connect(roomCode)'
+
+  try {
+    await pair.sender.setViewportSize({ width: 390, height: 844 })
+    await pair.receiver.setViewportSize({ width: 390, height: 844 })
+    const senderScrollHeight = await pair.sender.evaluate(() => Math.max(document.documentElement.scrollHeight, document.body.scrollHeight))
+    expect(senderScrollHeight).toBeLessThanOrEqual(844)
+    await expect(pair.sender.getByRole('button', { name: 'Choose files to send' })).toBeVisible()
+    await pair.sender.getByRole('button', { name: 'Write a note' }).click()
+    await expect(pair.sender.getByRole('button', { name: 'Attach files' })).toBeHidden()
+    await expect(pair.sender.getByRole('button', { name: 'Choose files to send' })).toBeHidden()
+    await expect(pair.sender.getByRole('button', { name: 'Close note' })).toBeVisible()
+    await expect(pair.sender.getByRole('button', { name: 'Minimize note editor' })).toBeVisible()
+    await expect(pair.sender.getByRole('button', { name: 'Add member' })).toBeHidden()
+    await pair.sender.getByRole('button', { name: 'Minimize note editor' }).click()
+    await expect(pair.sender.getByRole('button', { name: 'Add member' })).toBeVisible()
+    await pair.sender.getByRole('button', { name: 'Maximize note editor' }).click()
+    await expect(pair.sender.getByRole('button', { name: 'Add member' })).toBeHidden()
+    const editorScrollHeight = await pair.sender.evaluate(() => Math.max(document.documentElement.scrollHeight, document.body.scrollHeight))
+    expect(editorScrollHeight).toBeLessThanOrEqual(844)
+    await pair.sender.getByRole('textbox', { name: 'Note for connected peers' }).fill(noteText)
+    await pair.sender.getByRole('button', { name: 'Send note' }).click()
+    await expect(pair.sender.getByRole('button', { name: 'Attach files' })).toBeVisible()
+
+    const noteToggle = pair.receiver.getByRole('button', { name: /Expand note Note-\d+\.txt/ })
+    await expect(noteToggle).toBeVisible({ timeout: 30_000 })
+    await expect(noteToggle).toContainText('const roomCode = "123456"')
+    await expect(noteToggle).toContainText('await connect(roomCode)')
+    await expect(noteToggle).not.toContainText('.txt')
+    await noteToggle.click()
+    const notePreview = pair.receiver.getByLabel(/Selectable text from Note-\d+\.txt/)
+    await expect(notePreview).toHaveText(noteText, { timeout: 30_000 })
+    const copyButton = pair.receiver.getByRole('button', { name: /Copy Note-\d+\.txt/ })
+    await pair.receiverContext.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: receiverOrigin })
+    await copyButton.click()
+    await expect(pair.receiver.getByRole('button', { name: /Copied Note-\d+\.txt/ })).toBeVisible()
+    await expect.poll(() => pair.receiver.evaluate(() => navigator.clipboard.readText())).toBe(noteText)
   } finally {
     await Promise.all([pair.senderContext.close(), pair.receiverContext.close()])
   }
@@ -234,7 +498,7 @@ test('converts a direct transfer into a protected share and downloads it after a
 
     await expect(pair.sender.getByRole('heading', { name: 'Your files' })).toBeVisible()
     const accessDetails = pair.sender.getByRole('button', { name: 'Share details; hold to copy access code' })
-    await expect(accessDetails.locator('code')).toHaveText(/^\d{8}$/)
+    await expect(accessDetails.locator('code')).toHaveText(/^\d{6}$/)
     const shareCode = (await accessDetails.locator('code').innerText()).trim()
     const shareId = await pair.sender.evaluate(() => {
       const raw = window.sessionStorage.getItem('clyp.active-share-session.v1')

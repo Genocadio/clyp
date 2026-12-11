@@ -94,6 +94,7 @@ export interface CreateShareResponse {
 export interface LiveRoom {
   id: string
   code?: string
+  mode?: 'session' | 'quick_send'
   expires_at: string
 }
 
@@ -107,6 +108,7 @@ export interface RoomJoinRequest {
   id: string
   room_id: string
   status: 'pending' | 'approved' | 'rejected' | 'expired'
+  mode?: 'session' | 'quick_send'
   created_at: string
   expires_at: string
 }

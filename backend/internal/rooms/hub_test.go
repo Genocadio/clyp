@@ -98,6 +98,89 @@ func TestRoomJoinRequiresApprovalAndRelaysBetweenMultipleParticipants(t *testing
 	}
 }
 
+func TestRoomHostCanRemoveConnectedParticipant(t *testing.T) {
+	hub := NewHub(nil)
+	created, err := hub.Create(context.Background())
+	if err != nil {
+		t.Fatalf("Create() error = %v", err)
+	}
+	if _, err := hub.Activate(created.Room.ID, created.ParticipantToken); err != nil {
+		t.Fatalf("Activate() error = %v", err)
+	}
+	hostTicket, err := hub.IssueTicket(created.Room.ID, created.ParticipantToken)
+	if err != nil {
+		t.Fatalf("IssueTicket(host) error = %v", err)
+	}
+	host, err := hub.join(created.Room.ID, hostTicket.Token)
+	if err != nil {
+		t.Fatalf("join(host) error = %v", err)
+	}
+	defer hub.detach(host)
+
+	joinParticipant := func() (*peer, string) {
+		t.Helper()
+		request, _, token, err := hub.RequestJoin(created.Room.Code, "")
+		if err != nil {
+			t.Fatalf("RequestJoin() error = %v", err)
+		}
+		if _, err := hub.DecideJoin(created.Room.ID, request.ID, created.ParticipantToken, true); err != nil {
+			t.Fatalf("DecideJoin() error = %v", err)
+		}
+		ticket, err := hub.IssueTicket(created.Room.ID, token)
+		if err != nil {
+			t.Fatalf("IssueTicket(participant) error = %v", err)
+		}
+		joined, err := hub.join(created.Room.ID, ticket.Token)
+		if err != nil {
+			t.Fatalf("join(participant) error = %v", err)
+		}
+		return joined, token
+	}
+
+	removed, removedToken := joinParticipant()
+	defer hub.detach(removed)
+	remaining, remainingToken := joinParticipant()
+	defer hub.detach(remaining)
+
+	for len(removed.participant.outbound) > 0 {
+		<-removed.participant.outbound
+	}
+	for len(host.participant.outbound) > 0 {
+		<-host.participant.outbound
+	}
+	for len(remaining.participant.outbound) > 0 {
+		<-remaining.participant.outbound
+	}
+
+	if err := hub.RemoveParticipant(created.Room.ID, remainingToken, removed.participantID); !errors.Is(err, ErrUnauthenticated) {
+		t.Fatalf("RemoveParticipant(non-host) error = %v, want ErrUnauthenticated", err)
+	}
+	if err := hub.RemoveParticipant(created.Room.ID, created.ParticipantToken, host.participantID); !errors.Is(err, ErrPeerUnavailable) {
+		t.Fatalf("RemoveParticipant(host) error = %v, want ErrPeerUnavailable", err)
+	}
+	if err := hub.RemoveParticipant(created.Room.ID, created.ParticipantToken, removed.participantID); err != nil {
+		t.Fatalf("RemoveParticipant(host) error = %v", err)
+	}
+	if got := <-removed.participant.outbound; got.Type != "peer_status" || got.Status != "removed" || got.ParticipantID != removed.participantID {
+		t.Fatalf("removed participant received %#v", got)
+	}
+	if got := <-remaining.participant.outbound; got.Type != "peer_status" || got.Status != "disconnected" || got.ParticipantID != removed.participantID {
+		t.Fatalf("remaining participant received %#v", got)
+	}
+	if _, err := hub.IssueTicket(created.Room.ID, removedToken); !errors.Is(err, ErrUnauthenticated) {
+		t.Fatalf("IssueTicket(removed participant) error = %v, want ErrUnauthenticated", err)
+	}
+	participants, err := hub.ListParticipants(created.Room.ID, created.ParticipantToken)
+	if err != nil {
+		t.Fatalf("ListParticipants() error = %v", err)
+	}
+	for _, participant := range participants {
+		if participant.ID == removed.participantID {
+			t.Fatalf("removed participant %q is still listed", participant.ID)
+		}
+	}
+}
+
 func TestRoomPINIsRequiredVerifiedAndInvalidatesPendingJoinsWhenChanged(t *testing.T) {
 	hub := NewHub(nil)
 	created, err := hub.Create(context.Background())
@@ -294,6 +377,50 @@ func TestRoomReservationCanBindUploadCodeOrBeReleased(t *testing.T) {
 	}
 }
 
+func TestOnlyConnectedNonHostCanCloseRoomWhenAlone(t *testing.T) {
+	hub := NewHub(func() time.Time { return time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC) })
+	created, err := hub.Create(context.Background())
+	if err != nil {
+		t.Fatalf("Create() error = %v", err)
+	}
+	if _, err := hub.Activate(created.Room.ID, created.ParticipantToken); err != nil {
+		t.Fatalf("Activate() error = %v", err)
+	}
+	hostTicket, err := hub.IssueTicket(created.Room.ID, created.ParticipantToken)
+	if err != nil {
+		t.Fatalf("IssueTicket(host) error = %v", err)
+	}
+	host, err := hub.join(created.Room.ID, hostTicket.Token)
+	if err != nil {
+		t.Fatalf("join(host) error = %v", err)
+	}
+	request, _, participantToken, err := hub.RequestJoin(created.Room.Code, "")
+	if err != nil {
+		t.Fatalf("RequestJoin() error = %v", err)
+	}
+	if _, err := hub.DecideJoin(created.Room.ID, request.ID, created.ParticipantToken, true); err != nil {
+		t.Fatalf("DecideJoin() error = %v", err)
+	}
+	participantTicket, err := hub.IssueTicket(created.Room.ID, participantToken)
+	if err != nil {
+		t.Fatalf("IssueTicket(participant) error = %v", err)
+	}
+	if _, err := hub.join(created.Room.ID, participantTicket.Token); err != nil {
+		t.Fatalf("join(participant) error = %v", err)
+	}
+
+	if err := hub.Close(created.Room.ID, participantToken); !errors.Is(err, ErrUnauthenticated) {
+		t.Fatalf("Close(connected peer) error = %v, want ErrUnauthenticated", err)
+	}
+	hub.detach(host)
+	if err := hub.Close(created.Room.ID, participantToken); err != nil {
+		t.Fatalf("Close(only connected peer) error = %v", err)
+	}
+	if hub.IsCodeReserved(created.Room.Code) {
+		t.Fatal("closed room code remained reserved")
+	}
+}
+
 func TestRoomCodeAllocationChecksPersistentCodes(t *testing.T) {
 	checks := 0
 	hub := NewHub(nil, WithCodeInUse(func(_ context.Context, _ string) (bool, error) {
@@ -377,5 +504,333 @@ func TestRoomMeshSupportsThreePeersAndTargetedMessages(t *testing.T) {
 	}
 	if len(host.participant.outbound) != 0 || len(first.participant.outbound) != 0 {
 		t.Fatal("a peer other than the addressed participant received signaling")
+	}
+}
+
+func TestLeaveClosesRoomAndDropsRemainingParticipantWhenOnlyOneRemains(t *testing.T) {
+	for _, hostLeaves := range []bool{false, true} {
+		name := "guest_leaves"
+		if hostLeaves {
+			name = "host_leaves"
+		}
+		t.Run(name, func(t *testing.T) {
+			hub := NewHub(nil)
+			created, err := hub.Create(context.Background())
+			if err != nil {
+				t.Fatalf("Create() error = %v", err)
+			}
+			if _, err := hub.Activate(created.Room.ID, created.ParticipantToken); err != nil {
+				t.Fatalf("Activate() error = %v", err)
+			}
+			hostTicket, _ := hub.IssueTicket(created.Room.ID, created.ParticipantToken)
+			host, err := hub.join(created.Room.ID, hostTicket.Token)
+			if err != nil {
+				t.Fatalf("join(host) error = %v", err)
+			}
+			req, _, guestToken, err := hub.RequestJoin(created.Room.Code, "")
+			if err != nil {
+				t.Fatalf("RequestJoin() error = %v", err)
+			}
+			if _, err := hub.DecideJoin(created.Room.ID, req.ID, created.ParticipantToken, true); err != nil {
+				t.Fatalf("DecideJoin() error = %v", err)
+			}
+			guestTicket, _ := hub.IssueTicket(created.Room.ID, guestToken)
+			guest, err := hub.join(created.Room.ID, guestTicket.Token)
+			if err != nil {
+				t.Fatalf("join(guest) error = %v", err)
+			}
+			for _, current := range []*peer{host, guest} {
+				for len(current.participant.outbound) > 0 {
+					<-current.participant.outbound
+				}
+			}
+
+			leaving, leavingToken := guest, guestToken
+			remaining, remainingToken := host, created.ParticipantToken
+			if hostLeaves {
+				leaving, leavingToken = host, created.ParticipantToken
+				remaining, remainingToken = guest, guestToken
+			}
+
+			if err := hub.Leave(created.Room.ID, leavingToken); err != nil {
+				t.Fatalf("Leave() error = %v", err)
+			}
+			firstMsg := <-remaining.participant.outbound
+			if firstMsg.Type != "peer_status" || firstMsg.Status != "left" || firstMsg.ParticipantID != leaving.participantID {
+				t.Fatalf("remaining first message = %#v, want left for %q", firstMsg, leaving.participantID)
+			}
+			secondMsg := <-remaining.participant.outbound
+			if secondMsg.Type != "peer_status" || secondMsg.Status != "room_closed" || secondMsg.ParticipantID != remaining.participantID {
+				t.Fatalf("remaining second message = %#v, want room_closed for %q", secondMsg, remaining.participantID)
+			}
+			if _, err := hub.GetRoom(created.Room.ID, remainingToken); !errors.Is(err, ErrNotFound) {
+				t.Fatalf("GetRoom(after solo leave) error = %v, want ErrNotFound", err)
+			}
+			if hub.IsCodeReserved(created.Room.Code) {
+				t.Fatal("room code remained reserved after room closed on leave")
+			}
+			// Subsequent detach from WebSocket cleanup must be a safe no-op.
+			hub.detach(leaving)
+			hub.detach(remaining)
+		})
+	}
+}
+
+func TestLeaveKeepsRoomOpenWhenMoreThanOneParticipantRemains(t *testing.T) {
+	hub := NewHub(nil)
+	created, err := hub.Create(context.Background())
+	if err != nil {
+		t.Fatalf("Create() error = %v", err)
+	}
+	if _, err := hub.Activate(created.Room.ID, created.ParticipantToken); err != nil {
+		t.Fatalf("Activate() error = %v", err)
+	}
+	hostTicket, _ := hub.IssueTicket(created.Room.ID, created.ParticipantToken)
+	host, err := hub.join(created.Room.ID, hostTicket.Token)
+	if err != nil {
+		t.Fatalf("join(host) error = %v", err)
+	}
+	joinGuest := func() (*peer, string) {
+		t.Helper()
+		req, _, token, err := hub.RequestJoin(created.Room.Code, "")
+		if err != nil {
+			t.Fatalf("RequestJoin() error = %v", err)
+		}
+		if _, err := hub.DecideJoin(created.Room.ID, req.ID, created.ParticipantToken, true); err != nil {
+			t.Fatalf("DecideJoin() error = %v", err)
+		}
+		ticket, _ := hub.IssueTicket(created.Room.ID, token)
+		joined, err := hub.join(created.Room.ID, ticket.Token)
+		if err != nil {
+			t.Fatalf("join() error = %v", err)
+		}
+		return joined, token
+	}
+	first, firstToken := joinGuest()
+	second, secondToken := joinGuest()
+	for _, current := range []*peer{host, first, second} {
+		for len(current.participant.outbound) > 0 {
+			<-current.participant.outbound
+		}
+	}
+
+	// Host leaves while 2 other connected participants remain: room stays open.
+	if err := hub.Leave(created.Room.ID, created.ParticipantToken); err != nil {
+		t.Fatalf("Leave(host) error = %v", err)
+	}
+	for _, remaining := range []*peer{first, second} {
+		msg := <-remaining.participant.outbound
+		if msg.Type != "peer_status" || msg.Status != "left" || msg.ParticipantID != host.participantID {
+			t.Fatalf("remaining received %#v, want left for host %q", msg, host.participantID)
+		}
+		if len(remaining.participant.outbound) != 0 {
+			t.Fatalf("unexpected extra message in remaining outbound: %#v", <-remaining.participant.outbound)
+		}
+	}
+	if _, _, err := hub.RequestRejoin(created.Room.ID, created.ParticipantToken); !errors.Is(err, ErrUnauthenticated) {
+		t.Fatalf("RequestRejoin(left host) error = %v, want ErrUnauthenticated", err)
+	}
+	if err := hub.forward(first, Message{Type: "offer", To: second.participantID, SDP: "v=0"}); err != nil {
+		t.Fatalf("forward(first to second after host left) error = %v", err)
+	}
+	if got := <-second.participant.outbound; got.Type != "offer" || got.From != first.participantID {
+		t.Fatalf("second received %#v, want offer from first", got)
+	}
+
+	// Now first leaves, leaving only second (1 remaining): room closes and second is dropped.
+	if err := hub.Leave(created.Room.ID, firstToken); err != nil {
+		t.Fatalf("Leave(first) error = %v", err)
+	}
+	leftMsg := <-second.participant.outbound
+	if leftMsg.Type != "peer_status" || leftMsg.Status != "left" || leftMsg.ParticipantID != first.participantID {
+		t.Fatalf("second first message = %#v, want left for %q", leftMsg, first.participantID)
+	}
+	closedMsg := <-second.participant.outbound
+	if closedMsg.Type != "peer_status" || closedMsg.Status != "room_closed" || closedMsg.ParticipantID != second.participantID {
+		t.Fatalf("second second message = %#v, want room_closed for %q", closedMsg, second.participantID)
+	}
+	if _, err := hub.GetRoom(created.Room.ID, secondToken); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("GetRoom(after second leave) error = %v, want ErrNotFound", err)
+	}
+}
+
+func TestConnectionDropDistinguishedFromExplicitLeave(t *testing.T) {
+	hub := NewHub(nil)
+	created, err := hub.Create(context.Background())
+	if err != nil {
+		t.Fatalf("Create() error = %v", err)
+	}
+	if _, err := hub.Activate(created.Room.ID, created.ParticipantToken); err != nil {
+		t.Fatalf("Activate() error = %v", err)
+	}
+	hostTicket, _ := hub.IssueTicket(created.Room.ID, created.ParticipantToken)
+	host, _ := hub.join(created.Room.ID, hostTicket.Token)
+	req, _, guestToken, _ := hub.RequestJoin(created.Room.Code, "")
+	_, _ = hub.DecideJoin(created.Room.ID, req.ID, created.ParticipantToken, true)
+	guestTicket, _ := hub.IssueTicket(created.Room.ID, guestToken)
+	guest, _ := hub.join(created.Room.ID, guestTicket.Token)
+	for len(host.participant.outbound) > 0 {
+		<-host.participant.outbound
+	}
+
+	// Unintentional connection drop keeps the room open and sends "disconnected" for rejoin.
+	hub.detach(guest)
+	msg := <-host.participant.outbound
+	if msg.Type != "peer_status" || msg.Status != "disconnected" || msg.ParticipantID != guest.participantID {
+		t.Fatalf("host received %#v after detach, want disconnected", msg)
+	}
+	if len(host.participant.outbound) != 0 {
+		t.Fatalf("unexpected extra message after detach: %#v", <-host.participant.outbound)
+	}
+	if _, _, err := hub.RequestRejoin(created.Room.ID, guestToken); err != nil {
+		t.Fatalf("RequestRejoin(after connection drop) error = %v, want nil", err)
+	}
+}
+
+func TestQuickSendAutoApprovesFirstReceiverAndSupportsUpgradeToSession(t *testing.T) {
+	hub := NewHub(nil)
+	created, err := hub.Create(context.Background())
+	if err != nil {
+		t.Fatalf("Create() error = %v", err)
+	}
+	room, err := hub.ActivateWithMode(created.Room.ID, created.ParticipantToken, "quick_send")
+	if err != nil || room.Mode != "quick_send" {
+		t.Fatalf("ActivateWithMode(quick_send) = %#v, %v", room, err)
+	}
+	hostTicket, err := hub.IssueTicket(created.Room.ID, created.ParticipantToken)
+	if err != nil {
+		t.Fatalf("IssueTicket(host) error = %v", err)
+	}
+	host, err := hub.join(created.Room.ID, hostTicket.Token)
+	if err != nil {
+		t.Fatalf("join(host) error = %v", err)
+	}
+
+	req, _, guestToken, err := hub.RequestJoin(created.Room.Code, "")
+	if err != nil {
+		t.Fatalf("RequestJoin(quick_send) error = %v", err)
+	}
+	if req.Status != "approved" || req.Mode != "quick_send" {
+		t.Fatalf("RequestJoin(quick_send) = %#v, want approved quick_send", req)
+	}
+	guestTicket, err := hub.IssueTicket(created.Room.ID, guestToken)
+	if err != nil {
+		t.Fatalf("IssueTicket(auto-approved guest) error = %v", err)
+	}
+	guest, err := hub.join(created.Room.ID, guestTicket.Token)
+	if err != nil {
+		t.Fatalf("join(guest) error = %v", err)
+	}
+	for _, current := range []*peer{host, guest} {
+		for len(current.participant.outbound) > 0 {
+			<-current.participant.outbound
+		}
+	}
+
+	upgraded, err := hub.UpgradeToSession(created.Room.ID, created.ParticipantToken)
+	if err != nil || upgraded.Mode != "session" {
+		t.Fatalf("UpgradeToSession() = %#v, %v", upgraded, err)
+	}
+	for _, current := range []*peer{host, guest} {
+		msg := <-current.participant.outbound
+		if msg.Type != "peer_status" || msg.Status != "session_upgraded" {
+			t.Fatalf("participant received %#v, want session_upgraded", msg)
+		}
+	}
+
+	// Both peers can detach and reconnect immediately during the UI handoff without rejoin approval.
+	hub.detach(host)
+	hub.detach(guest)
+	if _, err := hub.IssueTicket(created.Room.ID, created.ParticipantToken); err != nil {
+		t.Fatalf("IssueTicket(host after upgrade) error = %v", err)
+	}
+	if _, err := hub.IssueTicket(created.Room.ID, guestToken); err != nil {
+		t.Fatalf("IssueTicket(guest after upgrade) error = %v", err)
+	}
+}
+
+func TestQuickSendMutualSessionUpgradeRequestApproveAndDecline(t *testing.T) {
+	hub := NewHub(nil)
+	created, err := hub.Create(context.Background())
+	if err != nil {
+		t.Fatalf("Create() error = %v", err)
+	}
+	if _, err := hub.ActivateWithMode(created.Room.ID, created.ParticipantToken, "quick_send"); err != nil {
+		t.Fatalf("ActivateWithMode() error = %v", err)
+	}
+	hostTicket, _ := hub.IssueTicket(created.Room.ID, created.ParticipantToken)
+	host, _ := hub.join(created.Room.ID, hostTicket.Token)
+	_, _, guestToken, err := hub.RequestJoin(created.Room.Code, "")
+	if err != nil {
+		t.Fatalf("RequestJoin() error = %v", err)
+	}
+	guestTicket, _ := hub.IssueTicket(created.Room.ID, guestToken)
+	guest, _ := hub.join(created.Room.ID, guestTicket.Token)
+	for _, current := range []*peer{host, guest} {
+		for len(current.participant.outbound) > 0 {
+			<-current.participant.outbound
+		}
+	}
+
+	// Receiver requests session upgrade -> host receives session_upgrade_requested.
+	_, upgraded, err := hub.RequestSessionUpgrade(created.Room.ID, guestToken)
+	if err != nil || upgraded {
+		t.Fatalf("RequestSessionUpgrade(guest) = upgraded:%v, err:%v; want false, nil", upgraded, err)
+	}
+	reqMsg := <-host.participant.outbound
+	if reqMsg.Type != "peer_status" || reqMsg.Status != "session_upgrade_requested" || reqMsg.ParticipantID != guest.participantID {
+		t.Fatalf("host received %#v, want session_upgrade_requested", reqMsg)
+	}
+
+	// Host declines -> guest receives session_upgrade_declined.
+	_, upgraded, err = hub.DecideSessionUpgrade(created.Room.ID, created.ParticipantToken, false)
+	if err != nil || upgraded {
+		t.Fatalf("DecideSessionUpgrade(reject) = upgraded:%v, err:%v; want false, nil", upgraded, err)
+	}
+	decMsg := <-guest.participant.outbound
+	if decMsg.Type != "peer_status" || decMsg.Status != "session_upgrade_declined" {
+		t.Fatalf("guest received %#v, want session_upgrade_declined", decMsg)
+	}
+
+	// Host requests session upgrade -> guest receives request -> guest approves -> both upgraded.
+	_, upgraded, err = hub.RequestSessionUpgrade(created.Room.ID, created.ParticipantToken)
+	if err != nil || upgraded {
+		t.Fatalf("RequestSessionUpgrade(host) = upgraded:%v, err:%v; want false, nil", upgraded, err)
+	}
+	if msg := <-guest.participant.outbound; msg.Status != "session_upgrade_requested" {
+		t.Fatalf("guest received %#v, want session_upgrade_requested", msg)
+	}
+	room, upgraded, err := hub.DecideSessionUpgrade(created.Room.ID, guestToken, true)
+	if err != nil || !upgraded || room.Mode != "session" {
+		t.Fatalf("DecideSessionUpgrade(approve) = %#v, upgraded:%v, err:%v", room, upgraded, err)
+	}
+	for _, current := range []*peer{host, guest} {
+		if msg := <-current.participant.outbound; msg.Status != "session_upgraded" {
+			t.Fatalf("peer received %#v, want session_upgraded", msg)
+		}
+	}
+}
+
+func TestActiveQuickSendRoomCanBindSameCodeToLink(t *testing.T) {
+	hub := NewHub(nil)
+	created, err := hub.Create(context.Background())
+	if err != nil {
+		t.Fatalf("Create() error = %v", err)
+	}
+	if _, err := hub.ActivateWithMode(created.Room.ID, created.ParticipantToken, "quick_send"); err != nil {
+		t.Fatalf("ActivateWithMode() error = %v", err)
+	}
+	code, err := hub.BindCodeToLink(created.Room.ID, created.ParticipantToken)
+	if err != nil {
+		t.Fatalf("BindCodeToLink(active quick_send) error = %v", err)
+	}
+	if code != created.Room.Code {
+		t.Fatalf("bound code = %q, want %q", code, created.Room.Code)
+	}
+	if err := hub.ReleaseReservation(created.Room.ID, created.ParticipantToken); err != nil {
+		t.Fatalf("ReleaseReservation(after link binding) error = %v", err)
+	}
+	if hub.IsCodeReserved(created.Room.Code) {
+		t.Fatal("code remained reserved in hub after releasing link binding")
 	}
 }

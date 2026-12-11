@@ -102,6 +102,7 @@ func (h *Hub) ServeSignal(w http.ResponseWriter, r *http.Request, roomID string)
 	}()
 	go func() {
 		defer close(writerDone)
+		defer conn.Close()
 		writeRoomPump(r.Context(), conn, joined)
 	}()
 	defer func() {
@@ -147,6 +148,9 @@ func writeRoomPump(ctx context.Context, conn *websocket.Conn, joined *peer) {
 				return
 			}
 			if err := conn.WriteJSON(message); err != nil {
+				return
+			}
+			if message.Type == "peer_status" && (message.Status == "removed" || message.Status == "room_closed") {
 				return
 			}
 		case <-ticker.C:

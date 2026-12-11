@@ -64,6 +64,15 @@ bun lib/format.test.ts
 The frontend reads its API base URL from its runtime configuration; see
 `frontend/`.
 
+For LAN device testing through a development proxy, set
+`CLYP_DEV_ALLOWED_ORIGINS` to the comma-separated hostnames or IPs used by the
+devices (for example, `192.168.0.3`) so Next.js allows the development HMR
+connection. The development app uses its current origin for WebSocket
+signaling; if the API is served on a different origin, set
+`NEXT_PUBLIC_CLYP_DEV_API_ORIGIN` to that backend origin. A same-origin proxy
+should forward `/v1` HTTP and WebSocket requests to the Go dev server and other
+paths to Next.js. Leave both variables unset for normal local development.
+
 ### Browser sharing tests
 
 The Playwright suite exercises QR/code room discovery, PIN-gated WebRTC

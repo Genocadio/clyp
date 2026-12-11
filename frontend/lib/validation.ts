@@ -1,6 +1,6 @@
 export const SHARE_ID_PATTERN = /^shr_[a-z2-7]{26}$/
 export const MANAGEMENT_KEY_PATTERN = /^clyp_[A-Za-z0-9_-]{43}$/
-export const ACCESS_CODE_PATTERN = /^(?:\d{6}|\d{8})$/
+export const ACCESS_CODE_PATTERN = /^\d{6}$/
 export const PIN_PATTERN = /^\d{4,8}$/
 
 export const MAX_FILE_BYTES = 50 * 1024 * 1024

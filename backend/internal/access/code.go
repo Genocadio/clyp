@@ -92,9 +92,11 @@ func (m *CodeManager) Generate() (string, Lookup, error) {
 // Lookups returns the HMAC lookup values for every retained key version,
 // current version first. It accepts both the configured length and the six-digit
 // room-code length so reserved sender codes can become share access codes.
+// Eight-digit values remain accepted for resolving codes issued before the
+// service adopted a shared six-digit format.
 func (m *CodeManager) Lookups(code string) ([]Lookup, error) {
 	code = strings.TrimSpace(code)
-	if !m.validCode(code) && !validSixDigitCode(code) {
+	if !m.validCode(code) && !validSixDigitCode(code) && !validEightDigitCode(code) {
 		return nil, ErrInvalidCode
 	}
 
@@ -151,6 +153,18 @@ func (m *CodeManager) validCode(code string) bool {
 
 func validSixDigitCode(code string) bool {
 	if len(code) != 6 {
+		return false
+	}
+	for i := 0; i < len(code); i++ {
+		if code[i] < '0' || code[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func validEightDigitCode(code string) bool {
+	if len(code) != 8 {
 		return false
 	}
 	for i := 0; i < len(code); i++ {

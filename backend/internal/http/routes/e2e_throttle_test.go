@@ -13,13 +13,13 @@ func TestResolveIsRateLimited(t *testing.T) {
 	// Unknown codes are throttled identically, so code enumeration is bounded
 	// even when no share exists.
 	for attempt := 1; attempt <= 5; attempt++ {
-		status, _ := callJSON(t, server, http.MethodPost, "/v1/access/resolve", "", map[string]any{"code": "00000000"})
+		status, _ := callJSON(t, server, http.MethodPost, "/v1/access/resolve", "", map[string]any{"code": "000000"})
 		if status != http.StatusNotFound {
 			t.Fatalf("attempt %d status = %d, want %d", attempt, status, http.StatusNotFound)
 		}
 	}
 
-	request, err := http.NewRequest(http.MethodPost, server.URL+"/v1/access/resolve", strings.NewReader(`{"code":"00000000"}`))
+	request, err := http.NewRequest(http.MethodPost, server.URL+"/v1/access/resolve", strings.NewReader(`{"code":"000000"}`))
 	if err != nil {
 		t.Fatalf("NewRequest() error = %v", err)
 	}

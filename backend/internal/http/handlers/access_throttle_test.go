@@ -25,7 +25,7 @@ func (c *throttledClaimer) Claim(_ context.Context, _, _, client string) (access
 
 func TestClaimAccessMapsThrottledError(t *testing.T) {
 	recorder := httptest.NewRecorder()
-	request := httptest.NewRequest(http.MethodPost, "/v1/access/claim", strings.NewReader(`{"code":"12345678"}`))
+	request := httptest.NewRequest(http.MethodPost, "/v1/access/claim", strings.NewReader(`{"code":"123456"}`))
 	request.Header.Set("Content-Type", "application/json")
 
 	ClaimAccess(&throttledClaimer{err: &accessservice.ThrottledError{RetryAfter: 3 * time.Second}})(recorder, request)
@@ -46,7 +46,7 @@ func TestClaimAccessPassesClientAddress(t *testing.T) {
 	throttle := middleware.NewThrottle(abuse.NewLimiter(nil), false)
 	handler := throttle.PerIP("test", abuse.Policy{Limit: 5, Window: time.Minute})(ClaimAccess(claimer))
 
-	request := httptest.NewRequest(http.MethodPost, "/v1/access/claim", strings.NewReader(`{"code":"12345678"}`))
+	request := httptest.NewRequest(http.MethodPost, "/v1/access/claim", strings.NewReader(`{"code":"123456"}`))
 	request.Header.Set("Content-Type", "application/json")
 	request.RemoteAddr = "203.0.113.44:5555"
 	recorder := httptest.NewRecorder()

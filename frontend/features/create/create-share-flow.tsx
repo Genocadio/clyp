@@ -26,9 +26,10 @@ import type { ReceivedLiveFile } from './use-live-room'
 import { AddContentStep } from './add-content-step'
 import { ComposeForm, type ComposeDraft } from './compose-form'
 import { LiveRoomPanel, type ConvertToLinkOptions } from './live-room-panel'
+import { QuickSendPanel } from './quick-send-panel'
 import { MAX_DIRECT_BYTES, MAX_DIRECT_FILES, MAX_FILE_BYTES, SHARE_ID_PATTERN } from '@/lib/validation'
 
-type Step = 'compose' | 'content' | 'room'
+type Step = 'compose' | 'content' | 'quick-send' | 'room'
 
 interface RoomReservation {
   roomID: string
@@ -98,10 +99,10 @@ export function CreateShareFlow() {
     publishSessionState(null)
   }
 
-  function persistRoomSession(room: RoomReservation) {
+  function persistRoomSession(room: RoomReservation, mode: 'quick_send' | 'session' = 'session') {
     let errorMessage: string | null = null
     try {
-      window.sessionStorage.setItem(ROOM_SESSION_KEY, JSON.stringify({ ...room, phase: 'active' }))
+      window.sessionStorage.setItem(ROOM_SESSION_KEY, JSON.stringify({ ...room, phase: 'active', mode }))
     } catch (error) {
       errorMessage = error instanceof Error ? error.message : 'Could not save this session for refresh.'
     }
@@ -279,7 +280,8 @@ export function CreateShareFlow() {
                 files,
                 receivedFiles,
               })
-              setStep('room')
+              const persistedMode = (record as RoomReservation & { mode?: 'quick_send' | 'session' }).mode
+              setStep(persistedMode === 'quick_send' ? 'quick-send' : 'room')
               publishSessionState('send')
             }
             return
@@ -453,17 +455,17 @@ export function CreateShareFlow() {
         await saveOutgoingRoomFiles(reservation.roomID, files)
       }
       try {
-        await api.activateRoom(reservation.roomID, reservation.participantToken)
+        await api.activateRoom(reservation.roomID, reservation.participantToken, 'quick_send')
       } catch (error) {
         if (files.length > 0) await clearRoomFiles(reservation.roomID)
         throw error
       }
       const room: ActiveRoom = { ...reservation, files, receivedFiles: [] }
-      persistRoomSession(reservation)
+      persistRoomSession(reservation, 'quick_send')
       setReservation(null)
       setPendingRoomRequests([])
       setActiveRoom(room)
-      setStep('room')
+      setStep('quick-send')
     } catch (error) {
       setCreateError(error)
     } finally {
@@ -488,18 +490,23 @@ export function CreateShareFlow() {
         clearRoomStorageError()
         await saveOutgoingRoomFiles(reservation.roomID, files)
       }
+      const isQuickSend = files.length > 0
       try {
-        await api.decideRoomJoin(reservation.roomID, requestID, reservation.participantToken, 'approve')
+        if (isQuickSend) {
+          await api.activateRoom(reservation.roomID, reservation.participantToken, 'quick_send')
+        } else {
+          await api.decideRoomJoin(reservation.roomID, requestID, reservation.participantToken, 'approve')
+        }
       } catch (error) {
         if (files.length > 0) await clearRoomFiles(reservation.roomID)
         throw error
       }
       const room: ActiveRoom = { ...reservation, files, receivedFiles: [] }
-      persistRoomSession(reservation)
+      persistRoomSession(reservation, isQuickSend ? 'quick_send' : 'session')
       setReservation(null)
       setPendingRoomRequests([])
       setActiveRoom(room)
-      setStep('room')
+      setStep(isQuickSend ? 'quick-send' : 'room')
     } catch (error) {
       setCreateError(error)
     } finally {
@@ -552,45 +559,50 @@ export function CreateShareFlow() {
     }))
     setSessionWarning(retentionWarning)
 
+    let boundCode: CodeIssue | null = null
     try {
-      await api.closeRoom(activeRoom.roomID, activeRoom.participantToken)
-    } catch (closeError) {
+      boundCode = await api.bindRoomCodeToShare(activeRoom.roomID, activeRoom.participantToken, created.management_token)
+    } catch (bindError) {
       try {
-        await api.deleteShare(share.id, created.management_token)
-        clearShareSession()
-        forgetKey(share.id)
-        setSessionPersistenceError(null)
-        publishSessionState('send')
-      } catch (rollbackError) {
-        let roomSessionWarning = ''
+        await api.closeRoom(activeRoom.roomID, activeRoom.participantToken)
+      } catch (closeError) {
         try {
-          window.sessionStorage.removeItem(ROOM_SESSION_KEY)
-        } catch (error) {
-          roomSessionWarning = ` The prior room session could not be cleared: ${
-            error instanceof Error ? error.message : 'unknown error'
-          }.`
+          await api.deleteShare(share.id, created.management_token)
+          clearShareSession()
+          forgetKey(share.id)
+          setSessionPersistenceError(null)
+          publishSessionState('send')
+        } catch (rollbackError) {
+          let roomSessionWarning = ''
+          try {
+            window.sessionStorage.removeItem(ROOM_SESSION_KEY)
+          } catch (error) {
+            roomSessionWarning = ` The prior room session could not be cleared: ${
+              error instanceof Error ? error.message : 'unknown error'
+            }.`
+          }
+          setSessionWarning(
+            `The share link was created, but the direct room could not be closed or rolled back: ${
+              rollbackError instanceof Error ? rollbackError.message : 'unknown error'
+            }. The link is available below.${roomSessionWarning}${retentionWarning ? ` ${retentionWarning}` : ''}`,
+          )
+          setActive(convertedShare)
+          setActiveRoom(null)
+          setDraft({
+            files,
+            noteTitle: 'Note',
+            noteText: '',
+            lifetimeSeconds: options.lifetimeSeconds,
+            pin: options.pin,
+          })
+          setLinkReservation(null)
+          setCodeIssue(null)
+          setCodeIssueError(null)
+          setStep('content')
+          return
         }
-        setSessionWarning(
-          `The share link was created, but the direct room could not be closed or rolled back: ${
-            rollbackError instanceof Error ? rollbackError.message : 'unknown error'
-          }. The link is available below.${roomSessionWarning}${retentionWarning ? ` ${retentionWarning}` : ''}`,
-        )
-        setActive(convertedShare)
-        setActiveRoom(null)
-        setDraft({
-          files,
-          noteTitle: 'Note',
-          noteText: '',
-          lifetimeSeconds: options.lifetimeSeconds,
-          pin: options.pin,
-        })
-        setLinkReservation(null)
-        setCodeIssue(null)
-        setCodeIssueError(null)
-        setStep('content')
-        return
+        throw closeError ?? bindError
       }
-      throw closeError
     }
 
     try {
@@ -612,10 +624,10 @@ export function CreateShareFlow() {
     })
     setActiveRoom(null)
     setLinkReservation(null)
-    setCodeIssue(null)
+    setCodeIssue(boundCode)
     setCodeIssueError(null)
     codeIssueInFlight.current = false
-    codeIssueCompleted.current = false
+    codeIssueCompleted.current = Boolean(boundCode)
     setStep('content')
   }
 
@@ -656,10 +668,21 @@ export function CreateShareFlow() {
     window.sessionStorage.removeItem(ROOM_SESSION_KEY)
     publishSessionState(null)
     setActiveRoom(null)
+    setCreateError(null)
     setSessionPersistenceError(null)
     setSessionWarning(null)
     setStep('compose')
     void reserveRoom().then(saveReservation).catch(setCreateError)
+  }
+
+  function exitLiveRoom() {
+    const room = activeRoom
+    leaveRoom()
+    if (!room) return
+    void api.closeRoom(room.roomID, room.participantToken).catch((error: unknown) => {
+      if (error instanceof ApiError && ['forbidden', 'room_expired', 'room_unavailable'].includes(error.code)) return
+      setCreateError(error)
+    })
   }
 
   async function endShareSession() {
@@ -768,6 +791,24 @@ export function CreateShareFlow() {
         />
       ) : null}
 
+      {step === 'quick-send' && activeRoom ? (
+        <QuickSendPanel
+          roomID={activeRoom.roomID}
+          roomCode={activeRoom.roomCode}
+          participantToken={activeRoom.participantToken}
+          files={activeRoom.files}
+          api={api}
+          pinRequired={Boolean(activeRoom.pinSet)}
+          onConvertToLink={convertRoomToLink}
+          onUpgradeToSession={() => {
+            persistRoomSession(activeRoom, 'session')
+            setStep('room')
+          }}
+          onCancel={leaveRoom}
+          onComplete={leaveRoom}
+        />
+      ) : null}
+
       {step === 'room' && activeRoom ? (
         <LiveRoomPanel
           roomID={activeRoom.roomID}
@@ -781,6 +822,7 @@ export function CreateShareFlow() {
           pinRequired={Boolean(activeRoom.pinSet)}
           onConvertToLink={convertRoomToLink}
           onLeave={leaveRoom}
+          onExitRoom={exitLiveRoom}
           onFilesAdded={(files) => {
             setActiveRoom((current) => current ? { ...current, files: [...current.files, ...files] } : current)
           }}

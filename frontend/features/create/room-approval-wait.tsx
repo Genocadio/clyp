@@ -4,21 +4,24 @@ import { useEffect, useRef, useState } from 'react'
 import { Clock3 } from 'lucide-react'
 import { Alert } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
-import type { ApiClient } from '@/lib/api/client'
+import { ApiError, type ApiClient } from '@/lib/api/client'
 import type { RoomJoinRequest } from '@/lib/api/types'
 
 interface RoomApprovalWaitProps {
   api: ApiClient
   request: RoomJoinRequest
   statusToken: string
-  onApproved: () => void
+  onApproved: (request: RoomJoinRequest) => void
+  onRejected: (reason: string) => void
   onCancel: () => void
 }
 
-export function RoomApprovalWait({ api, request, statusToken, onApproved, onCancel }: RoomApprovalWaitProps) {
+export function RoomApprovalWait({ api, request, statusToken, onApproved, onRejected, onCancel }: RoomApprovalWaitProps) {
   const [error, setError] = useState('')
   const onApprovedRef = useRef(onApproved)
   onApprovedRef.current = onApproved
+  const onRejectedRef = useRef(onRejected)
+  onRejectedRef.current = onRejected
 
   useEffect(() => {
     let active = true
@@ -28,16 +31,22 @@ export function RoomApprovalWait({ api, request, statusToken, onApproved, onCanc
         const result = await api.getRoomJoinStatus(request.id, statusToken)
         if (!active) return
         if (result.request.status === 'approved') {
-          onApprovedRef.current()
+          onApprovedRef.current(result.request)
           return
         }
         if (result.request.status === 'rejected' || result.request.status === 'expired') {
-          setError(result.request.status === 'rejected' ? 'The room request was rejected.' : 'The room request expired.')
+          onRejectedRef.current(
+            result.request.status === 'rejected' ? 'Your join request was rejected.' : 'Your join request expired.',
+          )
           return
         }
         timer = window.setTimeout(() => void poll(), 1500)
-      } catch {
+      } catch (caught) {
         if (!active) return
+        if (caught instanceof ApiError && ['join_not_found', 'room_unavailable', 'room_expired', 'forbidden'].includes(caught.code)) {
+          onRejectedRef.current('This room is no longer available.')
+          return
+        }
         setError('Could not check room approval. Reconnecting…')
         timer = window.setTimeout(() => void poll(), 2500)
       }

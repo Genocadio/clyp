@@ -1,7 +1,7 @@
 'use client'
 
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
-import { Check, ClipboardPaste, FileUp, Files, Link2, Send, SlidersHorizontal, StickyNote, Video, X } from 'lucide-react'
+import { Check, ClipboardPaste, FileUp, Files, Link2, Send, StickyNote, UserRound, X } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { SegmentedTabs } from '@/components/ui/segmented-tabs'
 import { formatBytes } from '@/lib/format'
@@ -9,8 +9,6 @@ import { appPath } from '@/lib/config/runtime-config'
 import type { RoomJoinRequest } from '@/lib/api/types'
 import { LIFETIME_OPTIONS, MAX_FILE_BYTES, MAX_TEXT_BYTES, PIN_PATTERN, utf8ByteLength } from '@/lib/validation'
 import { PairingStage } from './pairing-stage'
-import { RecordStage } from './record-stage'
-import { ShareOptionsSheet } from './share-options-sheet'
 
 export interface ComposeDraft {
   files: File[]
@@ -20,7 +18,7 @@ export interface ComposeDraft {
   pin: string
 }
 
-type SendMode = 'files' | 'record' | 'note'
+type SendMode = 'files' | 'note'
 
 const NOTE_TITLE = 'Note'
 const TYPING_IDLE_MS = 2000
@@ -34,7 +32,6 @@ interface RoomReservation {
 
 const MODE_OPTIONS = [
   { value: 'files', label: 'Files', icon: <Files className="size-5" aria-hidden /> },
-  { value: 'record', label: 'Record', icon: <Video className="size-5" aria-hidden /> },
   { value: 'note', label: 'Note', icon: <StickyNote className="size-5" aria-hidden /> },
 ] as const
 
@@ -82,13 +79,7 @@ export function ComposeForm({
   const [pasteBlocked, setPasteBlocked] = useState(false)
   const [typing, setTyping] = useState(false)
   const [dragging, setDragging] = useState(false)
-  const [lifetimeSeconds, setLifetimeSeconds] = useState<number>(LIFETIME_OPTIONS[1].seconds)
-  const [usePin, setUsePin] = useState(false)
-  const [pin, setPin] = useState('')
-  const [pinSettingDirty, setPinSettingDirty] = useState(false)
-  const [pinSaving, setPinSaving] = useState(false)
-  const [pinSaveError, setPinSaveError] = useState<string | null>(null)
-  const [optionsOpen, setOptionsOpen] = useState(false)
+  const [lifetimeSeconds] = useState<number>(LIFETIME_OPTIONS[1].seconds)
   const [errors, setErrors] = useState<FieldErrors>({})
   const [qrValue, setQrValue] = useState('')
 
@@ -101,12 +92,6 @@ export function ComposeForm({
     if (linkPressTimer.current !== null) window.clearTimeout(linkPressTimer.current)
     if (suppressSubmitTimer.current !== null) window.clearTimeout(suppressSubmitTimer.current)
   }, [])
-
-  useEffect(() => {
-    if (!reservation) return
-    if (!pinSettingDirty) setUsePin(Boolean(reservation.pinSet))
-    setPinSaveError(null)
-  }, [reservation?.roomID, reservation?.pinSet, pinSettingDirty])
 
   useEffect(() => {
     if (!reservation) {
@@ -171,10 +156,6 @@ export function ComposeForm({
     setFiles((current) => [...current, ...Array.from(list)])
   }
 
-  function addRecording(file: File) {
-    setFiles((current) => [...current, file])
-  }
-
   function clearNote() {
     setNoteText('')
     setTyping(false)
@@ -190,13 +171,11 @@ export function ComposeForm({
     }
   }
 
-  function getDraft(requirePin = false): ComposeDraft | null {
-    const pinValue = usePin ? pin : ''
-    const nextErrors = validateDraft(files, noteText, pinValue)
-    if (requirePin && usePin && !PIN_PATTERN.test(pinValue)) nextErrors.pin = 'Enter 4 to 8 digits.'
+  function getDraft(): ComposeDraft | null {
+    const nextErrors = validateDraft(files, noteText, '')
     setErrors(nextErrors)
     if (Object.keys(nextErrors).length > 0) return null
-    return { files, noteTitle: NOTE_TITLE, noteText, lifetimeSeconds, pin: pinValue }
+    return { files, noteTitle: NOTE_TITLE, noteText, lifetimeSeconds, pin: '' }
   }
 
   function handleSubmit(event: FormEvent<HTMLFormElement>) {
@@ -212,52 +191,18 @@ export function ComposeForm({
   }
 
   function createLink() {
-    const draft = getDraft(true)
+    const draft = getDraft()
     if (draft && (draft.files.length > 0 || draft.noteText.trim().length > 0)) onCreateLink(draft)
   }
 
-  function updateUsePin(next: boolean) {
-    setUsePin(next)
-    setPinSettingDirty(true)
-    setPinSaveError(null)
-    setErrors((current) => ({ ...current, pin: undefined }))
-  }
-
-  function updatePin(next: string) {
-    setPin(next)
-    setPinSettingDirty(true)
-    setPinSaveError(null)
-    setErrors((current) => ({ ...current, pin: undefined }))
-  }
-
-  function closeOptions() {
-    if (pinSaving) return
-    if (!pinSettingDirty) {
-      setOptionsOpen(false)
-      return
-    }
-
-    const pinValue = usePin ? pin : ''
-    if (pinValue && !PIN_PATTERN.test(pinValue)) {
-      setErrors((current) => ({ ...current, pin: '4 to 8 digits.' }))
-      return
-    }
-    if (usePin && !pinValue) {
-      setErrors((current) => ({ ...current, pin: 'Enter 4 to 8 digits.' }))
-      return
-    }
-
-    setPinSaving(true)
-    setPinSaveError(null)
-    void onSetRoomPIN(pinValue)
-      .then(() => {
-        setPinSettingDirty(false)
-        setOptionsOpen(false)
-      })
-      .catch((caught: unknown) => {
-        setPinSaveError(caught instanceof Error ? caught.message : 'Could not save the room PIN.')
-      })
-      .finally(() => setPinSaving(false))
+  function acceptRoomJoin(requestID: string) {
+    onApproveRoomJoin(requestID, {
+      files,
+      noteTitle: NOTE_TITLE,
+      noteText,
+      lifetimeSeconds,
+      pin: '',
+    })
   }
 
   function startLinkHold() {
@@ -286,7 +231,61 @@ export function ComposeForm({
       noValidate
       className="flex min-h-0 flex-1 flex-col gap-6 md:grid md:grid-cols-2 md:items-center md:gap-12"
     >
-      <section className="flex flex-col items-center gap-6">
+      <section className="relative flex flex-col items-center gap-6">
+        {pendingRoomRequests.length > 0 ? (
+          <>
+            <p role="status" className="sr-only">
+              {pendingRoomRequests.length} nearby connection {pendingRoomRequests.length === 1 ? 'request' : 'requests'}.
+            </p>
+            <div
+              role="group"
+              aria-label="Nearby connection requests"
+              className={`z-20 flex max-w-[calc(100vw-2rem)] flex-wrap items-center justify-center gap-2 ${
+                mode === 'files' ? 'absolute -top-2 left-1/2 -translate-x-1/2' : 'self-center'
+              }`}
+            >
+              {pendingRoomRequests.map((request, index) => (
+                <div
+                  key={request.id}
+                  role="group"
+                  aria-label={`Receiver ${index + 1} connection request`}
+                  className="flex items-center gap-1.5 rounded-full bg-background p-1.5 neu-raised animate-pop"
+                >
+                  <span
+                    aria-hidden="true"
+                    className="relative grid size-9 shrink-0 place-items-center rounded-full bg-primary/10 text-primary"
+                    title={`Receiver ${index + 1}`}
+                  >
+                    <span className="absolute inset-0 rounded-full border border-primary/30 animate-ping" />
+                    <UserRound className="relative size-4" />
+                  </span>
+                  <Button
+                    type="button"
+                    size="icon"
+                    aria-label={`Accept & start for receiver ${index + 1}`}
+                    title="Accept and start transfer"
+                    className="rounded-full"
+                    onClick={() => acceptRoomJoin(request.id)}
+                  >
+                    <Check className="size-4" aria-hidden />
+                  </Button>
+                  <Button
+                    type="button"
+                    size="icon"
+                    variant="destructive"
+                    aria-label={`Reject receiver ${index + 1}`}
+                    title="Reject connection"
+                    className="rounded-full"
+                    onClick={() => onRejectRoomJoin(request.id)}
+                  >
+                    <X className="size-4" aria-hidden />
+                  </Button>
+                </div>
+              ))}
+            </div>
+          </>
+        ) : null}
+
         {mode === 'files' ? (
           <PairingStage
             onChoose={openFilePicker}
@@ -331,8 +330,6 @@ export function ComposeForm({
           </div>
         ) : null}
 
-        {mode === 'record' ? <RecordStage onRecorded={addRecording} /> : null}
-
         <input
           ref={filesInput}
           type="file"
@@ -345,42 +342,6 @@ export function ComposeForm({
             event.currentTarget.value = ''
           }}
         />
-
-        {pendingRoomRequests.length > 0 ? (
-          <div className="flex w-full max-w-sm flex-col gap-3 rounded-2xl bg-surface p-4">
-            <h2 className="text-sm font-semibold">Connection request</h2>
-            {pendingRoomRequests.map((request, index) => (
-              <div key={request.id} className="flex items-center justify-between gap-3">
-                <span className="text-sm">Receiver {index + 1} wants to connect.</span>
-                <div className="flex gap-2">
-                  <Button
-                    type="button"
-                    size="sm"
-                    onClick={() => onApproveRoomJoin(request.id, {
-                      files,
-                      noteTitle: NOTE_TITLE,
-                      noteText,
-                      lifetimeSeconds,
-                      pin: usePin ? pin : '',
-                    })}
-                  >
-                    <Check className="size-4" aria-hidden />
-                    Accept &amp; start
-                  </Button>
-                  <Button
-                    type="button"
-                    size="icon-sm"
-                    variant="outline"
-                    aria-label={`Reject receiver ${index + 1}`}
-                    onClick={() => onRejectRoomJoin(request.id)}
-                  >
-                    <X className="size-4" aria-hidden />
-                  </Button>
-                </div>
-              </div>
-            ))}
-          </div>
-        ) : null}
 
         <SegmentedTabs idPrefix="send-mode" label="Send mode" options={MODE_OPTIONS} value={mode} onChange={setMode} />
       </section>
@@ -431,16 +392,7 @@ export function ComposeForm({
         ) : null}
         {error}
 
-        <div className="flex items-center gap-2 self-center rounded-full bg-background p-2 neu-raised">
-          <button
-            type="button"
-            onClick={() => setOptionsOpen(true)}
-            aria-label="Options"
-            title="Options"
-            className="grid size-14 place-items-center rounded-full bg-background text-foreground neu-raised transition-colors active:neu-pressed hover:text-primary"
-          >
-            <SlidersHorizontal className="size-5" aria-hidden />
-          </button>
+        <div className="flex items-center justify-center self-center rounded-full bg-background p-2 neu-raised">
           <Button
             type="submit"
             size="icon-lg"
@@ -499,20 +451,6 @@ export function ComposeForm({
           </span>
         </div>
       ) : null}
-
-      <ShareOptionsSheet
-        open={optionsOpen}
-        lifetimeSeconds={lifetimeSeconds}
-        onLifetimeChange={setLifetimeSeconds}
-        usePin={usePin}
-        onUsePinChange={updateUsePin}
-        pin={pin}
-        onPinChange={updatePin}
-        pinError={errors.pin}
-        saveError={pinSaveError}
-        saving={pinSaving}
-        onClose={closeOptions}
-      />
     </form>
   )
 }

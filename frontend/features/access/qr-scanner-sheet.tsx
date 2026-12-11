@@ -1,6 +1,8 @@
 'use client'
 
 import { useEffect, useRef, useState } from 'react'
+import { Camera } from 'lucide-react'
+import { Button } from '@/components/ui/button'
 import { Sheet } from '@/components/ui/sheet'
 
 interface DetectedCode {
@@ -13,15 +15,34 @@ interface BarcodeDetectorLike {
   detect(source: HTMLVideoElement): Promise<DetectedCode[]>
 }
 
-type BarcodeDetectorConstructor = new (options: { formats: string[] }) => BarcodeDetectorLike
+type BarcodeDetectorConstructor = {
+  new (options: { formats: string[] }): BarcodeDetectorLike
+  getSupportedFormats?: () => Promise<string[]>
+}
 
-type ScanStatus = 'starting' | 'scanning' | 'unsupported' | 'blocked'
+type ScanStatus = 'starting' | 'scanning' | 'unsupported' | 'blocked' | 'no-camera'
 
 const STATUS_TEXT: Record<ScanStatus, string> = {
   starting: 'Starting camera…',
   scanning: 'Point at the code',
   unsupported: 'Scanning is not available in this browser. Enter the code instead.',
-  blocked: 'Camera access is blocked. Enter the code instead.',
+  blocked: 'Camera permission is needed to scan QR codes.',
+  'no-camera': 'No camera was found on this device. Enter the code instead.',
+}
+
+export async function isQrScanningSupported(): Promise<boolean> {
+  if (typeof window === 'undefined') return false
+  const Detector = (window as Window & { BarcodeDetector?: BarcodeDetectorConstructor }).BarcodeDetector
+  if (!Detector || !navigator.mediaDevices?.getUserMedia) return false
+  if (typeof Detector.getSupportedFormats === 'function') {
+    try {
+      const formats = await Detector.getSupportedFormats()
+      return formats.includes('qr_code')
+    } catch {
+      return false
+    }
+  }
+  return true
 }
 
 const SHARE_LINK_PATTERN = /\/s\/(shr_[a-z0-9]{12})(?![a-z0-9])/
@@ -53,6 +74,7 @@ interface QrScannerSheetProps {
 export function QrScannerSheet({ open, onClose, onScan }: QrScannerSheetProps) {
   const videoRef = useRef<HTMLVideoElement>(null)
   const [status, setStatus] = useState<ScanStatus>('starting')
+  const [attempt, setAttempt] = useState(0)
 
   useEffect(() => {
     if (!open) return
@@ -63,6 +85,7 @@ export function QrScannerSheet({ open, onClose, onScan }: QrScannerSheetProps) {
       return
     }
 
+    setStatus('starting')
     let stopped = false
     let frame = 0
     let stream: MediaStream | undefined
@@ -100,8 +123,14 @@ export function QrScannerSheet({ open, onClose, onScan }: QrScannerSheetProps) {
         setStatus('scanning')
         void scanFrame()
       })
-      .catch(() => {
-        if (!stopped) setStatus('blocked')
+      .catch((error: unknown) => {
+        if (stopped) return
+        const name = error instanceof DOMException ? error.name : ''
+        if (name === 'NotFoundError' || name === 'DevicesNotFoundError') {
+          setStatus('no-camera')
+        } else {
+          setStatus('blocked')
+        }
       })
 
     return () => {
@@ -109,18 +138,28 @@ export function QrScannerSheet({ open, onClose, onScan }: QrScannerSheetProps) {
       cancelAnimationFrame(frame)
       stream?.getTracks().forEach((track) => track.stop())
     }
-  }, [open, onScan])
+  }, [open, onScan, attempt])
 
   return (
     <Sheet open={open} onClose={onClose} title="Scan QR code">
-      <div className="flex flex-col gap-4">
-        <div className="relative aspect-square overflow-hidden rounded-3xl bg-muted">
+      <div className="flex flex-col items-center gap-4">
+        <div className="relative aspect-square w-full overflow-hidden rounded-3xl bg-muted">
           <video ref={videoRef} muted playsInline aria-label="Camera preview" className="size-full object-cover" />
           <div aria-hidden className="pointer-events-none absolute inset-8 rounded-3xl border-2 border-primary animate-pulse" />
         </div>
         <p role="status" className="text-center text-sm text-muted-foreground">
           {STATUS_TEXT[status]}
         </p>
+        {status === 'blocked' ? (
+          <Button
+            type="button"
+            variant="outline"
+            onClick={() => setAttempt((count) => count + 1)}
+          >
+            <Camera className="mr-1.5 size-4" aria-hidden />
+            Allow camera access
+          </Button>
+        ) : null}
       </div>
     </Sheet>
   )

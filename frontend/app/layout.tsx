@@ -45,7 +45,7 @@ export default function RootLayout({
 }>) {
   return (
     <html lang="en" suppressHydrationWarning className={`${plexSans.variable} ${plexMono.variable} bg-background`}>
-      <body className="flex h-dvh flex-col overflow-hidden font-sans antialiased">
+      <body className="fixed inset-0 flex flex-col overflow-hidden font-sans antialiased">
         <script dangerouslySetInnerHTML={{ __html: THEME_INIT_SCRIPT }} />
         <Providers>
           <a
@@ -57,7 +57,7 @@ export default function RootLayout({
           <SiteHeader />
           <main
             id="main"
-            className="mx-auto flex min-h-0 w-full max-w-md flex-1 flex-col overflow-y-auto px-4 pt-3 pb-4 md:max-w-5xl md:px-8 md:pt-6"
+            className="mx-auto flex min-h-0 w-full max-w-md flex-1 flex-col overflow-y-auto px-4 pt-3 pb-[calc(1rem+env(safe-area-inset-bottom))] md:max-w-5xl md:px-8 md:pt-6"
           >
             {children}
           </main>

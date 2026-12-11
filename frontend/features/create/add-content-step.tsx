@@ -1,13 +1,13 @@
 'use client'
 
 import { useEffect, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import useSWR from 'swr'
-import { Check, ChevronDown, ChevronUp, Download, FilePlus2, Loader2, LogOut, QrCode as QrCodeIcon, Trash2 } from 'lucide-react'
+import { Check, ChevronDown, ChevronUp, Copy, Download, FilePlus2, Loader2, LogOut, QrCode as QrCodeIcon, SlidersHorizontal, Trash2, X } from 'lucide-react'
 import { Alert, ErrorAlert } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import { ConfirmDialog } from '@/components/ui/confirm-dialog'
-import { CopyableValue } from '@/components/ui/copyable-value'
-import { QrCode } from '@/components/ui/qr-code'
+import { QrMark } from '@/components/ui/qr-mark'
 import { useApi } from '@/lib/api/api-context'
 import type { CodeIssue, Item, Share, Upload } from '@/lib/api/types'
 import {
@@ -16,10 +16,37 @@ import {
   RECOVERY_FILE_MIME,
 } from '@/lib/auth/recovery-file'
 import { formatBytes, formatDateTime, formatRemainingTime } from '@/lib/format'
-import { MAX_FILE_BYTES } from '@/lib/validation'
+import { LIFETIME_OPTIONS, MAX_FILE_BYTES, PIN_PATTERN } from '@/lib/validation'
 import { useUploadQueue } from '@/features/uploads/use-upload-queue'
 import { UploadRow } from '@/features/uploads/upload-row'
 import { ResumeUploadsSection } from '@/features/manage/resume-uploads-section'
+import { ShareOptionsSheet } from './share-options-sheet'
+
+const HOTSPOT_KNOCKOUT_RADIUS = 0.16
+const LINK_MARK = (
+  <>
+    <path
+      d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"
+      fill="none"
+      stroke="currentColor"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      strokeWidth="2"
+    />
+    <path
+      d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"
+      fill="none"
+      stroke="currentColor"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      strokeWidth="2"
+    />
+  </>
+)
+
+function formatCode(code: string): string {
+  return code.length === 6 ? `${code.slice(0, 3)} ${code.slice(3)}` : code
+}
 
 interface NoteDraft {
   title: string
@@ -62,6 +89,7 @@ function ShareAccessDisclosure({
 }) {
   const [expanded, setExpanded] = useState(false)
   const [copyStatus, setCopyStatus] = useState<'copied' | 'blocked' | null>(null)
+  const [linkCopied, setLinkCopied] = useState(false)
   const codeRef = useRef<HTMLElement>(null)
   const longPressTimer = useRef<number | null>(null)
   const longPressTriggered = useRef(false)
@@ -90,6 +118,16 @@ function ShareAccessDisclosure({
       setCopyStatus('blocked')
     }
     window.setTimeout(() => setCopyStatus(null), 1800)
+  }
+
+  async function copyLink() {
+    try {
+      await navigator.clipboard.writeText(link)
+      setLinkCopied(true)
+      window.setTimeout(() => setLinkCopied(false), 1800)
+    } catch {
+      setLinkCopied(false)
+    }
   }
 
   useEffect(
@@ -151,31 +189,80 @@ function ShareAccessDisclosure({
       <p role="status" aria-live="polite" className="sr-only">
         {copyStatus === 'copied' ? 'Access code copied.' : copyStatus === 'blocked' ? 'Copy blocked. The access code is selected.' : ''}
       </p>
-      {expanded ? (
-        <div className="absolute right-4 bottom-16 left-4 z-20 mx-auto flex max-w-xl flex-col items-center gap-4 rounded-3xl bg-background p-5 shadow-xl neu-raised sm:right-6 sm:left-6">
-          <div className="rounded-2xl bg-qr p-3">
-            <QrCode value={link} alt="QR code for the share link" size={144} />
-          </div>
-          <div className="w-full">
-            <CopyableValue label="Link" value={link} mono={false} copyLabel="Copy link" />
-          </div>
-          {codeIssue ? (
-            <div className="w-full">
-              <CopyableValue label="Code" value={codeIssue.code} large copyLabel="Copy code" />
-            </div>
-          ) : null}
-          {codeError ? (
-            <div className="w-full">
-              <ErrorAlert error={codeError} onRetry={onIssueCode} />
-            </div>
-          ) : null}
-          {!codeIssue && !codeError ? (
-            <p role="status" className="text-sm text-muted-foreground">
-              {codeIssuing ? 'Preparing your code…' : 'Your code is being prepared.'}
-            </p>
-          ) : null}
-        </div>
-      ) : null}
+      {expanded && typeof document !== 'undefined'
+        ? createPortal(
+            <div
+              role="dialog"
+              aria-modal="true"
+              aria-label="Share QR and link"
+              className="fixed inset-0 z-50 flex items-end justify-center bg-background/50 px-4 pb-20 backdrop-blur-xs"
+              onClick={(event) => {
+                if (event.target === event.currentTarget) setExpanded(false)
+              }}
+            >
+              <div className="flex w-full max-w-[17rem] animate-rise flex-col items-center justify-center gap-4 rounded-3xl bg-background p-5 text-center shadow-2xl neu-raised">
+                <div className="grid size-44 place-items-center">
+                  <QrMark
+                    value={link}
+                    alt="QR code for the share link"
+                    knockoutRadius={HOTSPOT_KNOCKOUT_RADIUS}
+                    centerMark={LINK_MARK}
+                    centerMarkSize={8}
+                    className="size-full text-foreground"
+                  />
+                </div>
+
+                {codeIssue ? (
+                  <button
+                    type="button"
+                    onClick={() => void copyCode()}
+                    aria-label={copyStatus === 'copied' ? 'Code copied' : `Copy code ${codeIssue.code}`}
+                    title={copyStatus === 'copied' ? 'Copied' : 'Tap to copy code'}
+                    className={`inline-flex items-center justify-center rounded-full bg-background px-5 py-1.5 font-mono text-xl tabular-nums tracking-[0.2em] transition-[box-shadow,color] focus-visible:ring-2 focus-visible:ring-ring ${
+                      copyStatus === 'copied' ? 'neu-pressed text-success' : 'neu-raised text-foreground active:neu-pressed'
+                    }`}
+                  >
+                    <code>{formatCode(codeIssue.code)}</code>
+                  </button>
+                ) : codeError ? (
+                  <div className="w-full">
+                    <ErrorAlert error={codeError} onRetry={onIssueCode} />
+                  </div>
+                ) : (
+                  <p role="status" className="text-xs text-muted-foreground">
+                    {codeIssuing ? 'Preparing code…' : 'Preparing code…'}
+                  </p>
+                )}
+
+                <div className="flex items-center justify-center gap-2">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    className="h-10 gap-1.5 rounded-full px-4"
+                    onClick={() => void copyLink()}
+                    aria-label={linkCopied ? 'Link copied' : 'Copy share link'}
+                  >
+                    {linkCopied ? <Check className="size-4 text-success" aria-hidden /> : <Copy className="size-4" aria-hidden />}
+                    <span>{linkCopied ? 'Copied' : 'Copy link'}</span>
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="icon"
+                    className="size-10 shrink-0 rounded-full"
+                    aria-label="Close share popup"
+                    title="Close"
+                    onClick={() => setExpanded(false)}
+                  >
+                    <X className="size-4" aria-hidden />
+                  </Button>
+                </div>
+              </div>
+            </div>,
+            document.body,
+          )
+        : null}
     </div>
   )
 }
@@ -207,8 +294,18 @@ export function AddContentStep({
   const [noteError, setNoteError] = useState<unknown>(null)
   const [addError, setAddError] = useState<unknown>(null)
   const [selectedItem, setSelectedItem] = useState<Item | null>(null)
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set())
+  const [bulkDeleteOpen, setBulkDeleteOpen] = useState(false)
   const [deleteBusy, setDeleteBusy] = useState(false)
   const [deleteError, setDeleteError] = useState<unknown>(null)
+  const [optionsOpen, setOptionsOpen] = useState(false)
+  const [lifetimeSeconds, setLifetimeSeconds] = useState<number>(LIFETIME_OPTIONS[1].seconds)
+  const [usePin, setUsePin] = useState(false)
+  const [pin, setPin] = useState('')
+  const [optionsDirty, setOptionsDirty] = useState(false)
+  const [optionsSaving, setOptionsSaving] = useState(false)
+  const [optionsError, setOptionsError] = useState<string | null>(null)
+  const [pinError, setPinError] = useState<string | undefined>(undefined)
   const [recoverySaved, setRecoverySaved] = useState(false)
   const [recoveryError, setRecoveryError] = useState<unknown>(null)
   const [endDialogOpen, setEndDialogOpen] = useState(false)
@@ -294,11 +391,79 @@ export function AddContentStep({
     try {
       await api.deleteItem(shareId, selectedItem.id, managementKey)
       setSelectedItem(null)
+      setSelectedIds((current) => {
+        if (!current.has(selectedItem.id)) return current
+        const next = new Set(current)
+        next.delete(selectedItem.id)
+        return next
+      })
       await Promise.all([items.mutate(), uploads.mutate()])
     } catch (error) {
       setDeleteError(error)
     } finally {
       setDeleteBusy(false)
+    }
+  }
+
+  async function deleteSelectedItems() {
+    if (selectedIds.size === 0) return
+    setDeleteBusy(true)
+    setDeleteError(null)
+    try {
+      for (const id of Array.from(selectedIds)) {
+        await api.deleteItem(shareId, id, managementKey)
+      }
+      setSelectedIds(new Set())
+      setBulkDeleteOpen(false)
+      await Promise.all([items.mutate(), uploads.mutate()])
+    } catch (error) {
+      setDeleteError(error)
+      await Promise.all([items.mutate(), uploads.mutate()])
+    } finally {
+      setDeleteBusy(false)
+    }
+  }
+
+  function toggleSelectItem(id: string) {
+    setSelectedIds((current) => {
+      const next = new Set(current)
+      if (next.has(id)) next.delete(id)
+      else next.add(id)
+      return next
+    })
+  }
+
+  async function closeOptions() {
+    if (optionsSaving) return
+    if (!optionsDirty) {
+      setOptionsOpen(false)
+      return
+    }
+    const trimmedPin = usePin ? pin.trim() : ''
+    if (usePin && !PIN_PATTERN.test(trimmedPin)) {
+      setPinError('4 to 8 digits.')
+      return
+    }
+    setPinError(undefined)
+    setOptionsSaving(true)
+    setOptionsError(null)
+    try {
+      if (share.status === 'pending') {
+        const result = await api.updateShare(shareId, managementKey, {
+          lifetime_seconds: lifetimeSeconds,
+          pin: usePin ? trimmedPin : null,
+        })
+        onShareChange(result.share)
+      } else {
+        const result = await api.extendShare(shareId, managementKey, lifetimeSeconds)
+        onShareChange(result.share)
+      }
+      setOptionsDirty(false)
+      setOptionsOpen(false)
+    } catch (error) {
+      setOptionsError(error instanceof Error ? error.message : 'Could not update share options.')
+    } finally {
+      setOptionsSaving(false)
     }
   }
 
@@ -333,8 +498,8 @@ export function AddContentStep({
   }, [expiresAt])
 
   return (
-    <div className="relative mx-auto flex min-h-0 w-full max-w-3xl flex-1 flex-col gap-4 pb-14">
-      <div className="flex items-center justify-center gap-2">
+    <div className="relative mx-auto flex min-h-0 w-full max-w-3xl flex-1 flex-col gap-3 overflow-hidden">
+      <div className="flex shrink-0 items-center justify-center gap-2">
         <h2 className="text-lg font-semibold">Your files</h2>
         {sessionRemaining ? (
           <time
@@ -370,14 +535,46 @@ export function AddContentStep({
         </Alert>
       ) : null}
 
-      <div className="min-h-0 w-full flex-1 space-y-3 overflow-y-auto">
+      <div className="min-h-0 w-full flex-1 space-y-2 overflow-y-auto pb-16">
         {files.length === 0 && !note && (items.data?.items.length ?? 0) === 0 ? (
-          <p className="mx-auto max-w-2xl rounded-2xl bg-surface p-5 text-center text-sm text-muted-foreground">
+          <p className="mx-auto max-w-2xl rounded-2xl bg-surface p-4 text-center text-sm text-muted-foreground">
             Add files whenever you’re ready.
           </p>
         ) : null}
 
-        <ul className="mx-auto flex w-full max-w-2xl flex-col gap-3" aria-label="Files and uploads">
+        {selectedIds.size > 0 ? (
+          <div className="mx-auto flex w-full max-w-2xl items-center justify-between gap-2 rounded-2xl bg-surface px-3 py-2 text-sm">
+            <span className="font-medium text-foreground">{selectedIds.size} selected</span>
+            <div className="flex items-center gap-2">
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                onClick={() => {
+                  const allIds = (items.data?.items ?? []).map((entry) => entry.id)
+                  setSelectedIds(selectedIds.size === allIds.length ? new Set() : new Set(allIds))
+                }}
+              >
+                {selectedIds.size === (items.data?.items.length ?? 0) ? 'Clear' : 'Select all'}
+              </Button>
+              <Button
+                type="button"
+                variant="destructive"
+                size="sm"
+                disabled={deleteBusy}
+                onClick={() => {
+                  setDeleteError(null)
+                  setBulkDeleteOpen(true)
+                }}
+              >
+                <Trash2 className="mr-1.5 size-4" aria-hidden />
+                Delete ({selectedIds.size})
+              </Button>
+            </div>
+          </div>
+        ) : null}
+
+        <ul className="mx-auto flex w-full max-w-2xl flex-col gap-1.5" aria-label="Files and uploads">
           {queue.entries.filter((entry) => entry.state !== 'completed' && entry.state !== 'aborted').map((entry) => (
             <UploadRow
               key={entry.key}
@@ -391,36 +588,64 @@ export function AddContentStep({
             />
           ))}
           {noteState === 'saving' ? (
-            <li className="flex items-center gap-3 rounded-2xl bg-surface p-4 text-sm text-muted-foreground">
+            <li className="flex items-center gap-2.5 rounded-xl bg-surface px-3 py-2 text-sm text-muted-foreground">
               <Loader2 className="size-4 animate-spin" aria-hidden />
               Saving note…
             </li>
           ) : null}
-          {items.data?.items.map((item) => (
-            <li key={item.id} className="flex items-center gap-3 rounded-2xl bg-surface p-4">
-              <div className="min-w-0 flex-1">
-                <p className="truncate text-sm font-medium text-foreground" title={item.name}>{item.name}</p>
-                <p className="text-xs text-muted-foreground">
-                  {formatBytes(item.size)} · {formatDateTime(item.created_at)}
-                </p>
-              </div>
-              <Button
-                type="button"
-                variant="ghost"
-                size="icon"
-                className="rounded-full text-muted-foreground hover:text-destructive"
-                aria-label={`Delete ${item.name}`}
-                title={`Delete ${item.name}`}
-                disabled={deleteBusy}
-                onClick={() => {
-                  setSelectedItem(item)
-                  setDeleteError(null)
-                }}
+          {items.data?.items.map((item, index) => {
+            const isSelected = selectedIds.has(item.id)
+            const selecting = selectedIds.size > 0
+            return (
+              <li
+                key={item.id}
+                className={`flex items-center gap-2.5 rounded-xl bg-surface px-3 py-2 transition-colors ${
+                  isSelected ? 'ring-2 ring-primary/60' : ''
+                }`}
               >
-                <Trash2 aria-hidden />
-              </Button>
-            </li>
-          ))}
+                <button
+                  type="button"
+                  onClick={() => toggleSelectItem(item.id)}
+                  aria-pressed={isSelected}
+                  aria-label={isSelected ? `Deselect ${item.name}` : `Select ${item.name}`}
+                  title={isSelected ? 'Deselect' : 'Select'}
+                  className={`grid size-7 shrink-0 place-items-center rounded-full font-mono text-xs tabular-nums transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+                    isSelected
+                      ? 'bg-primary text-primary-foreground'
+                      : 'bg-background text-muted-foreground hover:text-foreground neu-raised'
+                  }`}
+                >
+                  {isSelected ? <Check className="size-3.5" aria-hidden /> : index + 1}
+                </button>
+                <div
+                  className="min-w-0 flex-1"
+                  onClick={selecting ? () => toggleSelectItem(item.id) : undefined}
+                >
+                  <p className="truncate text-sm font-medium leading-tight text-foreground" title={item.name}>{item.name}</p>
+                  <p className="text-xs leading-tight text-muted-foreground">
+                    {formatBytes(item.size)} · {formatDateTime(item.created_at)}
+                  </p>
+                </div>
+                {!selecting ? (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon"
+                    className="size-8 rounded-full text-muted-foreground hover:text-destructive"
+                    aria-label={`Delete ${item.name}`}
+                    title={`Delete ${item.name}`}
+                    disabled={deleteBusy}
+                    onClick={() => {
+                      setSelectedItem(item)
+                      setDeleteError(null)
+                    }}
+                  >
+                    <Trash2 className="size-4" aria-hidden />
+                  </Button>
+                ) : null}
+              </li>
+            )
+          })}
         </ul>
 
         {noteState === 'failed' ? <ErrorAlert error={noteError} onRetry={saveNote} /> : null}
@@ -450,7 +675,7 @@ export function AddContentStep({
         type="button"
         variant="outline"
         size="icon-lg"
-        className="absolute right-1 bottom-16 z-10 size-14 rounded-full shadow-xl"
+        className="absolute right-1 bottom-14 z-10 size-12 rounded-full shadow-xl"
         aria-label="Add files"
         title="Add files"
         disabled={!canAdd}
@@ -458,7 +683,7 @@ export function AddContentStep({
       >
         <FilePlus2 aria-hidden />
       </Button>
-      <div className="absolute right-0 bottom-0 left-0 flex items-center gap-3 bg-background/95 py-2 backdrop-blur">
+      <div className="flex shrink-0 items-center gap-3 bg-background/95 pt-2">
         <ShareAccessDisclosure
           link={link}
           codeIssue={codeIssue}
@@ -466,6 +691,21 @@ export function AddContentStep({
           codeIssuing={codeIssuing}
           onIssueCode={onIssueCode}
         />
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon"
+          className="size-9 shrink-0 rounded-full"
+          aria-label="Options"
+          title="Share options"
+          onClick={() => {
+            setOptionsError(null)
+            setPinError(undefined)
+            setOptionsOpen(true)
+          }}
+        >
+          <SlidersHorizontal aria-hidden />
+        </Button>
         <Button
           type="button"
           variant="ghost"
@@ -512,6 +752,44 @@ export function AddContentStep({
           </>
         ) : ''}
       </ConfirmDialog>
+      <ConfirmDialog
+        open={bulkDeleteOpen}
+        title={`Delete ${selectedIds.size} ${selectedIds.size === 1 ? 'file' : 'files'}?`}
+        confirmLabel={`Delete ${selectedIds.size} ${selectedIds.size === 1 ? 'file' : 'files'}`}
+        destructive
+        busy={deleteBusy}
+        onConfirm={() => void deleteSelectedItems()}
+        onClose={() => {
+          if (!deleteBusy) setBulkDeleteOpen(false)
+        }}
+      >
+        <p>The selected {selectedIds.size === 1 ? 'file' : 'files'} will be permanently removed from this share.</p>
+        {deleteError ? <ErrorAlert error={deleteError} /> : null}
+      </ConfirmDialog>
+      <ShareOptionsSheet
+        open={optionsOpen}
+        lifetimeSeconds={lifetimeSeconds}
+        onLifetimeChange={(next) => {
+          setLifetimeSeconds(next)
+          setOptionsDirty(true)
+        }}
+        usePin={usePin}
+        onUsePinChange={(next) => {
+          setUsePin(next)
+          setOptionsDirty(true)
+          setPinError(undefined)
+        }}
+        pin={pin}
+        onPinChange={(next) => {
+          setPin(next)
+          setOptionsDirty(true)
+          setPinError(undefined)
+        }}
+        pinError={pinError}
+        saveError={optionsError}
+        saving={optionsSaving}
+        onClose={() => void closeOptions()}
+      />
       <ConfirmDialog
         open={endDialogOpen}
         title="End and delete this session?"

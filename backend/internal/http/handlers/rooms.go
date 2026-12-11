@@ -19,9 +19,13 @@ import (
 
 type roomHub interface {
 	Create(context.Context) (rooms.Created, error)
-	Activate(string, string) (rooms.Room, error)
+	ActivateWithMode(string, string, string) (rooms.Room, error)
+	RequestSessionUpgrade(string, string) (rooms.Room, bool, error)
+	DecideSessionUpgrade(string, string, bool) (rooms.Room, bool, error)
 	SetPINHash(string, string, string) error
 	Close(string, string) error
+	Leave(string, string) error
+	RemoveParticipant(string, string, string) error
 	BindCodeToLink(string, string) (string, error)
 	CancelLinkBinding(string, string) error
 	ReleaseReservation(string, string) error
@@ -74,8 +78,16 @@ func (h *RoomHandlers) Create(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, created)
 }
 
+type roomActivateRequest struct {
+	Mode string `json:"mode"`
+}
+
 func (h *RoomHandlers) Activate(w http.ResponseWriter, r *http.Request) {
-	room, err := h.hub.Activate(chi.URLParam(r, "roomID"), bearerToken(r))
+	var request roomActivateRequest
+	if err := decodeOptionalJSON(w, r, &request); err != nil {
+		return
+	}
+	room, err := h.hub.ActivateWithMode(chi.URLParam(r, "roomID"), bearerToken(r), request.Mode)
 	if err != nil {
 		writeRoomError(w, err)
 		return
@@ -84,6 +96,44 @@ func (h *RoomHandlers) Activate(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, struct {
 		Room rooms.Room `json:"room"`
 	}{room})
+}
+
+type roomUpgradeRequest struct {
+	Action string `json:"action"`
+}
+
+func (h *RoomHandlers) Upgrade(w http.ResponseWriter, r *http.Request) {
+	var request roomUpgradeRequest
+	if err := decodeOptionalJSON(w, r, &request); err != nil {
+		return
+	}
+	roomID := chi.URLParam(r, "roomID")
+	token := bearerToken(r)
+	var (
+		room     rooms.Room
+		upgraded bool
+		err      error
+	)
+	switch request.Action {
+	case "", "request":
+		room, upgraded, err = h.hub.RequestSessionUpgrade(roomID, token)
+	case "approve":
+		room, upgraded, err = h.hub.DecideSessionUpgrade(roomID, token, true)
+	case "reject":
+		room, upgraded, err = h.hub.DecideSessionUpgrade(roomID, token, false)
+	default:
+		writeError(w, http.StatusBadRequest, "invalid_request", "upgrade action must be request, approve, or reject")
+		return
+	}
+	if err != nil {
+		writeRoomError(w, err)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, struct {
+		Room     rooms.Room `json:"room"`
+		Upgraded bool       `json:"upgraded"`
+	}{room, upgraded})
 }
 
 func (h *RoomHandlers) SetPIN(w http.ResponseWriter, r *http.Request) {
@@ -135,6 +185,26 @@ func (h *RoomHandlers) ReleaseReservation(w http.ResponseWriter, r *http.Request
 
 func (h *RoomHandlers) Close(w http.ResponseWriter, r *http.Request) {
 	if err := h.hub.Close(chi.URLParam(r, "roomID"), bearerToken(r)); err != nil {
+		writeRoomError(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (h *RoomHandlers) Leave(w http.ResponseWriter, r *http.Request) {
+	if err := h.hub.Leave(chi.URLParam(r, "roomID"), bearerToken(r)); err != nil {
+		writeRoomError(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (h *RoomHandlers) RemoveParticipant(w http.ResponseWriter, r *http.Request) {
+	if err := h.hub.RemoveParticipant(
+		chi.URLParam(r, "roomID"),
+		bearerToken(r),
+		chi.URLParam(r, "participantID"),
+	); err != nil {
 		writeRoomError(w, err)
 		return
 	}
@@ -355,6 +425,8 @@ func writeRoomError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusNotFound, "join_not_found", "join request is unavailable")
 	case errors.Is(err, rooms.ErrJoinConflict):
 		writeError(w, http.StatusConflict, "join_conflict", "join request is no longer pending")
+	case errors.Is(err, rooms.ErrPeerUnavailable):
+		writeError(w, http.StatusConflict, "participant_unavailable", "participant is no longer connected")
 	case errors.Is(err, rooms.ErrAlreadyConnected):
 		writeError(w, http.StatusConflict, "already_connected", "participant is already connected")
 	default:

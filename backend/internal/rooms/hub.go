@@ -47,6 +47,7 @@ var (
 type Room struct {
 	ID        string    `json:"id"`
 	Code      string    `json:"code,omitempty"`
+	Mode      string    `json:"mode,omitempty"`
 	ExpiresAt time.Time `json:"expires_at"`
 }
 
@@ -60,6 +61,7 @@ type JoinRequest struct {
 	ID        string    `json:"id"`
 	RoomID    string    `json:"room_id"`
 	Status    string    `json:"status"`
+	Mode      string    `json:"mode,omitempty"`
 	CreatedAt time.Time `json:"created_at"`
 	ExpiresAt time.Time `json:"expires_at"`
 }
@@ -79,17 +81,18 @@ type ticketRecord struct {
 }
 
 type participant struct {
-	id             string
-	tokenHash      [32]byte
-	approved       bool
-	hasJoined      bool
-	rejoinApproved bool
-	connected      bool
-	outbound       chan Message
-	done           chan struct{}
-	windowFrom     time.Time
-	windowUses     int
-	closeOnce      sync.Once
+	id               string
+	tokenHash        [32]byte
+	approved         bool
+	hasJoined        bool
+	rejoinApproved   bool
+	upgradeReconnect bool
+	connected        bool
+	outbound         chan Message
+	done             chan struct{}
+	windowFrom       time.Time
+	windowUses       int
+	closeOnce        sync.Once
 }
 
 type joinRecord struct {
@@ -99,16 +102,18 @@ type joinRecord struct {
 }
 
 type roomState struct {
-	room         Room
-	code         string
-	codeHash     [32]byte
-	pinHash      string
-	hostID       string
-	active       bool
-	linkBinding  bool
-	participants map[string]*participant
-	tickets      map[[32]byte]ticketRecord
-	requests     map[string]joinRecord
+	room               Room
+	code               string
+	codeHash           [32]byte
+	pinHash            string
+	hostID             string
+	mode               string
+	upgradeRequesterID string
+	active             bool
+	linkBinding        bool
+	participants       map[string]*participant
+	tickets            map[[32]byte]ticketRecord
+	requests           map[string]joinRecord
 }
 
 type Hub struct {
@@ -237,6 +242,16 @@ func (h *Hub) Create(ctx context.Context) (Created, error) {
 }
 
 func (h *Hub) Activate(roomID, participantToken string) (Room, error) {
+	return h.ActivateWithMode(roomID, participantToken, "session")
+}
+
+func (h *Hub) ActivateWithMode(roomID, participantToken, mode string) (Room, error) {
+	if mode == "" {
+		mode = "session"
+	}
+	if mode != "session" && mode != "quick_send" {
+		return Room{}, ErrInvalidSignal
+	}
 	now := h.now().UTC()
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -251,7 +266,149 @@ func (h *Hub) Activate(roomID, participantToken string) (Room, error) {
 	}
 	if !state.active {
 		state.active = true
+		state.mode = mode
+		state.room.Mode = mode
 		state.room.ExpiresAt = now.Add(h.roomLifetime)
+		if mode == "quick_send" {
+			approvedGuests := 0
+			for _, member := range state.participants {
+				if member.id != state.hostID && member.approved {
+					approvedGuests++
+				}
+			}
+			for requestID, record := range state.requests {
+				if approvedGuests > 0 {
+					break
+				}
+				if record.request.Status != "pending" || !now.Before(record.request.ExpiresAt) {
+					continue
+				}
+				if member := state.participants[record.participantID]; member != nil {
+					record.request.Status = "approved"
+					record.request.Mode = mode
+					state.requests[requestID] = record
+					member.approved = true
+					member.rejoinApproved = true
+					approvedGuests++
+				}
+			}
+		}
+	}
+	return state.room, nil
+}
+
+// RequestSessionUpgrade lets either connected participant in a quick_send room
+// request upscaling to a persistent live session. If the other participant has
+// already requested an upgrade (or if only the host is connected before a
+// receiver joins), it upgrades immediately and broadcasts session_upgraded.
+func (h *Hub) RequestSessionUpgrade(roomID, participantToken string) (Room, bool, error) {
+	now := h.now().UTC()
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.pruneLocked(now)
+	state := h.rooms[roomID]
+	if state == nil || !now.Before(state.room.ExpiresAt) || !state.active {
+		return Room{}, false, ErrNotFound
+	}
+	member := h.findParticipantLocked(state, participantToken)
+	if member == nil || !member.approved {
+		return Room{}, false, ErrUnauthenticated
+	}
+	if state.mode == "session" {
+		return state.room, true, nil
+	}
+	otherConnected := 0
+	for _, other := range state.participants {
+		if other.id != member.id && other.connected {
+			otherConnected++
+		}
+	}
+	// If no other peer is connected yet (host upgrading before receiver joins),
+	// or if the other peer already requested an upgrade, upgrade immediately.
+	if (otherConnected == 0 && member.id == state.hostID) ||
+		(state.upgradeRequesterID != "" && state.upgradeRequesterID != member.id) {
+		state.mode = "session"
+		state.room.Mode = "session"
+		state.upgradeRequesterID = ""
+		for _, current := range state.participants {
+			if current.connected {
+				current.upgradeReconnect = true
+				current.enqueue(Message{Type: "peer_status", Status: "session_upgraded", ParticipantID: member.id})
+			}
+		}
+		return state.room, true, nil
+	}
+	if otherConnected == 0 {
+		return Room{}, false, ErrPeerUnavailable
+	}
+	state.upgradeRequesterID = member.id
+	for _, other := range state.participants {
+		if other.id != member.id && other.connected {
+			other.enqueue(Message{Type: "peer_status", Status: "session_upgrade_requested", ParticipantID: member.id})
+		}
+	}
+	return state.room, false, nil
+}
+
+// DecideSessionUpgrade approves or declines a pending session-upgrade request
+// from the other participant.
+func (h *Hub) DecideSessionUpgrade(roomID, participantToken string, approve bool) (Room, bool, error) {
+	now := h.now().UTC()
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.pruneLocked(now)
+	state := h.rooms[roomID]
+	if state == nil || !now.Before(state.room.ExpiresAt) || !state.active {
+		return Room{}, false, ErrNotFound
+	}
+	member := h.findParticipantLocked(state, participantToken)
+	if member == nil || !member.approved {
+		return Room{}, false, ErrUnauthenticated
+	}
+	requesterID := state.upgradeRequesterID
+	if requesterID == "" || requesterID == member.id {
+		return Room{}, false, ErrJoinConflict
+	}
+	state.upgradeRequesterID = ""
+	if approve {
+		state.mode = "session"
+		state.room.Mode = "session"
+		for _, current := range state.participants {
+			if current.connected {
+				current.upgradeReconnect = true
+				current.enqueue(Message{Type: "peer_status", Status: "session_upgraded", ParticipantID: member.id})
+			}
+		}
+		return state.room, true, nil
+	}
+	if requester := state.participants[requesterID]; requester != nil && requester.connected {
+		requester.enqueue(Message{Type: "peer_status", Status: "session_upgrade_declined", ParticipantID: member.id})
+	}
+	return state.room, false, nil
+}
+
+// UpgradeToSession immediately upscales a room into a persistent session.
+func (h *Hub) UpgradeToSession(roomID, participantToken string) (Room, error) {
+	now := h.now().UTC()
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.pruneLocked(now)
+	state := h.rooms[roomID]
+	if state == nil || !now.Before(state.room.ExpiresAt) || !state.active {
+		return Room{}, ErrNotFound
+	}
+	host := h.findParticipantLocked(state, participantToken)
+	if host == nil || host.id != state.hostID {
+		return Room{}, ErrUnauthenticated
+	}
+	state.mode = "session"
+	state.room.Mode = "session"
+	state.upgradeRequesterID = ""
+	for _, member := range state.participants {
+		if member.connected {
+			member.upgradeReconnect = true
+			member.enqueue(Message{Type: "peer_status", Status: "session_upgraded", ParticipantID: host.id})
+		}
 	}
 	return state.room, nil
 }
@@ -318,7 +475,7 @@ func (h *Hub) BindCodeToLink(roomID, participantToken string) (string, error) {
 	defer h.mu.Unlock()
 	h.pruneLocked(now)
 	state := h.rooms[roomID]
-	if state == nil || state.active || !now.Before(state.room.ExpiresAt) {
+	if state == nil || state.linkBinding || !now.Before(state.room.ExpiresAt) {
 		return "", ErrInactive
 	}
 	host := h.findParticipantLocked(state, participantToken)
@@ -364,7 +521,7 @@ func (h *Hub) ReleaseReservation(roomID, participantToken string) error {
 		return ErrNotFound
 	}
 	host := h.findParticipantLocked(state, participantToken)
-	if host == nil || host.id != state.hostID || state.active {
+	if host == nil || host.id != state.hostID || (state.active && !state.linkBinding) {
 		return ErrUnauthenticated
 	}
 	h.deleteRoomLocked(roomID, state)
@@ -380,11 +537,137 @@ func (h *Hub) Close(roomID, participantToken string) error {
 	if state == nil {
 		return ErrNotFound
 	}
+	member := h.findParticipantLocked(state, participantToken)
+	if member == nil {
+		return ErrUnauthenticated
+	}
+	if member.id != state.hostID {
+		connected := 0
+		for _, participant := range state.participants {
+			if participant.connected {
+				connected++
+			}
+		}
+		if !member.connected || connected != 1 {
+			return ErrUnauthenticated
+		}
+	}
+	h.deleteRoomLocked(roomID, state)
+	return nil
+}
+
+// Leave handles an explicit, consensual participant departure. Unlike detach
+// (which preserves the participant slot for reconnection after a connection
+// drop), Leave removes the participant permanently and closes the room —
+// dropping the lone remaining participant — unless more than one connected
+// participant remains.
+func (h *Hub) Leave(roomID, participantToken string) error {
+	now := h.now().UTC()
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.pruneLocked(now)
+	state := h.rooms[roomID]
+	if state == nil {
+		return ErrNotFound
+	}
+	member := h.findParticipantLocked(state, participantToken)
+	if member == nil {
+		return ErrUnauthenticated
+	}
+
+	for ticketHash, ticket := range state.tickets {
+		if ticket.participantID == member.id {
+			delete(state.tickets, ticketHash)
+		}
+	}
+	for requestID, record := range state.requests {
+		if record.participantID == member.id && record.request.Status == "pending" {
+			record.request.Status = "rejected"
+			state.requests[requestID] = record
+		}
+	}
+	member.connected = false
+	member.close()
+	delete(state.participants, member.id)
+
+	connectedRemaining := make([]*participant, 0, len(state.participants))
+	for _, other := range state.participants {
+		if other.connected {
+			connectedRemaining = append(connectedRemaining, other)
+		}
+	}
+
+	if len(connectedRemaining) <= 1 {
+		for _, other := range state.participants {
+			if other.connected {
+				other.connected = false
+				other.enqueue(Message{Type: "peer_status", Status: "left", ParticipantID: member.id})
+				if !other.enqueue(Message{Type: "peer_status", Status: "room_closed", ParticipantID: other.id}) {
+					other.close()
+				}
+			} else {
+				other.close()
+			}
+		}
+		delete(h.codes, state.codeHash)
+		delete(h.rooms, roomID)
+		return nil
+	}
+
+	if member.id == state.hostID {
+		nextHostID := connectedRemaining[0].id
+		for _, other := range connectedRemaining[1:] {
+			if other.id < nextHostID {
+				nextHostID = other.id
+			}
+		}
+		state.hostID = nextHostID
+	}
+	for _, other := range connectedRemaining {
+		other.enqueue(Message{Type: "peer_status", Status: "left", ParticipantID: member.id})
+	}
+	return nil
+}
+
+func (h *Hub) RemoveParticipant(roomID, participantToken, participantID string) error {
+	now := h.now().UTC()
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.pruneLocked(now)
+	state := h.rooms[roomID]
+	if state == nil || !now.Before(state.room.ExpiresAt) {
+		return ErrNotFound
+	}
 	host := h.findParticipantLocked(state, participantToken)
 	if host == nil || host.id != state.hostID {
 		return ErrUnauthenticated
 	}
-	h.deleteRoomLocked(roomID, state)
+	member := state.participants[participantID]
+	if member == nil || participantID == state.hostID || !member.connected {
+		return ErrPeerUnavailable
+	}
+
+	for ticketHash, ticket := range state.tickets {
+		if ticket.participantID == participantID {
+			delete(state.tickets, ticketHash)
+		}
+	}
+	for requestID, record := range state.requests {
+		if record.participantID == participantID && record.request.Status == "pending" {
+			record.request.Status = "rejected"
+			state.requests[requestID] = record
+		}
+	}
+	member.connected = false
+	if !member.enqueue(Message{Type: "peer_status", Status: "removed", ParticipantID: participantID}) {
+		member.close()
+	}
+	delete(state.participants, participantID)
+	for _, other := range state.participants {
+		if other.connected {
+			other.enqueue(Message{Type: "peer_status", Status: "disconnected", ParticipantID: participantID})
+		}
+	}
 	return nil
 }
 
@@ -498,11 +781,35 @@ func (h *Hub) newJoinLocked(state *roomState, now time.Time, existing *participa
 	if state.room.ExpiresAt.Before(expiresAt) {
 		expiresAt = state.room.ExpiresAt
 	}
-	request := JoinRequest{ID: requestID, RoomID: state.room.ID, Status: "pending", CreatedAt: now, ExpiresAt: expiresAt}
+	request := JoinRequest{
+		ID:        requestID,
+		RoomID:    state.room.ID,
+		Status:    "pending",
+		Mode:      state.mode,
+		CreatedAt: now,
+		ExpiresAt: expiresAt,
+	}
 	if existing == nil {
+		autoApprove := false
+		if state.active && state.mode == "quick_send" {
+			approvedGuests := 0
+			for _, member := range state.participants {
+				if member.id != state.hostID && member.approved {
+					approvedGuests++
+				}
+			}
+			if approvedGuests == 0 {
+				autoApprove = true
+				request.Status = "approved"
+			}
+		}
 		state.participants[participantID] = &participant{
-			id: participantID, tokenHash: participantHash,
-			outbound: make(chan Message, outboundBuffer), done: make(chan struct{}),
+			id:             participantID,
+			tokenHash:      participantHash,
+			approved:       autoApprove,
+			rejoinApproved: autoApprove,
+			outbound:       make(chan Message, outboundBuffer),
+			done:           make(chan struct{}),
 		}
 	}
 	state.requests[requestID] = joinRecord{request: request, participantID: participantID, statusHash: statusHash}
@@ -526,7 +833,11 @@ func (h *Hub) GetJoinStatus(requestID, statusToken string) (JoinRequest, error) 
 			record.request.Status = "expired"
 			state.requests[requestID] = record
 		}
-		return record.request, nil
+		req := record.request
+		if state.mode != "" {
+			req.Mode = state.mode
+		}
+		return req, nil
 	}
 	return JoinRequest{}, ErrJoinNotFound
 }
@@ -780,7 +1091,12 @@ func (h *Hub) detach(peer *peer) {
 		return
 	}
 	member.connected = false
-	member.rejoinApproved = false
+	if member.upgradeReconnect {
+		member.rejoinApproved = true
+		member.upgradeReconnect = false
+	} else {
+		member.rejoinApproved = false
+	}
 	member.close()
 	member.closeOnce = sync.Once{}
 	member.outbound = make(chan Message, outboundBuffer)

@@ -31,7 +31,7 @@ const (
 	DefaultShareLifetime                     = 2 * time.Hour
 	DefaultMaxShareLifetime                  = 24 * time.Hour
 	DefaultUploadWindow                      = time.Hour
-	DefaultCodeLength                        = 8
+	DefaultCodeLength                        = 6
 	DefaultCodeDiscoveryLifetime             = 10 * time.Minute
 	DefaultPendingAccessLifetime             = 5 * time.Minute
 	DefaultMaxConcurrentUploads              = 3
@@ -232,7 +232,7 @@ func Load() (Config, error) {
 			DefaultShareLifetime:   l.duration("CLYP_DEFAULT_SHARE_LIFETIME", DefaultShareLifetime),
 			MaxShareLifetime:       l.duration("CLYP_MAX_SHARE_LIFETIME", DefaultMaxShareLifetime),
 			UploadWindow:           l.duration("CLYP_UPLOAD_WINDOW", DefaultUploadWindow),
-			CodeLength:             l.intValue("CLYP_CODE_LENGTH", DefaultCodeLength),
+			CodeLength:             l.codeLength(),
 			CodeDiscoveryLifetime:  l.duration("CLYP_CODE_DISCOVERY_LIFETIME", DefaultCodeDiscoveryLifetime),
 			PendingAccessLifetime:  l.duration("CLYP_PENDING_ACCESS_LIFETIME", DefaultPendingAccessLifetime),
 			MaxConcurrentUploads:   l.intValue("CLYP_MAX_CONCURRENT_UPLOADS", DefaultMaxConcurrentUploads),
@@ -502,6 +502,15 @@ func (l *loader) intValue(key string, fallback int) int {
 		return fallback
 	}
 	return value
+}
+
+func (l *loader) codeLength() int {
+	length := l.intValue("CLYP_CODE_LENGTH", DefaultCodeLength)
+	if length != DefaultCodeLength {
+		l.errs = append(l.errs, fmt.Errorf("CLYP_CODE_LENGTH must be %d; room and share codes use the same six-digit format", DefaultCodeLength))
+		return DefaultCodeLength
+	}
+	return length
 }
 
 func (l *loader) byteSize(key string, fallback int64) int64 {

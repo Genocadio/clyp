@@ -10,11 +10,10 @@ import { useApi } from '@/lib/api/api-context'
 import { ApiError } from '@/lib/api/client'
 import type { ResolveResult } from '@/lib/api/types'
 import { ACCESS_CODE_PATTERN } from '@/lib/validation'
-import { QrScannerSheet, type ScanTarget } from './qr-scanner-sheet'
+import { isQrScanningSupported, QrScannerSheet, type ScanTarget } from './qr-scanner-sheet'
 import type { RoomJoinResponse } from '@/lib/api/types'
 
-const ROOM_CODE_LENGTH = 6
-const SHARE_CODE_LENGTH = 8
+const ACCESS_CODE_LENGTH = 6
 
 interface CodeFormProps {
   expectedShareId?: string
@@ -27,27 +26,25 @@ interface CodeFormProps {
 export function CodeForm({ expectedShareId, initialCode = '', onResolved, onRoomRequested, onScanned }: CodeFormProps) {
   const { api } = useApi()
   const [code, setCode] = useState(initialCode)
-  const [codeLength, setCodeLength] = useState(
-    initialCode.length === SHARE_CODE_LENGTH || Boolean(expectedShareId) ? SHARE_CODE_LENGTH : ROOM_CODE_LENGTH,
-  )
   const [fieldError, setFieldError] = useState<string | null>(null)
   const [error, setError] = useState<unknown>(null)
   const [busy, setBusy] = useState(false)
   const [scannerOpen, setScannerOpen] = useState(false)
+  const [scanSupported, setScanSupported] = useState(false)
   const [roomPinRequired, setRoomPinRequired] = useState(false)
   const [roomPin, setRoomPin] = useState('')
   const [roomPinError, setRoomPinError] = useState<string | null>(null)
 
   const resolve = useCallback(async (value: string, pin = '') => {
     if (!ACCESS_CODE_PATTERN.test(value)) {
-      setFieldError('Enter a 6-digit room code or an 8-digit share code.')
+      setFieldError('Enter a 6-digit code.')
       return
     }
     setFieldError(null)
     setError(null)
     setBusy(true)
     try {
-      if (!expectedShareId && value.length === ROOM_CODE_LENGTH) {
+      if (!expectedShareId) {
         try {
           const roomRequest = await api.requestRoomJoin(value, pin)
           setRoomPinRequired(false)
@@ -90,20 +87,28 @@ export function CodeForm({ expectedShareId, initialCode = '', onResolved, onRoom
     setRoomPinRequired(false)
     setRoomPin('')
     setRoomPinError(null)
-    if (next.length === codeLength && !busy) void resolve(next)
-  }, [busy, codeLength, resolve])
+    if (next.length === ACCESS_CODE_LENGTH && !busy) void resolve(next)
+  }, [busy, resolve])
+
+  useEffect(() => {
+    let active = true
+    void isQrScanningSupported().then((supported) => {
+      if (active) setScanSupported(supported)
+    })
+    return () => {
+      active = false
+    }
+  }, [])
 
   useEffect(() => {
     if (initialCode) {
       setCode(initialCode)
-      setCodeLength(initialCode.length === SHARE_CODE_LENGTH ? SHARE_CODE_LENGTH : ROOM_CODE_LENGTH)
       void resolve(initialCode)
     }
   }, [initialCode, resolve])
 
   useEffect(() => {
     if (!expectedShareId) return
-    setCodeLength(SHARE_CODE_LENGTH)
     setCode('')
     setFieldError(null)
     setError(null)
@@ -137,24 +142,10 @@ export function CodeForm({ expectedShareId, initialCode = '', onResolved, onRoom
           label="Access code"
           value={code}
           onChange={handleCodeChange}
-          length={codeLength}
+          length={ACCESS_CODE_LENGTH}
           invalid={Boolean(fieldError)}
           disabled={busy}
         />
-        <button
-          type="button"
-          className="text-sm text-muted-foreground underline-offset-4 hover:text-foreground hover:underline"
-          onClick={() => {
-            setCodeLength((current) => current === ROOM_CODE_LENGTH ? SHARE_CODE_LENGTH : ROOM_CODE_LENGTH)
-            setCode('')
-            setFieldError(null)
-            setError(null)
-            setRoomPinRequired(false)
-            setRoomPin('')
-          }}
-        >
-          {codeLength === ROOM_CODE_LENGTH ? 'Use an 8-digit share code' : 'Use a 6-digit room code'}
-        </button>
         {fieldError ? <p role="alert" className="text-sm text-destructive">{fieldError}</p> : null}
         {roomPinRequired ? (
           <div className="flex w-full flex-col gap-2">
@@ -183,23 +174,25 @@ export function CodeForm({ expectedShareId, initialCode = '', onResolved, onRoom
             <ErrorAlert error={error} />
           </div>
         ) : null}
-        <div className="flex items-center gap-2 self-end rounded-full bg-background p-2 neu-raised">
-          <Button
-            type="button"
-            variant="outline"
-            size="icon-lg"
-            className="size-14 rounded-full"
-            onClick={() => setScannerOpen(true)}
-            aria-label="Scan QR code"
-            title="Scan QR code"
-          >
-            <ScanLine className="size-6" aria-hidden />
-          </Button>
+        <div className="flex items-center gap-2 self-center rounded-full bg-background p-2 neu-raised">
+          {scanSupported ? (
+            <Button
+              type="button"
+              variant="outline"
+              size="icon-lg"
+              className="size-14 rounded-full"
+              onClick={() => setScannerOpen(true)}
+              aria-label="Scan QR code"
+              title="Scan QR code"
+            >
+              <ScanLine className="size-6" aria-hidden />
+            </Button>
+          ) : null}
           <Button
             type="submit"
             size="icon-lg"
             className="size-14 rounded-full"
-            disabled={busy || code.length !== codeLength || (roomPinRequired && roomPin.length < 4)}
+            disabled={busy || code.length !== ACCESS_CODE_LENGTH || (roomPinRequired && roomPin.length < 4)}
             aria-label="Continue"
             title="Continue"
           >
@@ -208,7 +201,9 @@ export function CodeForm({ expectedShareId, initialCode = '', onResolved, onRoom
         </div>
       </form>
 
-      <QrScannerSheet open={scannerOpen} onClose={() => setScannerOpen(false)} onScan={handleScanned} />
+      {scanSupported ? (
+        <QrScannerSheet open={scannerOpen} onClose={() => setScannerOpen(false)} onScan={handleScanned} />
+      ) : null}
     </section>
   )
 }

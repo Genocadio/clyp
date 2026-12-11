@@ -131,11 +131,21 @@ export function createApiClient(apiBasePath: string, transport: Transport) {
     ready: () => json<{ status: string }>('/readyz'),
 
     createRoom: () => json<RoomCreatedResponse>('/v1/rooms', { method: 'POST', json: {} }),
-    activateRoom: (roomId: string, participantToken: string) =>
+    activateRoom: (roomId: string, participantToken: string, mode?: 'session' | 'quick_send') =>
       json<{ room: LiveRoom }>(`/v1/rooms/${encodeURIComponent(roomId)}/activate`, {
         method: 'POST',
         token: participantToken,
-        json: {},
+        json: mode ? { mode } : {},
+      }),
+    upgradeRoomToSession: (
+      roomId: string,
+      participantToken: string,
+      action: 'request' | 'approve' | 'reject' = 'request',
+    ) =>
+      json<{ room: LiveRoom; upgraded: boolean }>(`/v1/rooms/${encodeURIComponent(roomId)}/upgrade`, {
+        method: 'POST',
+        token: participantToken,
+        json: { action },
       }),
     setRoomPIN: (roomId: string, participantToken: string, pin: string) =>
       discard(`/v1/rooms/${encodeURIComponent(roomId)}/pin`, {
@@ -150,6 +160,12 @@ export function createApiClient(apiBasePath: string, transport: Transport) {
       }),
     closeRoom: (roomId: string, participantToken: string) =>
       discard(`/v1/rooms/${encodeURIComponent(roomId)}/close`, {
+        method: 'POST',
+        token: participantToken,
+        json: {},
+      }),
+    leaveRoom: (roomId: string, participantToken: string) =>
+      discard(`/v1/rooms/${encodeURIComponent(roomId)}/leave`, {
         method: 'POST',
         token: participantToken,
         json: {},
@@ -184,6 +200,11 @@ export function createApiClient(apiBasePath: string, transport: Transport) {
       json<{ participants: RoomParticipant[] }>(`/v1/rooms/${encodeURIComponent(roomId)}/participants`, {
         token: participantToken,
       }),
+    disconnectRoomParticipant: (roomId: string, participantToken: string, participantID: string) =>
+      discard(
+        `/v1/rooms/${encodeURIComponent(roomId)}/participants/${encodeURIComponent(participantID)}`,
+        { method: 'DELETE', token: participantToken },
+      ),
     createRoomTicket: (roomId: string, participantToken: string) =>
       json<RoomTicket>(`/v1/rooms/${encodeURIComponent(roomId)}/ticket`, {
         method: 'POST',
@@ -196,7 +217,7 @@ export function createApiClient(apiBasePath: string, transport: Transport) {
       }),
     roomSignalUrl: (roomId: string) => {
       const baseURL = process.env.NODE_ENV === 'development'
-        ? process.env.NEXT_PUBLIC_CLYP_DEV_API_ORIGIN ?? 'http://127.0.0.1:8080'
+        ? process.env.NEXT_PUBLIC_CLYP_DEV_API_ORIGIN ?? window.location.href
         : window.location.href
       const url = new URL(`${apiBasePath}/v1/rooms/${encodeURIComponent(roomId)}/signal`, baseURL)
       url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:'

@@ -25,7 +25,7 @@ async function run() {
     requires_pin: false,
     requires_approval: true,
   }))
-  const resolved = await resolveClient.resolveCode('12345678')
+  const resolved = await resolveClient.resolveCode('123456')
   assert.equal(resolved.share.status, 'active')
 
   const uploadClient = createApiClient('/api', async () => Response.json({

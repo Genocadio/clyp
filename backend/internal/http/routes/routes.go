@@ -97,9 +97,12 @@ type Deps struct {
 
 	CreateRoom              http.HandlerFunc
 	ActivateRoom            http.HandlerFunc
+	UpgradeRoom             http.HandlerFunc
 	SetRoomPIN              http.HandlerFunc
 	ReleaseRoomReservation  http.HandlerFunc
 	CloseRoom               http.HandlerFunc
+	LeaveRoom               http.HandlerFunc
+	RemoveRoomParticipant   http.HandlerFunc
 	CreateRoomThrottle      func(http.Handler) http.Handler
 	RequestRoomJoin         http.HandlerFunc
 	RequestRoomJoinThrottle func(http.Handler) http.Handler
@@ -307,6 +310,9 @@ func New(d Deps) http.Handler {
 		if d.ActivateRoom != nil {
 			r.Post("/rooms/{roomID}/activate", d.ActivateRoom)
 		}
+		if d.UpgradeRoom != nil {
+			r.Post("/rooms/{roomID}/upgrade", d.UpgradeRoom)
+		}
 		if d.SetRoomPIN != nil {
 			r.Patch("/rooms/{roomID}/pin", d.SetRoomPIN)
 		}
@@ -315,6 +321,9 @@ func New(d Deps) http.Handler {
 		}
 		if d.CloseRoom != nil {
 			r.Post("/rooms/{roomID}/close", d.CloseRoom)
+		}
+		if d.LeaveRoom != nil {
+			r.Post("/rooms/{roomID}/leave", d.LeaveRoom)
 		}
 		if d.RequestRoomJoin != nil {
 			r.Post("/rooms/join-requests", withThrottle(d.RequestRoomJoinThrottle, d.RequestRoomJoin))
@@ -336,6 +345,9 @@ func New(d Deps) http.Handler {
 		}
 		if d.ListRoomParticipants != nil {
 			r.Get("/rooms/{roomID}/participants", d.ListRoomParticipants)
+		}
+		if d.RemoveRoomParticipant != nil {
+			r.Delete("/rooms/{roomID}/participants/{participantID}", d.RemoveRoomParticipant)
 		}
 		if d.RoomTicket != nil {
 			r.Post("/rooms/{roomID}/ticket", d.RoomTicket)

@@ -11,6 +11,22 @@ export function formatBytes(bytes: number): string {
   return `${new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 }).format(value)} ${UNITS[unit]}`
 }
 
+export function shortenFileName(name: string, maxLength = 34): string {
+  if (name.length <= maxLength || maxLength < 8) return name
+
+  const extensionIndex = name.lastIndexOf('.')
+  const candidateExtension = extensionIndex > 0 && name.length - extensionIndex <= 12
+    ? name.slice(extensionIndex)
+    : ''
+  const extension = candidateExtension.length <= maxLength - 4 ? candidateExtension : ''
+  const stem = extension ? name.slice(0, extensionIndex) : name
+  const visibleStemLength = maxLength - extension.length - 1
+  const startLength = Math.ceil(visibleStemLength / 2)
+  const endLength = Math.floor(visibleStemLength / 2)
+
+  return `${stem.slice(0, startLength)}…${stem.slice(-endLength)}${extension}`
+}
+
 const DATE_TIME_FORMAT: Intl.DateTimeFormatOptions = {
   year: 'numeric',
   month: 'short',

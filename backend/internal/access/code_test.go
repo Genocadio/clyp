@@ -78,6 +78,16 @@ func TestCodeManagerLookupsAcrossKeyRotation(t *testing.T) {
 	}
 }
 
+func TestSixDigitCodeManagerAcceptsLegacyEightDigitLookups(t *testing.T) {
+	manager, err := NewCodeManager(6, 1, testKeys())
+	if err != nil {
+		t.Fatalf("NewCodeManager() error = %v", err)
+	}
+	if _, err := manager.Lookups("12345678"); err != nil {
+		t.Fatalf("Lookups(legacy code) error = %v", err)
+	}
+}
+
 func TestCodeManagerRejectsInvalidCode(t *testing.T) {
 	manager, err := NewCodeManager(8, 1, testKeys())
 	if err != nil {
