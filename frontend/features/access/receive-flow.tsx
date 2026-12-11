@@ -10,6 +10,7 @@ import { LiveRoomPanel } from '@/features/create/live-room-panel'
 import { QuickReceivePanel } from '@/features/access/quick-receive-panel'
 import { RoomApprovalWait } from '@/features/create/room-approval-wait'
 import { useApi } from '@/lib/api/api-context'
+import { useNearby, type NearbyDevice } from '@/lib/nearby/nearby-context'
 import { ApiError } from '@/lib/api/client'
 import type { RecipientSession, ResolveResult, RoomJoinResponse } from '@/lib/api/types'
 import type { ScanTarget } from './qr-scanner-sheet'
@@ -48,6 +49,7 @@ interface ReceiveFlowProps {
 export function ReceiveFlow({ expectedShareId }: ReceiveFlowProps) {
   const { api } = useApi()
   const { clearRoomStorageError } = useSessionUi()
+  const { acceptedInviteCode, consumeAcceptedInviteCode, sendInvite } = useNearby()
   const [linkShareId, setLinkShareId] = useState<string | undefined>(expectedShareId)
   const [resolved, setResolved] = useState<ResolvedCode | null>(null)
   const [session, setSession] = useState<RecipientSession | null>(null)
@@ -84,6 +86,12 @@ export function ReceiveFlow({ expectedShareId }: ReceiveFlowProps) {
   useEffect(() => () => {
     if (toastTimer.current !== null) window.clearTimeout(toastTimer.current)
   }, [])
+
+  useEffect(() => {
+    if (!acceptedInviteCode) return
+    setInitialCode(acceptedInviteCode)
+    consumeAcceptedInviteCode()
+  }, [acceptedInviteCode, consumeAcceptedInviteCode])
 
   const persistReceiveRoom = useCallback((record: unknown) => {
     try {
@@ -208,6 +216,23 @@ export function ReceiveFlow({ expectedShareId }: ReceiveFlowProps) {
       publishSessionState('receive')
       return
     }
+    if (response.request.status === 'approved') {
+      const room = {
+        roomID: response.request.room_id,
+        roomCode: code,
+        participantToken: response.participant_token,
+        files: [],
+        receivedFiles: [],
+      }
+      persistReceiveRoom({
+        phase: 'active',
+        code: room.roomCode,
+        roomID: room.roomID,
+        participantToken: room.participantToken,
+      })
+      setLiveRoom(room)
+      return
+    }
     setRoomJoin({ code, response })
     persistReceiveRoom({
       phase: 'pending',
@@ -216,6 +241,31 @@ export function ReceiveFlow({ expectedShareId }: ReceiveFlowProps) {
       statusToken: response.status_token,
     })
   }, [persistReceiveRoom])
+
+  const inviteNearbyPeer = useCallback(async (peer: NearbyDevice) => {
+    try {
+      const created = await api.createRoom()
+      const roomCode = created.room.code ?? ''
+      await api.activateRoom(created.room.id, created.participant_token, 'direct_session')
+      const room = {
+        roomID: created.room.id,
+        roomCode,
+        participantToken: created.participant_token,
+        files: [],
+        receivedFiles: [],
+      }
+      persistReceiveRoom({
+        phase: 'active',
+        code: room.roomCode,
+        roomID: room.roomID,
+        participantToken: room.participantToken,
+      })
+      setLiveRoom(room)
+      if (roomCode) sendInvite(peer.id, 'session', roomCode, 0)
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : 'Could not connect to that device.')
+    }
+  }, [api, persistReceiveRoom, sendInvite, showToast])
 
   const handleClaimed = useCallback((claimed: RecipientSession) => {
     setSession(claimed)
@@ -426,6 +476,7 @@ export function ReceiveFlow({ expectedShareId }: ReceiveFlowProps) {
         onScanned={handleScanned}
         onRoomRequested={handleRoomRequested}
         onResolved={handleResolved}
+        onInviteNearbyPeer={(peer) => void inviteNearbyPeer(peer)}
       />
     </>
   )

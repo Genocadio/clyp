@@ -33,10 +33,12 @@ type Deps struct {
 
 	GetShare    http.HandlerFunc
 	CloseShare  http.HandlerFunc
-	RevokeShare http.HandlerFunc
-	ExtendShare http.HandlerFunc
-	UpdateShare http.HandlerFunc
-	DeleteShare http.HandlerFunc
+	RevokeShare        http.HandlerFunc
+	ExtendShare        http.HandlerFunc
+	UpdateShare        http.HandlerFunc
+	DeleteShare        http.HandlerFunc
+	IssueShareRecovery http.HandlerFunc
+	DetachShare        http.HandlerFunc
 
 	ListShareItems  http.HandlerFunc
 	DeleteShareItem http.HandlerFunc
@@ -115,6 +117,7 @@ type Deps struct {
 	RoomTicket              http.HandlerFunc
 	RoomICEServers          http.HandlerFunc
 	SignalRoom              http.HandlerFunc
+	NearbyWS                http.HandlerFunc
 }
 
 // withThrottle applies an optional per-route attempt limiter.
@@ -177,6 +180,12 @@ func New(d Deps) http.Handler {
 				}
 				if d.ExtendShare != nil {
 					r.Post("/shares/{id}/extend", d.ExtendShare)
+				}
+				if d.IssueShareRecovery != nil {
+					r.Post("/shares/{id}/recovery", d.IssueShareRecovery)
+				}
+				if d.DetachShare != nil {
+					r.Post("/shares/{id}/detach", d.DetachShare)
 				}
 				if d.IssueAccessCode != nil {
 					r.Post("/access/codes", d.IssueAccessCode)
@@ -357,6 +366,9 @@ func New(d Deps) http.Handler {
 		}
 		if d.SignalRoom != nil {
 			r.Get("/rooms/{roomID}/signal", d.SignalRoom)
+		}
+		if d.NearbyWS != nil {
+			r.Get("/nearby/ws", d.NearbyWS)
 		}
 
 		if d.UploadAuth == nil {

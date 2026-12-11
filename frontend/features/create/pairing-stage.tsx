@@ -2,8 +2,10 @@
 
 import { useRef, useState } from 'react'
 import { Link } from 'lucide-react'
+import { NearbyOrbit } from '@/components/ui/nearby-orbit'
 import { RadarRings } from '@/components/ui/radar'
 import { QrMark } from '@/components/ui/qr-mark'
+import type { NearbyDevice } from '@/lib/nearby/nearby-context'
 
 const HOTSPOT_KNOCKOUT_RADIUS = 0.16
 const LINK_MARK = (
@@ -31,6 +33,9 @@ interface PairingStageProps {
   onChoose: () => void
   qrValue: string
   roomCode?: string
+  nearbyPeers?: NearbyDevice[]
+  selfDeviceName?: string | null
+  onSelectNearbyPeer?: (peer: NearbyDevice) => void
 }
 
 function formatCode(code: string): string {
@@ -46,7 +51,14 @@ function selectText(node: HTMLElement | null) {
   selection?.addRange(range)
 }
 
-export function PairingStage({ onChoose, qrValue, roomCode }: PairingStageProps) {
+export function PairingStage({
+  onChoose,
+  qrValue,
+  roomCode,
+  nearbyPeers = [],
+  selfDeviceName = null,
+  onSelectNearbyPeer,
+}: PairingStageProps) {
   const codeRef = useRef<HTMLElement>(null)
   const [copied, setCopied] = useState(false)
   const [copyBlocked, setCopyBlocked] = useState(false)
@@ -67,31 +79,36 @@ export function PairingStage({ onChoose, qrValue, roomCode }: PairingStageProps)
 
   return (
     <div className="flex flex-col items-center gap-4">
-      <button
-        type="button"
-        onClick={onChoose}
-        aria-label="Choose files"
-        title="Choose files"
-        className="relative grid size-64 place-items-center rounded-full outline-none transition-transform hover:scale-[1.02] focus-visible:ring-2 focus-visible:ring-ring md:size-72"
-      >
-        <RadarRings />
-        <span className="relative grid size-60 place-items-center rounded-full neu-pressed md:size-64">
-          {qrValue ? (
-            <QrMark
-              value={qrValue}
-              alt="QR code to enter the pairing code"
-              knockoutRadius={HOTSPOT_KNOCKOUT_RADIUS}
-              centerMark={LINK_MARK}
-              centerMarkSize={8}
-              className="size-[70%] animate-pop text-foreground"
-            />
-          ) : (
-            <span aria-hidden className="relative grid size-[70%] place-items-center animate-pulse rounded-2xl bg-muted">
-              <Link className="size-8 text-primary" />
-            </span>
-          )}
-        </span>
-      </button>
+      <div className="relative grid size-72 place-items-center md:size-80">
+        <button
+          type="button"
+          onClick={onChoose}
+          aria-label="Choose files"
+          title="Choose files"
+          className="relative grid size-60 place-items-center rounded-full outline-none transition-transform hover:scale-[1.02] focus-visible:ring-2 focus-visible:ring-ring md:size-68"
+        >
+          <RadarRings />
+          <span className="relative grid size-52 place-items-center rounded-full neu-pressed md:size-60">
+            {qrValue ? (
+              <QrMark
+                value={qrValue}
+                alt="QR code to enter the pairing code"
+                knockoutRadius={HOTSPOT_KNOCKOUT_RADIUS}
+                centerMark={LINK_MARK}
+                centerMarkSize={8}
+                className="size-[70%] animate-pop text-foreground"
+              />
+            ) : (
+              <span aria-hidden className="relative grid size-[70%] place-items-center animate-pulse rounded-2xl bg-muted">
+                <Link className="size-8 text-primary" />
+              </span>
+            )}
+          </span>
+        </button>
+
+        <NearbyOrbit peers={nearbyPeers} onSelectPeer={onSelectNearbyPeer} />
+      </div>
+
       <button
         type="button"
         onClick={() => void copyCode()}
@@ -102,6 +119,11 @@ export function PairingStage({ onChoose, qrValue, roomCode }: PairingStageProps)
       >
         <code ref={codeRef}>{roomCode ? formatCode(roomCode) : '--- ---'}</code>
       </button>
+      {selfDeviceName && nearbyPeers.length > 0 ? (
+        <p className="text-xs text-muted-foreground">
+          Visible nearby as <span className="font-medium text-foreground">{selfDeviceName}</span>
+        </p>
+      ) : null}
       <p role="status" aria-live="polite" className="sr-only">
         {copied ? 'Pairing code copied.' : copyBlocked ? 'Copy blocked. The pairing code is selected.' : ''}
       </p>

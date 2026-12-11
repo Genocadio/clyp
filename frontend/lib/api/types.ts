@@ -91,6 +91,12 @@ export interface CreateShareResponse {
   recovery_hash: string
 }
 
+export interface RecoveryBundleResponse {
+  share_id: string
+  management_token_expires_at: string
+  recovery_hash: string
+}
+
 export interface LiveRoom {
   id: string
   code?: string
@@ -109,6 +115,7 @@ export interface RoomJoinRequest {
   room_id: string
   status: 'pending' | 'approved' | 'rejected' | 'expired'
   mode?: 'session' | 'quick_send'
+  requester_name?: string
   created_at: string
   expires_at: string
 }

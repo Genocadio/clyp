@@ -21,6 +21,7 @@ type CreateShareService interface {
 
 type createShareRequest struct {
 	LifetimeSeconds *int64 `json:"lifetime_seconds"`
+	RequireApproval *bool  `json:"require_approval"`
 }
 
 type createShareResponse struct {
@@ -75,7 +76,10 @@ func CreateShare(service CreateShareService) http.HandlerFunc {
 			lifetime = time.Duration(*request.LifetimeSeconds) * time.Second
 		}
 
-		result, err := service.Create(r.Context(), shares.CreateInput{Lifetime: lifetime})
+		result, err := service.Create(r.Context(), shares.CreateInput{
+			Lifetime:        lifetime,
+			RequireApproval: request.RequireApproval,
+		})
 		if err != nil {
 			if errors.Is(err, shares.ErrInvalidLifetime) {
 				writeError(w, http.StatusBadRequest, "invalid_lifetime", "requested lifetime is not allowed")

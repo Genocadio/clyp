@@ -1,10 +1,11 @@
 'use client'
 
 import { useCallback, useEffect, useId, useRef, useState } from 'react'
-import { Check, ChevronUp, ClipboardPaste, FileText, FileUp, Link2, Maximize2, Minimize2, NotebookPen, Paperclip, Send, UserPlus, UserRound, X } from 'lucide-react'
+import { Check, ChevronUp, Copy, Download, FileText, FileUp, Link2, Maximize2, Minimize2, NotebookPen, Paperclip, Send, UserPlus, UserRound, X } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { ConfirmDialog } from '@/components/ui/confirm-dialog'
 import { TextField } from '@/components/ui/field'
+import { NoteEditor } from '@/components/ui/note-editor'
 import { QrCode } from '@/components/ui/qr-code'
 import { ApiError, type ApiClient } from '@/lib/api/client'
 import { formatBytes } from '@/lib/format'
@@ -14,6 +15,7 @@ import {
   clearRoomFiles,
   saveOutgoingRoomFiles,
 } from '@/lib/session/room-file-storage'
+import { useNearby } from '@/lib/nearby/nearby-context'
 import { useSessionUi } from '@/lib/session/session-ui-context'
 import { useLiveRoom, type IncomingFileProgress, type LiveFileProgress, type ReceivedLiveFile } from './use-live-room'
 import { ReceivedRoomFile } from './received-room-file'
@@ -76,15 +78,20 @@ export function LiveRoomPanel({
   onFilesAdded,
 }: LiveRoomPanelProps) {
   const { clearRoomStorageError, roomStorageError } = useSessionUi()
+  const { self: nearbySelf, setSoloRoomCode } = useNearby()
   const { state, decideJoin, retryFile, disconnect } = useLiveRoom({
     roomID,
     participantToken,
     files,
     initialReceivedFiles,
+    selfName: nearbySelf?.name,
     api,
   })
   const [qrValue, setQrValue] = useState('')
   const [noteText, setNoteText] = useState('')
+  const [noteFileName, setNoteFileName] = useState<string | null>(null)
+  const [noteReadOnly, setNoteReadOnly] = useState(false)
+  const [noteCopied, setNoteCopied] = useState(false)
   const [noteOpen, setNoteOpen] = useState(false)
   const [noteMaximized, setNoteMaximized] = useState(false)
   const [toast, setToast] = useState<RoomToast | null>(null)
@@ -117,11 +124,65 @@ export function LiveRoomPanel({
   const addFilesRef = useRef<(fileList: FileList | File[] | null) => Promise<boolean>>(async () => false)
   const hasSentFiles = state.sentFiles.some((file) => file.status === 'sent')
   const peerIDs = state.participants.filter((participantID) => participantID !== state.participantID)
+  const displayPeerIDs = Array.from(new Set([...peerIDs, ...state.disconnectedPeers]))
   const canSend = state.dataPeers.length > 0
-  const participantCount = peerIDs.length + 1
+  const participantCount = displayPeerIDs.length + 1
+  const selfName = nearbySelf?.name ?? null
+  const selfSending = state.sentFiles.some((file) => file.status === 'sending' || file.status === 'verifying')
+  const selfReceiving = state.incomingFiles.length > 0
+  const selfDisconnected = state.connection !== 'connected'
+  const selfStateLabel = selfDisconnected
+    ? 'Disconnected'
+    : selfSending
+      ? 'Sending'
+      : selfReceiving
+        ? 'Receiving'
+        : 'Connected'
+  const selfAvatarTitle = `${selfName ? `You (${selfName})` : 'You'} · ${selfStateLabel}`
+  const selfAvatarClass = selfDisconnected
+    ? 'bg-muted text-muted-foreground opacity-45 grayscale'
+    : selfSending
+      ? 'bg-blue-500 text-white ring-2 ring-blue-400/50'
+      : selfReceiving
+        ? 'bg-emerald-500 text-white ring-2 ring-emerald-400/50'
+        : 'bg-primary text-primary-foreground'
+
   function peerLabel(participantID: string): string {
-    const index = peerIDs.indexOf(participantID)
+    const knownName = state.peerNames[participantID]
+    if (knownName) return knownName
+    const index = displayPeerIDs.indexOf(participantID)
     return index >= 0 ? `Peer ${index + 1}` : 'Peer'
+  }
+
+  function peerVisual(participantID: string): { title: string; className: string } {
+    const name = peerLabel(participantID)
+    const isConnected = peerIDs.includes(participantID) && state.dataPeers.includes(participantID)
+    const isSending = state.incomingFiles.some((file) => file.fromID === participantID)
+    const isReceiving = state.sentFiles.some(
+      (file) => file.peerID === participantID && (file.status === 'sending' || file.status === 'verifying'),
+    )
+    if (!isConnected) {
+      return {
+        title: `${name} · Disconnected`,
+        className: 'bg-muted text-muted-foreground opacity-45 grayscale',
+      }
+    }
+    if (isSending) {
+      return {
+        title: `${name} · Sending`,
+        className: 'bg-blue-500 text-white ring-2 ring-blue-400/50',
+      }
+    }
+    if (isReceiving) {
+      return {
+        title: `${name} · Receiving`,
+        className: 'bg-emerald-500 text-white ring-2 ring-emerald-400/50',
+      }
+    }
+    return {
+      title: `${name} · Connected`,
+      className: 'bg-accent text-accent-foreground',
+    }
   }
   const sentNotes: RoomNoteMessageData[] = files
     .filter((file) => isRoomNote(file.name))
@@ -233,6 +294,18 @@ export function LiveRoomPanel({
       toastTimer.current = null
     }, 5000)
   }, [])
+
+  useEffect(() => {
+    if (state.connection === 'connected' && peerIDs.length === 0 && roomCode) {
+      setSoloRoomCode(roomCode)
+    } else {
+      setSoloRoomCode(null)
+    }
+  }, [peerIDs.length, roomCode, setSoloRoomCode, state.connection])
+
+  useEffect(() => () => {
+    setSoloRoomCode(null)
+  }, [setSoloRoomCode])
 
   useEffect(() => {
     if (document.activeElement instanceof HTMLElement) {
@@ -456,6 +529,9 @@ export function LiveRoomPanel({
   }
 
   function openNoteEditor() {
+    if (noteReadOnly) setNoteText('')
+    setNoteReadOnly(false)
+    setNoteFileName(null)
     setNoteOpen(true)
     setNoteMaximized(true)
   }
@@ -545,7 +621,7 @@ export function LiveRoomPanel({
           </Button>
 
           <div className="flex min-w-0 flex-col items-center gap-2">
-            <p role="status" aria-live="polite" className="text-xs text-muted-foreground">
+            <p role="status" aria-live="polite" className="sr-only">
               {state.connection === 'connected'
                 ? state.dataPeers.length > 0
                   ? `${state.dataPeers.length + 1} participants connected${state.dataPeers.length < peerIDs.length ? ' · Reconnecting…' : ''}`
@@ -561,46 +637,49 @@ export function LiveRoomPanel({
                     : 'Disconnected. Reconnecting…'}
             </p>
 
-            {peersExpanded && peerIDs.length > 1 ? (
+            {peersExpanded && displayPeerIDs.length > 1 ? (
               <div role="group" aria-label="Room participants" className="flex max-w-full flex-wrap items-center justify-center gap-2">
                 <span
-                  aria-hidden="true"
-                  title="You"
-                  className="grid size-11 shrink-0 place-items-center rounded-full border-4 border-background bg-primary text-primary-foreground neu-raised"
+                  title={selfAvatarTitle}
+                  className={`grid size-11 shrink-0 place-items-center rounded-full border-4 border-background transition-all neu-raised ${selfAvatarClass}`}
                 >
-                  <UserRound className="size-5" />
+                  <UserRound className="size-5" aria-hidden />
                 </span>
-                {peerIDs.map((participantID, index) => isHost ? (
-                  <Button
-                    key={participantID}
-                    type="button"
-                    variant="outline"
-                    size="icon-lg"
-                    className="relative size-11 rounded-full border-2 border-destructive/30"
-                    aria-label={`Disconnect peer ${index + 1}`}
-                    title={`Disconnect peer ${index + 1}`}
-                    disabled={removingPeer !== null}
-                    onClick={() => void disconnectPeer(participantID)}
-                  >
-                    {removingPeer === participantID ? (
-                      <span className="size-4 animate-spin rounded-full border-2 border-current border-t-transparent" aria-hidden />
-                    ) : (
+                {displayPeerIDs.map((participantID) => {
+                  const visual = peerVisual(participantID)
+                  const name = peerLabel(participantID)
+                  const connected = peerIDs.includes(participantID)
+                  return isHost && connected ? (
+                    <Button
+                      key={participantID}
+                      type="button"
+                      variant="outline"
+                      size="icon-lg"
+                      className={`relative size-11 rounded-full border-2 border-destructive/30 transition-all ${visual.className}`}
+                      aria-label={`Disconnect ${name}`}
+                      title={visual.title}
+                      disabled={removingPeer !== null}
+                      onClick={() => void disconnectPeer(participantID)}
+                    >
+                      {removingPeer === participantID ? (
+                        <span className="size-4 animate-spin rounded-full border-2 border-current border-t-transparent" aria-hidden />
+                      ) : (
+                        <UserRound className="size-5" aria-hidden />
+                      )}
+                      <span className="absolute -right-1 -bottom-1 grid size-5 place-items-center rounded-full bg-destructive text-destructive-foreground">
+                        <X className="size-3" aria-hidden />
+                      </span>
+                    </Button>
+                  ) : (
+                    <span
+                      key={participantID}
+                      title={visual.title}
+                      className={`grid size-11 shrink-0 place-items-center rounded-full border-4 border-background transition-all ${visual.className}`}
+                    >
                       <UserRound className="size-5" aria-hidden />
-                    )}
-                    <span className="absolute -right-1 -bottom-1 grid size-5 place-items-center rounded-full bg-destructive text-destructive-foreground">
-                      <X className="size-3" aria-hidden />
                     </span>
-                  </Button>
-                ) : (
-                  <span
-                    key={participantID}
-                    aria-hidden="true"
-                    title={`Peer ${index + 1}`}
-                    className="grid size-11 shrink-0 place-items-center rounded-full border-4 border-background bg-accent text-accent-foreground"
-                  >
-                    <UserRound className="size-5" />
-                  </span>
-                ))}
+                  )
+                })}
                 <Button
                   type="button"
                   variant="ghost"
@@ -615,7 +694,7 @@ export function LiveRoomPanel({
               </div>
             ) : (
               <div className="flex items-center -space-x-3">
-                {peerIDs.length > 1 ? (
+                {displayPeerIDs.length > 1 ? (
                   <button
                     type="button"
                     aria-label={`Expand avatars for ${participantCount} participants`}
@@ -624,22 +703,23 @@ export function LiveRoomPanel({
                     onClick={() => setPeersExpanded(true)}
                   >
                     <span
-                      aria-hidden="true"
-                      title="You"
-                      className="grid size-11 place-items-center rounded-full border-4 border-background bg-primary text-primary-foreground neu-raised"
+                      title={selfAvatarTitle}
+                      className={`grid size-11 place-items-center rounded-full border-4 border-background transition-all neu-raised ${selfAvatarClass}`}
                     >
-                      <UserRound className="size-5" />
+                      <UserRound className="size-5" aria-hidden />
                     </span>
-                    {peerIDs.slice(0, 3).map((participantID, index) => (
-                      <span
-                        key={participantID}
-                        aria-hidden="true"
-                        title={`Peer ${index + 1}`}
-                        className="grid size-11 place-items-center rounded-full border-4 border-background bg-accent text-accent-foreground neu-raised"
-                      >
-                        <UserRound className="size-5" />
-                      </span>
-                    ))}
+                    {displayPeerIDs.slice(0, 3).map((participantID) => {
+                      const visual = peerVisual(participantID)
+                      return (
+                        <span
+                          key={participantID}
+                          title={visual.title}
+                          className={`grid size-11 place-items-center rounded-full border-4 border-background transition-all neu-raised ${visual.className}`}
+                        >
+                          <UserRound className="size-5" aria-hidden />
+                        </span>
+                      )
+                    })}
                     {participantCount > 4 ? (
                       <span className="grid size-11 place-items-center rounded-full border-4 border-background bg-muted text-xs font-semibold neu-raised">
                         +{participantCount - 4}
@@ -649,25 +729,29 @@ export function LiveRoomPanel({
                 ) : (
                   <>
                     <span
-                      aria-hidden="true"
-                      title="You"
-                      className="grid size-11 place-items-center rounded-full border-4 border-background bg-primary text-primary-foreground neu-raised"
+                      title={selfAvatarTitle}
+                      className={`grid size-11 place-items-center rounded-full border-4 border-background transition-all neu-raised ${selfAvatarClass}`}
                     >
-                      <UserRound className="size-5" />
+                      <UserRound className="size-5" aria-hidden />
                     </span>
-                    {peerIDs.map((participantID, index) => (
+                    {displayPeerIDs.map((participantID) => {
+                      const visual = peerVisual(participantID)
+                      return (
+                        <span
+                          key={participantID}
+                          title={visual.title}
+                          className={`grid size-11 place-items-center rounded-full border-4 border-background transition-all neu-raised ${visual.className}`}
+                        >
+                          <UserRound className="size-5" aria-hidden />
+                        </span>
+                      )
+                    })}
+                    {displayPeerIDs.length === 0 ? (
                       <span
-                        key={participantID}
-                        aria-hidden="true"
-                        title={`Peer ${index + 1}`}
-                        className="grid size-11 place-items-center rounded-full border-4 border-background bg-accent text-accent-foreground neu-raised"
+                        title="Waiting for peer"
+                        className="grid size-11 place-items-center rounded-full border-4 border-background bg-muted text-muted-foreground opacity-50"
                       >
-                        <UserRound className="size-5" />
-                      </span>
-                    ))}
-                    {peerIDs.length === 0 ? (
-                      <span aria-hidden="true" className="grid size-11 place-items-center rounded-full border-4 border-background bg-muted text-muted-foreground">
-                        <UserRound className="size-5" />
+                        <UserRound className="size-5" aria-hidden />
                       </span>
                     ) : null}
                   </>
@@ -677,40 +761,48 @@ export function LiveRoomPanel({
 
             {state.pendingJoins.length > 0 ? (
               <div className="flex flex-wrap items-center justify-center gap-2">
-                {state.pendingJoins.map((request, index) => (
-                  <div
-                    key={request.id}
-                    role="group"
-                    aria-label={`Participant ${index + 1} is requesting to join`}
-                    className="flex items-center gap-1 rounded-full bg-background p-1 neu-raised animate-pop"
-                  >
-                    <span className="relative grid size-8 place-items-center rounded-full bg-warning/15 text-warning" aria-hidden="true">
-                      <span className="absolute inset-0 rounded-full border border-warning/30 animate-ping" />
-                      <UserRound className="relative size-4" />
-                    </span>
-                    <Button
-                      type="button"
-                      size="icon"
-                      aria-label={`Approve participant ${index + 1}`}
-                      title="Approve"
-                      className="rounded-full"
-                      onClick={() => void decideJoin(request.id, true)}
+                {state.pendingJoins.map((request, index) => {
+                  const requesterLabel = request.requester_name || `Participant ${index + 1}`
+                  return (
+                    <div
+                      key={request.id}
+                      role="group"
+                      aria-label={`${requesterLabel} is requesting to join`}
+                      className="flex items-center gap-1.5 rounded-full bg-background p-1 neu-raised animate-pop"
                     >
-                      <Check className="size-4" aria-hidden />
-                    </Button>
-                    <Button
-                      type="button"
-                      size="icon"
-                      variant="destructive"
-                      aria-label={`Reject participant ${index + 1}`}
-                      title="Reject"
-                      className="rounded-full"
-                      onClick={() => void decideJoin(request.id, false)}
-                    >
-                      <X className="size-4" aria-hidden />
-                    </Button>
-                  </div>
-                ))}
+                      <span className="relative grid size-8 place-items-center rounded-full bg-warning/15 text-warning" aria-hidden="true">
+                        <span className="absolute inset-0 rounded-full border border-warning/30 animate-ping" />
+                        <UserRound className="relative size-4" />
+                      </span>
+                      {request.requester_name ? (
+                        <span className="max-w-28 truncate px-1 text-xs font-medium text-foreground">
+                          {request.requester_name}
+                        </span>
+                      ) : null}
+                      <Button
+                        type="button"
+                        size="icon"
+                        aria-label={`Approve ${requesterLabel}`}
+                        title={`Approve ${requesterLabel}`}
+                        className="rounded-full"
+                        onClick={() => void decideJoin(request.id, true)}
+                      >
+                        <Check className="size-4" aria-hidden />
+                      </Button>
+                      <Button
+                        type="button"
+                        size="icon"
+                        variant="destructive"
+                        aria-label={`Reject ${requesterLabel}`}
+                        title={`Reject ${requesterLabel}`}
+                        className="rounded-full"
+                        onClick={() => void decideJoin(request.id, false)}
+                      >
+                        <X className="size-4" aria-hidden />
+                      </Button>
+                    </div>
+                  )
+                })}
               </div>
             ) : null}
 
@@ -769,84 +861,104 @@ export function LiveRoomPanel({
           {noteOpen ? (
             <form
               id={roomNoteID}
-              className={`flex min-h-0 flex-col gap-3 rounded-3xl bg-surface p-3 sm:p-4 ${noteMaximized ? 'absolute inset-0 z-30' : ''}`}
+              className={`flex min-h-0 flex-col ${noteMaximized ? 'absolute inset-0 z-30' : ''}`}
               onSubmit={(event) => {
                 event.preventDefault()
-                void sendNote()
+                if (!noteReadOnly) void sendNote()
               }}
             >
-              <div className="flex shrink-0 items-center justify-end gap-2 border-b border-border/70 pb-2">
-                <h3 className="sr-only">New note</h3>
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="icon-sm"
-                  aria-label={noteMaximized ? 'Minimize note editor' : 'Maximize note editor'}
-                  title={noteMaximized ? 'Minimize' : 'Maximize'}
-                  onClick={() => setNoteMaximized((current) => !current)}
-                >
-                  {noteMaximized ? <Minimize2 className="size-4" aria-hidden /> : <Maximize2 className="size-4" aria-hidden />}
-                </Button>
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="icon-sm"
-                  aria-label="Close note"
-                  title="Close note"
-                  onClick={() => setNoteOpen(false)}
-                >
-                  <X className="size-4" aria-hidden />
-                </Button>
-              </div>
+              <h3 className="sr-only">{noteReadOnly ? 'Shared note' : 'New note'}</h3>
               <label htmlFor={`${roomNoteID}-text`} className="sr-only">Note for connected peers</label>
-              <div className="flex min-h-0 flex-1 overflow-hidden rounded-2xl border border-input bg-background focus-within:ring-2 focus-within:ring-ring">
-                <div
-                  ref={noteLineNumbers}
-                  aria-hidden="true"
-                  className="w-10 shrink-0 overflow-hidden border-r border-border/70 bg-muted/40 text-right text-sm leading-relaxed text-muted-foreground sm:text-base"
-                >
-                  <pre className="m-0 py-4 pr-3 font-mono">{noteText.split('\n').map((_, index) => index + 1).join('\n')}</pre>
-                </div>
-                <textarea
-                  id={`${roomNoteID}-text`}
-                  aria-label="Note for connected peers"
-                  value={noteText}
-                  onChange={(event) => setNoteText(event.currentTarget.value)}
-                  onScroll={(event) => {
-                    if (noteLineNumbers.current) noteLineNumbers.current.scrollTop = event.currentTarget.scrollTop
-                  }}
-                  placeholder="Type or paste text, a link, or code…"
-                  maxLength={MAX_TEXT_BYTES}
-                  spellCheck={false}
-                  autoCapitalize="off"
-                  autoCorrect="off"
-                  wrap="off"
-                  className="min-h-0 min-w-0 w-full flex-1 resize-none overflow-auto bg-transparent p-4 font-mono text-sm leading-relaxed text-foreground outline-none sm:text-base [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
-                />
-              </div>
-              <div className="flex shrink-0 justify-end gap-3">
-                <div className="flex items-center gap-2">
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="icon"
-                    aria-label="Paste into note"
-                    title="Paste"
-                    onClick={() => void pasteNote()}
-                  >
-                    <ClipboardPaste className="size-4" aria-hidden />
-                  </Button>
-                  <Button
-                    type="submit"
-                    size="icon"
-                    aria-label="Send note"
-                    title={canSend ? 'Send note' : 'Reconnect to send this note'}
-                    disabled={!noteText.trim() || !canSend || savingFiles || leaving}
-                  >
-                    <Send className="size-4" aria-hidden />
-                  </Button>
-                </div>
-              </div>
+              <NoteEditor
+                id={`${roomNoteID}-text`}
+                ariaLabel={noteReadOnly ? 'Shared note' : 'Note for connected peers'}
+                value={noteText}
+                onChange={setNoteText}
+                readOnly={noteReadOnly}
+                onPasteBlocked={() => showToast('Clipboard access was blocked. Paste into the note directly.')}
+                className="flex-1 bg-background"
+                windowControls={
+                  <>
+                    <button
+                      type="button"
+                      aria-label="Close note"
+                      title="Close"
+                      onClick={() => {
+                        setNoteOpen(false)
+                        if (noteReadOnly) {
+                          setNoteText('')
+                          setNoteFileName(null)
+                          setNoteReadOnly(false)
+                        }
+                      }}
+                      className="group grid size-3.5 place-items-center rounded-full bg-destructive/85 text-destructive-foreground transition-transform hover:scale-110 hover:bg-destructive focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    >
+                      <X className="size-2.5 opacity-0 transition-opacity group-hover:opacity-100" aria-hidden />
+                    </button>
+                    <button
+                      type="button"
+                      aria-label={noteMaximized ? 'Minimize note editor' : 'Maximize note editor'}
+                      title={noteMaximized ? 'Minimize' : 'Maximize'}
+                      onClick={() => setNoteMaximized((current) => !current)}
+                      className="group grid size-3.5 place-items-center rounded-full bg-emerald-500/85 text-white transition-transform hover:scale-110 hover:bg-emerald-500 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    >
+                      {noteMaximized ? (
+                        <Minimize2 className="size-2 opacity-0 transition-opacity group-hover:opacity-100" aria-hidden />
+                      ) : (
+                        <Maximize2 className="size-2 opacity-0 transition-opacity group-hover:opacity-100" aria-hidden />
+                      )}
+                    </button>
+                  </>
+                }
+                bottomRightActions={
+                  <>
+                    {noteText.trim() ? (
+                      <>
+                        <button
+                          type="button"
+                          aria-label={noteCopied ? 'Note copied' : 'Copy note'}
+                          title={noteCopied ? 'Copied' : 'Copy note'}
+                          onClick={() => {
+                            void navigator.clipboard.writeText(noteText).then(() => {
+                              setNoteCopied(true)
+                              window.setTimeout(() => setNoteCopied(false), 1800)
+                            }).catch(() => {
+                              showToast('Clipboard access failed.')
+                            })
+                          }}
+                          className="inline-flex size-9 items-center justify-center rounded-full bg-muted/90 text-foreground transition-colors hover:bg-input"
+                        >
+                          {noteCopied ? <Check className="size-4 text-success" aria-hidden /> : <Copy className="size-4" aria-hidden />}
+                        </button>
+                        <button
+                          type="button"
+                          aria-label="Download note"
+                          title="Download note"
+                          onClick={() => {
+                            const filename = noteFileName || `note-${new Date().toISOString().slice(0, 16).replace(/[:T]/g, '-')}.txt`
+                            downloadFile(filename, new Blob([noteText], { type: 'text/plain;charset=utf-8' }))
+                          }}
+                          className="inline-flex size-9 items-center justify-center rounded-full bg-muted/90 text-foreground transition-colors hover:bg-input"
+                        >
+                          <Download className="size-4" aria-hidden />
+                        </button>
+                      </>
+                    ) : null}
+                    {!noteReadOnly ? (
+                      <Button
+                        type="submit"
+                        size="icon"
+                        aria-label="Send note"
+                        title={canSend ? 'Send note' : 'Reconnect to send this note'}
+                        disabled={!noteText.trim() || !canSend || savingFiles || leaving}
+                        className="size-9 rounded-full shadow-md"
+                      >
+                        <Send className="size-4" aria-hidden />
+                      </Button>
+                    ) : null}
+                  </>
+                }
+              />
             </form>
           ) : hasRoomActivity ? (
             <div className="relative min-h-0 min-w-0 overflow-hidden rounded-3xl bg-surface">
@@ -857,7 +969,20 @@ export function LiveRoomPanel({
               >
                 {activityItems.map((item) => {
                   if (item.kind === 'note') {
-                    return <RoomNoteMessage key={item.id} note={item.note} onError={showToast} />
+                    return (
+                      <RoomNoteMessage
+                        key={item.id}
+                        note={item.note}
+                        onOpenInEditor={(text, name) => {
+                          setNoteText(text)
+                          setNoteFileName(name)
+                          setNoteReadOnly(true)
+                          setNoteOpen(true)
+                        }}
+                        onDownload={downloadFile}
+                        onError={showToast}
+                      />
+                    )
                   }
                   if (item.kind === 'transfer') {
                     return <RoomFileTransferMessage key={item.id} transfer={item.transfer} />
@@ -957,7 +1082,18 @@ export function LiveRoomPanel({
                       <h3 className="shrink-0 px-1 text-xs font-medium text-muted-foreground">Notes</h3>
                       <ul className="flex min-h-0 flex-col gap-1 overflow-y-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
                         {notes.map((note) => (
-                          <RoomNoteMessage key={note.id} note={note} onError={showToast} />
+                          <RoomNoteMessage
+                            key={note.id}
+                            note={note}
+                            onOpenInEditor={(text, name) => {
+                              setNoteText(text)
+                              setNoteFileName(name)
+                              setNoteReadOnly(true)
+                              setNoteOpen(true)
+                            }}
+                            onDownload={downloadFile}
+                            onError={showToast}
+                          />
                         ))}
                       </ul>
                     </section>

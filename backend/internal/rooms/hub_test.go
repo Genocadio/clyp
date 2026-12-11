@@ -834,3 +834,89 @@ func TestActiveQuickSendRoomCanBindSameCodeToLink(t *testing.T) {
 		t.Fatal("code remained reserved in hub after releasing link binding")
 	}
 }
+
+func TestDirectSessionAutoApprovesOnlyFirstInvitedParticipant(t *testing.T) {
+	hub := NewHub(nil)
+	created, err := hub.Create(context.Background())
+	if err != nil {
+		t.Fatalf("Create() error = %v", err)
+	}
+	room, err := hub.ActivateWithMode(created.Room.ID, created.ParticipantToken, "direct_session")
+	if err != nil || room.Mode != "session" {
+		t.Fatalf("ActivateWithMode(direct_session) = %#v, %v", room, err)
+	}
+	firstReq, _, firstToken, err := hub.RequestJoin(created.Room.Code, "")
+	if err != nil {
+		t.Fatalf("RequestJoin(first) error = %v", err)
+	}
+	if firstReq.Status != "approved" || firstReq.Mode != "session" {
+		t.Fatalf("first join = %#v, want approved session", firstReq)
+	}
+	if _, err := hub.IssueTicket(created.Room.ID, firstToken); err != nil {
+		t.Fatalf("IssueTicket(first) error = %v", err)
+	}
+	secondReq, _, _, err := hub.RequestJoin(created.Room.Code, "")
+	if err != nil {
+		t.Fatalf("RequestJoin(second) error = %v", err)
+	}
+	if secondReq.Status != "pending" {
+		t.Fatalf("second join = %#v, want pending", secondReq)
+	}
+}
+
+func TestBothParticipantsRefreshingBreaksDeadlockAndReconnects(t *testing.T) {
+	hub := NewHub(nil)
+	created, err := hub.Create(context.Background())
+	if err != nil {
+		t.Fatalf("Create() error = %v", err)
+	}
+	if _, err := hub.Activate(created.Room.ID, created.ParticipantToken); err != nil {
+		t.Fatalf("Activate() error = %v", err)
+	}
+	hostTicket, _ := hub.IssueTicket(created.Room.ID, created.ParticipantToken)
+	host, err := hub.join(created.Room.ID, hostTicket.Token)
+	if err != nil {
+		t.Fatalf("join(host) error = %v", err)
+	}
+	req, _, guestToken, err := hub.RequestJoin(created.Room.Code, "")
+	if err != nil {
+		t.Fatalf("RequestJoin() error = %v", err)
+	}
+	if _, err := hub.DecideJoin(created.Room.ID, req.ID, created.ParticipantToken, true); err != nil {
+		t.Fatalf("DecideJoin() error = %v", err)
+	}
+	guestTicket, _ := hub.IssueTicket(created.Room.ID, guestToken)
+	guest, err := hub.join(created.Room.ID, guestTicket.Token)
+	if err != nil {
+		t.Fatalf("join(guest) error = %v", err)
+	}
+
+	// Both devices refresh simultaneously -> both detach so connected == 0.
+	hub.detach(host)
+	hub.detach(guest)
+
+	// First returning participant gets a ticket immediately without deadlocking on approval.
+	reHostTicket, err := hub.IssueTicket(created.Room.ID, created.ParticipantToken)
+	if err != nil {
+		t.Fatalf("IssueTicket(first returning host) error = %v, want nil", err)
+	}
+	if _, err := hub.join(created.Room.ID, reHostTicket.Token); err != nil {
+		t.Fatalf("join(returning host) error = %v", err)
+	}
+
+	// Second returning participant now requests rejoin and is approved by the connected host.
+	rejoinReq, _, err := hub.RequestRejoin(created.Room.ID, guestToken)
+	if err != nil || rejoinReq.Status != "pending" {
+		t.Fatalf("RequestRejoin(second returning guest) = %#v, %v; want pending", rejoinReq, err)
+	}
+	if _, err := hub.DecideJoin(created.Room.ID, rejoinReq.ID, created.ParticipantToken, true); err != nil {
+		t.Fatalf("DecideJoin(rejoin) error = %v", err)
+	}
+	reGuestTicket, err := hub.IssueTicket(created.Room.ID, guestToken)
+	if err != nil {
+		t.Fatalf("IssueTicket(approved guest) error = %v", err)
+	}
+	if _, err := hub.join(created.Room.ID, reGuestTicket.Token); err != nil {
+		t.Fatalf("join(approved guest) error = %v", err)
+	}
+}

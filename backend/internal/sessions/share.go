@@ -139,6 +139,33 @@ func (s *Share) Extend(now time.Time, expiresAt time.Time) error {
 	return nil
 }
 
+// ShortenExpiry reduces an active share's expiry to at most expiresAt. If the
+// share already expires sooner, it is left unchanged.
+func (s *Share) ShortenExpiry(now time.Time, expiresAt time.Time) error {
+	if s.Status != StatusActive {
+		return fmt.Errorf("%w: only active shares can shorten expiry", ErrInvalidTransition)
+	}
+	if s.ExpiresAt == nil || s.ActivatedAt == nil {
+		return fmt.Errorf("%w: active share has no expiry", ErrInvalidShare)
+	}
+
+	now = now.UTC()
+	expiresAt = expiresAt.UTC()
+	if !expiresAt.Before(*s.ExpiresAt) {
+		return nil
+	}
+	if !expiresAt.After(*s.ActivatedAt) {
+		expiresAt = s.ActivatedAt.Add(time.Second)
+		if !expiresAt.Before(*s.ExpiresAt) {
+			return nil
+		}
+	}
+
+	s.ExpiresAt = &expiresAt
+	s.touch(now)
+	return nil
+}
+
 // RecordDownload increments the completed-download counter, enforcing the
 // optional limit. Call it inside the same transaction that completes a lease.
 func (s *Share) RecordDownload(now time.Time) error {

@@ -4,11 +4,13 @@ import { useCallback, useEffect, useState, type FormEvent } from 'react'
 import { ArrowRight, Inbox, Loader2, ScanLine } from 'lucide-react'
 import { ErrorAlert } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
+import { NearbyOrbit } from '@/components/ui/nearby-orbit'
 import { OtpInput } from '@/components/ui/otp-input'
 import { Radar } from '@/components/ui/radar'
 import { useApi } from '@/lib/api/api-context'
 import { ApiError } from '@/lib/api/client'
 import type { ResolveResult } from '@/lib/api/types'
+import { useNearby, type NearbyDevice } from '@/lib/nearby/nearby-context'
 import { ACCESS_CODE_PATTERN } from '@/lib/validation'
 import { isQrScanningSupported, QrScannerSheet, type ScanTarget } from './qr-scanner-sheet'
 import type { RoomJoinResponse } from '@/lib/api/types'
@@ -21,10 +23,12 @@ interface CodeFormProps {
   onResolved: (code: string, resolution: ResolveResult) => void
   onRoomRequested: (code: string, response: RoomJoinResponse) => void
   onScanned: (target: ScanTarget) => void
+  onInviteNearbyPeer?: (peer: NearbyDevice) => void
 }
 
-export function CodeForm({ expectedShareId, initialCode = '', onResolved, onRoomRequested, onScanned }: CodeFormProps) {
+export function CodeForm({ expectedShareId, initialCode = '', onResolved, onRoomRequested, onScanned, onInviteNearbyPeer }: CodeFormProps) {
   const { api } = useApi()
+  const { self: nearbySelf, peers: nearbyPeers } = useNearby()
   const [code, setCode] = useState(initialCode)
   const [fieldError, setFieldError] = useState<string | null>(null)
   const [error, setError] = useState<unknown>(null)
@@ -35,7 +39,7 @@ export function CodeForm({ expectedShareId, initialCode = '', onResolved, onRoom
   const [roomPin, setRoomPin] = useState('')
   const [roomPinError, setRoomPinError] = useState<string | null>(null)
 
-  const resolve = useCallback(async (value: string, pin = '') => {
+  const resolve = useCallback(async (value: string, pin = '', roomOnly = false) => {
     if (!ACCESS_CODE_PATTERN.test(value)) {
       setFieldError('Enter a 6-digit code.')
       return
@@ -46,7 +50,7 @@ export function CodeForm({ expectedShareId, initialCode = '', onResolved, onRoom
     try {
       if (!expectedShareId) {
         try {
-          const roomRequest = await api.requestRoomJoin(value, pin)
+          const roomRequest = await api.requestRoomJoin(value, pin, nearbySelf?.name ?? '')
           setRoomPinRequired(false)
           setRoomPin('')
           onRoomRequested(value, roomRequest)
@@ -54,6 +58,10 @@ export function CodeForm({ expectedShareId, initialCode = '', onResolved, onRoom
         } catch (roomError) {
           if (roomError instanceof ApiError && roomError.status === 404) {
             setRoomPinRequired(false)
+            if (roomOnly) {
+              setFieldError('That room is no longer active.')
+              return
+            }
           } else if (roomError instanceof ApiError && roomError.code === 'pin_required') {
             setRoomPinRequired(true)
             return
@@ -79,7 +87,7 @@ export function CodeForm({ expectedShareId, initialCode = '', onResolved, onRoom
     } finally {
       setBusy(false)
     }
-  }, [api, expectedShareId, onResolved, onRoomRequested])
+  }, [api, expectedShareId, nearbySelf?.name, onResolved, onRoomRequested])
 
   const handleCodeChange = useCallback((next: string) => {
     setCode(next)
@@ -131,10 +139,32 @@ export function CodeForm({ expectedShareId, initialCode = '', onResolved, onRoom
   return (
     <section className="mx-auto flex min-h-0 w-full max-w-xl flex-1 flex-col items-center justify-center gap-8 rounded-3xl bg-background p-4 neu-raised sm:p-8">
       <h2 className="text-xl font-semibold text-foreground">Enter code</h2>
-      <div className="flex justify-center">
-        <Radar>
-          <Inbox className="size-8" aria-hidden />
-        </Radar>
+      <div className="flex flex-col items-center gap-2">
+        <div className="relative grid size-64 place-items-center">
+          <Radar>
+            <Inbox className="size-8" aria-hidden />
+          </Radar>
+          <NearbyOrbit
+            peers={nearbyPeers}
+            radiusPct={45}
+            onSelectPeer={(peer) => {
+              if (busy) return
+              if (peer.status === 'in_room' && peer.room_code) {
+                setCode(peer.room_code)
+                void resolve(peer.room_code, '', true)
+                return
+              }
+              if (peer.status === 'available' && onInviteNearbyPeer) {
+                onInviteNearbyPeer(peer)
+              }
+            }}
+          />
+        </div>
+        {nearbySelf?.name && nearbyPeers.length > 0 ? (
+          <p className="text-xs text-muted-foreground">
+            Visible nearby as <span className="font-medium text-foreground">{nearbySelf.name}</span>
+          </p>
+        ) : null}
       </div>
 
       <form onSubmit={handleSubmit} noValidate className="flex w-full flex-col items-center gap-6">

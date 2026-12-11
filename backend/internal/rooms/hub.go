@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"strings"
 	"sync"
 	"time"
 
@@ -58,12 +59,13 @@ type Created struct {
 }
 
 type JoinRequest struct {
-	ID        string    `json:"id"`
-	RoomID    string    `json:"room_id"`
-	Status    string    `json:"status"`
-	Mode      string    `json:"mode,omitempty"`
-	CreatedAt time.Time `json:"created_at"`
-	ExpiresAt time.Time `json:"expires_at"`
+	ID            string    `json:"id"`
+	RoomID        string    `json:"room_id"`
+	Status        string    `json:"status"`
+	Mode          string    `json:"mode,omitempty"`
+	RequesterName string    `json:"requester_name,omitempty"`
+	CreatedAt     time.Time `json:"created_at"`
+	ExpiresAt     time.Time `json:"expires_at"`
 }
 
 type ParticipantInfo struct {
@@ -108,6 +110,7 @@ type roomState struct {
 	pinHash            string
 	hostID             string
 	mode               string
+	autoApproveFirst   bool
 	upgradeRequesterID string
 	active             bool
 	linkBinding        bool
@@ -249,6 +252,11 @@ func (h *Hub) ActivateWithMode(roomID, participantToken, mode string) (Room, err
 	if mode == "" {
 		mode = "session"
 	}
+	autoApproveFirst := false
+	if mode == "direct_session" {
+		mode = "session"
+		autoApproveFirst = true
+	}
 	if mode != "session" && mode != "quick_send" {
 		return Room{}, ErrInvalidSignal
 	}
@@ -267,9 +275,10 @@ func (h *Hub) ActivateWithMode(roomID, participantToken, mode string) (Room, err
 	if !state.active {
 		state.active = true
 		state.mode = mode
+		state.autoApproveFirst = autoApproveFirst
 		state.room.Mode = mode
 		state.room.ExpiresAt = now.Add(h.roomLifetime)
-		if mode == "quick_send" {
+		if mode == "quick_send" || autoApproveFirst {
 			approvedGuests := 0
 			for _, member := range state.participants {
 				if member.id != state.hostID && member.approved {
@@ -289,6 +298,7 @@ func (h *Hub) ActivateWithMode(roomID, participantToken, mode string) (Room, err
 					state.requests[requestID] = record
 					member.approved = true
 					member.rejoinApproved = true
+					state.autoApproveFirst = false
 					approvedGuests++
 				}
 			}
@@ -672,8 +682,13 @@ func (h *Hub) RemoveParticipant(roomID, participantToken, participantID string) 
 }
 
 func (h *Hub) RequestJoin(code, pin string) (JoinRequest, string, string, error) {
+	return h.RequestJoinWithName(code, pin, "")
+}
+
+func (h *Hub) RequestJoinWithName(code, pin, requesterName string) (JoinRequest, string, string, error) {
 	now := h.now().UTC()
 	code = trimCode(code)
+	requesterName = sanitizeDisplayName(requesterName)
 	h.mu.Lock()
 	h.pruneLocked(now)
 	roomID := h.codes[capabilities.HashToken(code)]
@@ -709,7 +724,7 @@ func (h *Hub) RequestJoin(code, pin string) (JoinRequest, string, string, error)
 	if state.pinHash != pinHash {
 		return JoinRequest{}, "", "", ErrPINChanged
 	}
-	return h.newJoinLocked(state, now, nil)
+	return h.newJoinLocked(state, now, nil, requesterName)
 }
 
 func (h *Hub) RequestRejoin(roomID, participantToken string) (JoinRequest, string, error) {
@@ -725,6 +740,17 @@ func (h *Hub) RequestRejoin(roomID, participantToken string) (JoinRequest, strin
 	if member == nil || !member.hasJoined || member.connected {
 		return JoinRequest{}, "", ErrUnauthenticated
 	}
+	if connectedCountLocked(state) == 0 {
+		member.rejoinApproved = true
+		request, statusToken, _, err := h.newJoinLocked(state, now, member, "")
+		if err != nil {
+			return JoinRequest{}, "", err
+		}
+		record := state.requests[request.ID]
+		record.request.Status = "approved"
+		state.requests[request.ID] = record
+		return record.request, statusToken, nil
+	}
 	for _, pending := range state.requests {
 		if pending.participantID == member.id && pending.request.Status == "pending" && now.Before(pending.request.ExpiresAt) {
 			statusToken, statusHash, err := capabilities.GenerateToken()
@@ -736,11 +762,11 @@ func (h *Hub) RequestRejoin(roomID, participantToken string) (JoinRequest, strin
 			return pending.request, statusToken, nil
 		}
 	}
-	request, statusToken, _, err := h.newJoinLocked(state, now, member)
+	request, statusToken, _, err := h.newJoinLocked(state, now, member, "")
 	return request, statusToken, err
 }
 
-func (h *Hub) newJoinLocked(state *roomState, now time.Time, existing *participant) (JoinRequest, string, string, error) {
+func (h *Hub) newJoinLocked(state *roomState, now time.Time, existing *participant, requesterName string) (JoinRequest, string, string, error) {
 	pending := 0
 	for _, record := range state.requests {
 		if record.request.Status == "pending" && now.Before(record.request.ExpiresAt) {
@@ -782,16 +808,17 @@ func (h *Hub) newJoinLocked(state *roomState, now time.Time, existing *participa
 		expiresAt = state.room.ExpiresAt
 	}
 	request := JoinRequest{
-		ID:        requestID,
-		RoomID:    state.room.ID,
-		Status:    "pending",
-		Mode:      state.mode,
-		CreatedAt: now,
-		ExpiresAt: expiresAt,
+		ID:            requestID,
+		RoomID:        state.room.ID,
+		Status:        "pending",
+		Mode:          state.mode,
+		RequesterName: requesterName,
+		CreatedAt:     now,
+		ExpiresAt:     expiresAt,
 	}
 	if existing == nil {
 		autoApprove := false
-		if state.active && state.mode == "quick_send" {
+		if state.active && (state.mode == "quick_send" || state.autoApproveFirst) {
 			approvedGuests := 0
 			for _, member := range state.participants {
 				if member.id != state.hostID && member.approved {
@@ -801,6 +828,7 @@ func (h *Hub) newJoinLocked(state *roomState, now time.Time, existing *participa
 			if approvedGuests == 0 {
 				autoApprove = true
 				request.Status = "approved"
+				state.autoApproveFirst = false
 			}
 		}
 		state.participants[participantID] = &participant{
@@ -973,7 +1001,11 @@ func (h *Hub) IssueTicket(roomID, participantToken string) (Ticket, error) {
 		return Ticket{}, ErrAlreadyConnected
 	}
 	if member.hasJoined && !member.rejoinApproved {
-		return Ticket{}, ErrJoinPending
+		if connectedCountLocked(state) == 0 {
+			member.rejoinApproved = true
+		} else {
+			return Ticket{}, ErrJoinPending
+		}
 	}
 	ticketCount := 0
 	for _, ticket := range state.tickets {
@@ -1142,6 +1174,16 @@ func (h *Hub) deleteRoomLocked(id string, state *roomState) {
 	delete(h.rooms, id)
 }
 
+func connectedCountLocked(state *roomState) int {
+	count := 0
+	for _, member := range state.participants {
+		if member.connected {
+			count++
+		}
+	}
+	return count
+}
+
 func (h *Hub) findParticipantLocked(state *roomState, token string) *participant {
 	hash := capabilities.HashToken(token)
 	for _, member := range state.participants {
@@ -1188,4 +1230,18 @@ func trimCode(code string) string {
 		}
 	}
 	return code
+}
+
+func sanitizeDisplayName(raw string) string {
+	cleaned := make([]rune, 0, 48)
+	for _, r := range raw {
+		if r < 32 || r == 127 {
+			continue
+		}
+		cleaned = append(cleaned, r)
+		if len(cleaned) >= 48 {
+			break
+		}
+	}
+	return strings.TrimSpace(string(cleaned))
 }

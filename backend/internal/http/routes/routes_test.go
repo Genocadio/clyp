@@ -116,6 +116,7 @@ func TestRoomRoutesAreMounted(t *testing.T) {
 		RoomTicket:             handler,
 		RoomICEServers:         handler,
 		SignalRoom:             handler,
+		NearbyWS:               handler,
 	})
 	for _, request := range []*http.Request{
 		httptest.NewRequest(http.MethodPost, "/v1/rooms", http.NoBody),
@@ -136,6 +137,7 @@ func TestRoomRoutesAreMounted(t *testing.T) {
 		httptest.NewRequest(http.MethodPost, "/v1/rooms/rom_test/ticket", http.NoBody),
 		httptest.NewRequest(http.MethodGet, "/v1/rooms/rom_test/ice-servers", http.NoBody),
 		httptest.NewRequest(http.MethodGet, "/v1/rooms/rom_test/signal", http.NoBody),
+		httptest.NewRequest(http.MethodGet, "/v1/nearby/ws", http.NoBody),
 	} {
 		response := httptest.NewRecorder()
 		router.ServeHTTP(response, request)

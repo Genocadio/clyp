@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"clyp.app/backend/internal/access"
@@ -67,12 +68,21 @@ type Limits struct {
 	PINParams access.PINParams
 }
 
+// IdleDetachLifetime is how long an active share stays alive after the creator
+// ends their session without generating a recovery file, unless a recipient
+// actively uses it.
+const IdleDetachLifetime = 20 * time.Minute
+
 // Service implements share use cases.
 type Service struct {
 	repo          Repository
 	limits        Limits
 	now           func() time.Time
 	objectStorage ObjectStorage
+
+	mu             sync.Mutex
+	recoveryIssued map[string]struct{}
+	detachedCaps   map[string]time.Time
 }
 
 // NewService constructs a share service. If now is nil, time.Now is used.
@@ -83,7 +93,13 @@ func NewService(repo Repository, limits Limits, now func() time.Time, options ..
 	if limits.PINParams.Memory == 0 {
 		limits.PINParams = access.DefaultPINParams()
 	}
-	service := &Service{repo: repo, limits: limits, now: now}
+	service := &Service{
+		repo:           repo,
+		limits:         limits,
+		now:            now,
+		recoveryIssued: make(map[string]struct{}),
+		detachedCaps:   make(map[string]time.Time),
+	}
 	for _, option := range options {
 		option(service)
 	}
@@ -94,6 +110,8 @@ func NewService(repo Repository, limits Limits, now func() time.Time, options ..
 type CreateInput struct {
 	// Lifetime is the requested active lifetime. Zero selects the default.
 	Lifetime time.Duration
+	// RequireApproval optionally overrides the default approval requirement.
+	RequireApproval *bool
 }
 
 // CreateResult is returned once a share and its management capability have been
@@ -144,6 +162,9 @@ func (s *Service) Create(ctx context.Context, input CreateInput) (CreateResult, 
 		return CreateResult{}, err
 	}
 	share.RequestedLifetime = lifetime
+	if input.RequireApproval != nil {
+		share.RequireApproval = *input.RequireApproval
+	}
 
 	issued, err := capabilities.Issue(
 		share.ID,
@@ -271,6 +292,109 @@ func (s *Service) ValidateCapabilityHash(ctx context.Context, capabilityID, shar
 func (s *Service) Close(ctx context.Context, id string) (sessions.Share, error) {
 	return s.mutate(ctx, id, func(share *sessions.Share, now time.Time) error {
 		return share.Close(now)
+	})
+}
+
+// RecoveryBundle contains the integrity metadata needed to build a management
+// recovery file on demand.
+type RecoveryBundle struct {
+	ShareID                  string
+	ManagementTokenExpiresAt time.Time
+	RecoveryHash             string
+}
+
+// IssueRecovery generates recovery file metadata on demand for an active or
+// pending share and marks the share as having a recovery file so detaching the
+// creator session preserves its configured lifetime.
+func (s *Service) IssueRecovery(ctx context.Context, id, token string, expiresAt time.Time) (RecoveryBundle, error) {
+	share, err := s.repo.Shares().GetByID(ctx, id)
+	if err != nil {
+		return RecoveryBundle{}, err
+	}
+	if share.Status.Terminal() {
+		return RecoveryBundle{}, ErrContentUnavailable
+	}
+
+	s.mu.Lock()
+	s.recoveryIssued[id] = struct{}{}
+	delete(s.detachedCaps, id)
+	s.mu.Unlock()
+
+	return RecoveryBundle{
+		ShareID:                  id,
+		ManagementTokenExpiresAt: expiresAt.UTC(),
+		RecoveryHash:             managementRecoveryHash(id, token, expiresAt),
+	}, nil
+}
+
+// Detach records that the creator ended their local session while leaving the
+// link active. If no recovery file was generated for this share, an active
+// share's expiry is capped to IdleDetachLifetime (20 minutes) unless a
+// recipient actively uses it.
+func (s *Service) Detach(ctx context.Context, id string, hasRecovery bool) (sessions.Share, error) {
+	s.mu.Lock()
+	_, issued := s.recoveryIssued[id]
+	if hasRecovery {
+		s.recoveryIssued[id] = struct{}{}
+		delete(s.detachedCaps, id)
+		issued = true
+	}
+	s.mu.Unlock()
+
+	if issued {
+		return s.repo.Shares().GetByID(ctx, id)
+	}
+
+	share, err := s.repo.Shares().GetByID(ctx, id)
+	if err != nil {
+		return sessions.Share{}, err
+	}
+	if share.Status != sessions.StatusActive || share.ExpiresAt == nil {
+		return share, nil
+	}
+
+	originalExpires := *share.ExpiresAt
+	s.mu.Lock()
+	if _, exists := s.detachedCaps[id]; !exists {
+		s.detachedCaps[id] = originalExpires
+	}
+	s.mu.Unlock()
+
+	target := s.now().UTC().Add(IdleDetachLifetime)
+	if !target.Before(originalExpires) {
+		return share, nil
+	}
+
+	return s.mutate(ctx, id, func(sh *sessions.Share, now time.Time) error {
+		return sh.ShortenExpiry(now, now.Add(IdleDetachLifetime))
+	})
+}
+
+// TouchActivity extends a detached no-recovery share's 20-minute idle window
+// when a recipient actively accesses it, bounded by its original configured
+// expiry.
+func (s *Service) TouchActivity(ctx context.Context, id string) {
+	s.mu.Lock()
+	originalCap, ok := s.detachedCaps[id]
+	s.mu.Unlock()
+	if !ok {
+		return
+	}
+
+	now := s.now().UTC()
+	target := now.Add(IdleDetachLifetime)
+	if target.After(originalCap) {
+		target = originalCap
+	}
+
+	_, _ = s.mutate(ctx, id, func(sh *sessions.Share, current time.Time) error {
+		if sh.Status != sessions.StatusActive || sh.ExpiresAt == nil {
+			return sessions.ErrInvalidTransition
+		}
+		if !target.After(sh.ExpiresAt.Add(time.Minute)) {
+			return sessions.ErrInvalidTransition
+		}
+		return sh.Extend(current, target)
 	})
 }
 

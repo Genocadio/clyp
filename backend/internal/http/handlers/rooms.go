@@ -29,7 +29,7 @@ type roomHub interface {
 	BindCodeToLink(string, string) (string, error)
 	CancelLinkBinding(string, string) error
 	ReleaseReservation(string, string) error
-	RequestJoin(string, string) (rooms.JoinRequest, string, string, error)
+	RequestJoinWithName(string, string, string) (rooms.JoinRequest, string, string, error)
 	RequestRejoin(string, string) (rooms.JoinRequest, string, error)
 	GetJoinStatus(string, string) (rooms.JoinRequest, error)
 	ListPending(string, string) ([]rooms.JoinRequest, error)
@@ -60,8 +60,9 @@ func NewRoomHandlers(hub roomHub, issuer roomICEIssuer, codeIssuer roomLinkCodeI
 }
 
 type roomJoinRequest struct {
-	Code string `json:"code"`
-	PIN  string `json:"pin"`
+	Code          string `json:"code"`
+	PIN           string `json:"pin"`
+	RequesterName string `json:"requester_name"`
 }
 
 type roomPINRequest struct {
@@ -266,7 +267,7 @@ func (h *RoomHandlers) RequestJoin(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_room_code", "room code must contain six digits")
 		return
 	}
-	join, statusToken, participantToken, err := h.hub.RequestJoin(request.Code, request.PIN)
+	join, statusToken, participantToken, err := h.hub.RequestJoinWithName(request.Code, request.PIN, request.RequesterName)
 	if err != nil {
 		writeRoomError(w, err)
 		return

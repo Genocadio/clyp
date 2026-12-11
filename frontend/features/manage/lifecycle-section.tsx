@@ -4,9 +4,15 @@ import { useState } from 'react'
 import { ErrorAlert } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import { ConfirmDialog } from '@/components/ui/confirm-dialog'
+import { EndShareSessionDialog } from '@/components/ui/end-share-session-dialog'
 import { SelectField } from '@/components/ui/field'
 import { useApi } from '@/lib/api/api-context'
 import type { Share } from '@/lib/api/types'
+import {
+  buildRecoveryFile,
+  RECOVERY_FILE_EXTENSION,
+  RECOVERY_FILE_MIME,
+} from '@/lib/auth/recovery-file'
 import { LIFETIME_OPTIONS } from '@/lib/validation'
 
 type LifecycleAction = 'close' | 'revoke' | 'delete'
@@ -44,6 +50,8 @@ const DIALOG_COPY: Record<LifecycleAction, { title: string; body: string; confir
 export function LifecycleSection({ shareId, managementKey, share, onChanged, onDeleted, onForgetKey }: LifecycleSectionProps) {
   const { api } = useApi()
   const [pending, setPending] = useState<LifecycleAction | null>(null)
+  const [endDialogOpen, setEndDialogOpen] = useState(false)
+  const [endError, setEndError] = useState<unknown>(null)
   const [extendSeconds, setExtendSeconds] = useState(String(LIFETIME_OPTIONS[1].seconds))
   const [error, setError] = useState<unknown>(null)
   const [busy, setBusy] = useState(false)
@@ -82,6 +90,61 @@ export function LifecycleSection({ shareId, managementKey, share, onChanged, onD
       onChanged()
     } catch (caught) {
       setError(caught)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function downloadRecoveryAndEnd() {
+    setBusy(true)
+    setEndError(null)
+    try {
+      const bundle = await api.issueShareRecovery(shareId, managementKey)
+      const contents = buildRecoveryFile(
+        bundle.share_id,
+        managementKey,
+        bundle.management_token_expires_at,
+        bundle.recovery_hash,
+      )
+      const url = URL.createObjectURL(new Blob([contents], { type: RECOVERY_FILE_MIME }))
+      const anchor = document.createElement('a')
+      anchor.href = url
+      anchor.download = `clyp-${shareId}${RECOVERY_FILE_EXTENSION}`
+      anchor.click()
+      window.setTimeout(() => URL.revokeObjectURL(url), 60_000)
+      await api.detachShare(shareId, managementKey, true)
+      setEndDialogOpen(false)
+      onForgetKey()
+    } catch (caught) {
+      setEndError(caught)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function leaveLinkActive() {
+    setBusy(true)
+    setEndError(null)
+    try {
+      await api.detachShare(shareId, managementKey, true)
+      setEndDialogOpen(false)
+      onForgetKey()
+    } catch (caught) {
+      setEndError(caught)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function deleteShareAndEnd() {
+    setBusy(true)
+    setEndError(null)
+    try {
+      await api.deleteShare(shareId, managementKey)
+      setEndDialogOpen(false)
+      onDeleted()
+    } catch (caught) {
+      setEndError(caught)
     } finally {
       setBusy(false)
     }
@@ -138,16 +201,38 @@ export function LifecycleSection({ shareId, managementKey, share, onChanged, onD
 
       <div className="flex flex-col gap-3 border-t border-border pt-6">
         <p className="text-sm text-muted-foreground">
-          Removing the key from this tab does not change the share. You will need the key again to manage it.
+          End this management session, leave the link active, or delete the share permanently.
         </p>
         <div>
-          <Button variant="ghost" size="lg" className="h-11 px-4" onClick={onForgetKey}>
-            Forget key in this tab
+          <Button
+            variant="outline"
+            size="lg"
+            className="h-11 px-4"
+            onClick={() => {
+              setEndError(null)
+              setEndDialogOpen(true)
+            }}
+            disabled={busy}
+          >
+            End session
           </Button>
         </div>
       </div>
 
       {error ? <ErrorAlert error={error} /> : null}
+
+      <EndShareSessionDialog
+        open={endDialogOpen}
+        recoveryGenerated
+        busy={busy}
+        error={endError}
+        onDownloadRecoveryAndEnd={() => void downloadRecoveryAndEnd()}
+        onLeaveActive={() => void leaveLinkActive()}
+        onDeleteShare={() => void deleteShareAndEnd()}
+        onClose={() => {
+          if (!busy) setEndDialogOpen(false)
+        }}
+      />
 
       <ConfirmDialog
         open={pending !== null}

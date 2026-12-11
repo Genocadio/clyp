@@ -648,3 +648,78 @@ func TestDeleteShareRetriesAfterStorageFailure(t *testing.T) {
 		t.Errorf("GetByID() after retry error = %v, want ErrItemNotFound", err)
 	}
 }
+
+func TestDetachWithoutRecoveryCapsExpiryAndExtendsOnActivity(t *testing.T) {
+	current := time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)
+	store, err := sqlitedb.Open(filepath.Join(t.TempDir(), "clyp.db"))
+	if err != nil {
+		t.Fatalf("Open() error = %v", err)
+	}
+	t.Cleanup(func() {
+		_ = store.Close()
+	})
+	service := shares.NewService(store, shares.Limits{
+		DefaultLifetime: 2 * time.Hour,
+		MaxLifetime:     24 * time.Hour,
+		UploadWindow:    time.Hour,
+	}, func() time.Time { return current })
+
+	result, err := service.Create(context.Background(), shares.CreateInput{Lifetime: 2 * time.Hour})
+	if err != nil {
+		t.Fatalf("Create() error = %v", err)
+	}
+	active := activateShare(t, store, result.Share, current)
+	originalExpires := *active.ExpiresAt
+
+	detached, err := service.Detach(context.Background(), active.ID, false)
+	if err != nil {
+		t.Fatalf("Detach() error = %v", err)
+	}
+	wantCapped := current.Add(shares.IdleDetachLifetime)
+	if detached.ExpiresAt == nil || !detached.ExpiresAt.Equal(wantCapped) {
+		t.Fatalf("detached ExpiresAt = %v, want %v", detached.ExpiresAt, wantCapped)
+	}
+
+	// Simulate recipient activity 10 minutes later: should bump idle expiry by 10 minutes.
+	current = current.Add(10 * time.Minute)
+	service.TouchActivity(context.Background(), active.ID)
+	touched, err := service.Get(context.Background(), active.ID)
+	if err != nil {
+		t.Fatalf("Get() error = %v", err)
+	}
+	wantBumped := current.Add(shares.IdleDetachLifetime)
+	if touched.ExpiresAt == nil || !touched.ExpiresAt.Equal(wantBumped) {
+		t.Fatalf("touched ExpiresAt = %v, want %v", touched.ExpiresAt, wantBumped)
+	}
+	if !touched.ExpiresAt.Before(originalExpires) {
+		t.Fatalf("touched ExpiresAt %v should remain bounded by original %v", touched.ExpiresAt, originalExpires)
+	}
+}
+
+func TestDetachWithRecoveryPreservesFullLifetime(t *testing.T) {
+	now := time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)
+	service, store := newService(t, now)
+
+	result, err := service.Create(context.Background(), shares.CreateInput{Lifetime: 2 * time.Hour})
+	if err != nil {
+		t.Fatalf("Create() error = %v", err)
+	}
+	active := activateShare(t, store, result.Share, now)
+	originalExpires := *active.ExpiresAt
+
+	bundle, err := service.IssueRecovery(context.Background(), active.ID, result.ManagementToken, result.ManagementTokenExpiresAt)
+	if err != nil {
+		t.Fatalf("IssueRecovery() error = %v", err)
+	}
+	if bundle.RecoveryHash == "" {
+		t.Fatal("IssueRecovery() returned empty RecoveryHash")
+	}
+
+	detached, err := service.Detach(context.Background(), active.ID, false)
+	if err != nil {
+		t.Fatalf("Detach() error = %v", err)
+	}
+	if detached.ExpiresAt == nil || !detached.ExpiresAt.Equal(originalExpires) {
+		t.Fatalf("detached ExpiresAt = %v, want original %v", detached.ExpiresAt, originalExpires)
+	}
+}

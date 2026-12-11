@@ -3,10 +3,11 @@
 import { useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import useSWR from 'swr'
-import { Check, ChevronDown, ChevronUp, Copy, Download, FilePlus2, Loader2, LogOut, QrCode as QrCodeIcon, SlidersHorizontal, Trash2, X } from 'lucide-react'
+import { Check, Copy, FilePlus2, Loader2, LogOut, QrCode as QrCodeIcon, SlidersHorizontal, Trash2, X } from 'lucide-react'
 import { Alert, ErrorAlert } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import { ConfirmDialog } from '@/components/ui/confirm-dialog'
+import { EndShareSessionDialog } from '@/components/ui/end-share-session-dialog'
 import { QrMark } from '@/components/ui/qr-mark'
 import { useApi } from '@/lib/api/api-context'
 import type { CodeIssue, Item, Share, Upload } from '@/lib/api/types'
@@ -58,8 +59,7 @@ type NoteState = 'none' | 'saving' | 'saved' | 'failed'
 interface AddContentStepProps {
   shareId: string
   managementKey: string
-  managementExpiresAt: string
-  recoveryHash: string
+  recoveryGenerated?: boolean
   share: Share
   files: File[]
   note: NoteDraft | null
@@ -71,6 +71,7 @@ interface AddContentStepProps {
   codeIssuing: boolean
   onIssueCode: () => void
   onShareChange: (share: Share) => void
+  onLeaveActive: (recoveryGenerated: boolean) => Promise<void>
   onEndSession: () => Promise<void>
 }
 
@@ -182,9 +183,11 @@ function ShareAccessDisclosure({
         }}
       >
         <QrCodeIcon aria-hidden />
-        {expanded ? <ChevronDown aria-hidden /> : <ChevronUp aria-hidden />}
-        <span>{copyStatus === 'copied' ? 'Copied' : copyStatus === 'blocked' ? 'Select code' : 'Share'}</span>
-        {codeIssue ? <code ref={codeRef} className="font-mono">{codeIssue.code}</code> : null}
+        {codeIssue ? (
+          <code ref={codeRef} className={`font-mono tracking-wider ${copyStatus === 'copied' ? 'text-success' : ''}`}>
+            {formatCode(codeIssue.code)}
+          </code>
+        ) : null}
       </Button>
       <p role="status" aria-live="polite" className="sr-only">
         {copyStatus === 'copied' ? 'Access code copied.' : copyStatus === 'blocked' ? 'Copy blocked. The access code is selected.' : ''}
@@ -270,8 +273,7 @@ function ShareAccessDisclosure({
 export function AddContentStep({
   shareId,
   managementKey,
-  managementExpiresAt,
-  recoveryHash,
+  recoveryGenerated = false,
   share,
   files,
   note,
@@ -283,6 +285,7 @@ export function AddContentStep({
   codeIssuing,
   onIssueCode,
   onShareChange,
+  onLeaveActive,
   onEndSession,
 }: AddContentStepProps) {
   const { api } = useApi()
@@ -302,12 +305,12 @@ export function AddContentStep({
   const [lifetimeSeconds, setLifetimeSeconds] = useState<number>(LIFETIME_OPTIONS[1].seconds)
   const [usePin, setUsePin] = useState(false)
   const [pin, setPin] = useState('')
-  const [optionsDirty, setOptionsDirty] = useState(false)
+  const [lifetimeDirty, setLifetimeDirty] = useState(false)
+  const [pinDirty, setPinDirty] = useState(false)
   const [optionsSaving, setOptionsSaving] = useState(false)
   const [optionsError, setOptionsError] = useState<string | null>(null)
   const [pinError, setPinError] = useState<string | undefined>(undefined)
-  const [recoverySaved, setRecoverySaved] = useState(false)
-  const [recoveryError, setRecoveryError] = useState<unknown>(null)
+  const [recoverySaved, setRecoverySaved] = useState(recoveryGenerated)
   const [endDialogOpen, setEndDialogOpen] = useState(false)
   const [endBusy, setEndBusy] = useState(false)
   const [endError, setEndError] = useState<unknown>(null)
@@ -435,7 +438,7 @@ export function AddContentStep({
 
   async function closeOptions() {
     if (optionsSaving) return
-    if (!optionsDirty) {
+    if (!lifetimeDirty && !pinDirty) {
       setOptionsOpen(false)
       return
     }
@@ -448,17 +451,23 @@ export function AddContentStep({
     setOptionsSaving(true)
     setOptionsError(null)
     try {
+      let updatedShare = share
       if (share.status === 'pending') {
-        const result = await api.updateShare(shareId, managementKey, {
-          lifetime_seconds: lifetimeSeconds,
-          pin: usePin ? trimmedPin : null,
-        })
-        onShareChange(result.share)
+        const payload: { lifetime_seconds?: number; pin?: string } = {}
+        if (lifetimeDirty) payload.lifetime_seconds = lifetimeSeconds
+        if (pinDirty) payload.pin = usePin ? trimmedPin : ''
+        updatedShare = (await api.updateShare(shareId, managementKey, payload)).share
       } else {
-        const result = await api.extendShare(shareId, managementKey, lifetimeSeconds)
-        onShareChange(result.share)
+        if (pinDirty) {
+          updatedShare = (await api.updateShare(shareId, managementKey, { pin: usePin ? trimmedPin : '' })).share
+        }
+        if (lifetimeDirty) {
+          updatedShare = (await api.extendShare(shareId, managementKey, lifetimeSeconds)).share
+        }
       }
-      setOptionsDirty(false)
+      onShareChange(updatedShare)
+      setLifetimeDirty(false)
+      setPinDirty(false)
       setOptionsOpen(false)
     } catch (error) {
       setOptionsError(error instanceof Error ? error.message : 'Could not update share options.')
@@ -467,10 +476,17 @@ export function AddContentStep({
     }
   }
 
-  function saveRecoveryFile() {
-    setRecoveryError(null)
+  async function downloadRecoveryAndEnd() {
+    setEndBusy(true)
+    setEndError(null)
     try {
-      const contents = buildRecoveryFile(shareId, managementKey, managementExpiresAt, recoveryHash)
+      const bundle = await api.issueShareRecovery(shareId, managementKey)
+      const contents = buildRecoveryFile(
+        bundle.share_id,
+        managementKey,
+        bundle.management_token_expires_at,
+        bundle.recovery_hash,
+      )
       const url = URL.createObjectURL(new Blob([contents], { type: RECOVERY_FILE_MIME }))
       const anchor = document.createElement('a')
       anchor.href = url
@@ -478,8 +494,38 @@ export function AddContentStep({
       anchor.click()
       window.setTimeout(() => URL.revokeObjectURL(url), 60_000)
       setRecoverySaved(true)
+      await onLeaveActive(true)
+      setEndDialogOpen(false)
     } catch (error) {
-      setRecoveryError(error)
+      setEndError(error)
+    } finally {
+      setEndBusy(false)
+    }
+  }
+
+  async function leaveLinkActive() {
+    setEndBusy(true)
+    setEndError(null)
+    try {
+      await onLeaveActive(recoverySaved)
+      setEndDialogOpen(false)
+    } catch (error) {
+      setEndError(error)
+    } finally {
+      setEndBusy(false)
+    }
+  }
+
+  async function deleteShareAndEnd() {
+    setEndBusy(true)
+    setEndError(null)
+    try {
+      await onEndSession()
+      setEndDialogOpen(false)
+    } catch (error) {
+      setEndError(error)
+    } finally {
+      setEndBusy(false)
     }
   }
 
@@ -683,7 +729,7 @@ export function AddContentStep({
       >
         <FilePlus2 aria-hidden />
       </Button>
-      <div className="flex shrink-0 items-center gap-3 bg-background/95 pt-2">
+      <div className="flex shrink-0 items-center gap-3 bg-background/95 px-2 pb-2 pt-2">
         <ShareAccessDisclosure
           link={link}
           codeIssue={codeIssue}
@@ -710,20 +756,9 @@ export function AddContentStep({
           type="button"
           variant="ghost"
           size="icon"
-          className="size-9 shrink-0 rounded-full"
-          aria-label={recoverySaved ? 'Save recovery file again' : 'Save recovery file'}
-          title={recoverySaved ? 'Save recovery file again' : 'Save recovery file'}
-          onClick={saveRecoveryFile}
-        >
-          {recoverySaved ? <Check aria-hidden /> : <Download aria-hidden />}
-        </Button>
-        <Button
-          type="button"
-          variant="ghost"
-          size="icon"
           className="size-9 shrink-0 rounded-full text-muted-foreground hover:text-destructive"
-          aria-label="End session and delete share"
-          title="End session and delete share"
+          aria-label="End session"
+          title="End session"
           onClick={() => {
             setEndError(null)
             setEndDialogOpen(true)
@@ -732,7 +767,6 @@ export function AddContentStep({
           <LogOut aria-hidden />
         </Button>
       </div>
-      {recoveryError ? <div className="pb-2"><ErrorAlert error={recoveryError} /></div> : null}
 
       <ConfirmDialog
         open={selectedItem !== null}
@@ -771,18 +805,18 @@ export function AddContentStep({
         lifetimeSeconds={lifetimeSeconds}
         onLifetimeChange={(next) => {
           setLifetimeSeconds(next)
-          setOptionsDirty(true)
+          setLifetimeDirty(true)
         }}
         usePin={usePin}
         onUsePinChange={(next) => {
           setUsePin(next)
-          setOptionsDirty(true)
+          setPinDirty(true)
           setPinError(undefined)
         }}
         pin={pin}
         onPinChange={(next) => {
           setPin(next)
-          setOptionsDirty(true)
+          setPinDirty(true)
           setPinError(undefined)
         }}
         pinError={pinError}
@@ -790,31 +824,18 @@ export function AddContentStep({
         saving={optionsSaving}
         onClose={() => void closeOptions()}
       />
-      <ConfirmDialog
+      <EndShareSessionDialog
         open={endDialogOpen}
-        title="End and delete this session?"
-        confirmLabel="Delete share"
-        destructive
+        recoveryGenerated={recoverySaved}
         busy={endBusy}
-        onConfirm={async () => {
-          setEndBusy(true)
-          setEndError(null)
-          try {
-            await onEndSession()
-            setEndDialogOpen(false)
-          } catch (error) {
-            setEndError(error)
-          } finally {
-            setEndBusy(false)
-          }
-        }}
+        error={endError}
+        onDownloadRecoveryAndEnd={() => void downloadRecoveryAndEnd()}
+        onLeaveActive={() => void leaveLinkActive()}
+        onDeleteShare={() => void deleteShareAndEnd()}
         onClose={() => {
           if (!endBusy) setEndDialogOpen(false)
         }}
-      >
-        <p>This permanently deletes the share and all uploaded files.</p>
-        {endError ? <ErrorAlert error={endError} /> : null}
-      </ConfirmDialog>
+      />
     </div>
   )
 }

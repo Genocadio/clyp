@@ -25,6 +25,7 @@ import (
 	"clyp.app/backend/internal/http/middleware"
 	"clyp.app/backend/internal/http/routes"
 	"clyp.app/backend/internal/metrics"
+	"clyp.app/backend/internal/nearby"
 	"clyp.app/backend/internal/rooms"
 	"clyp.app/backend/internal/shares"
 	"clyp.app/backend/internal/signaling"
@@ -190,6 +191,7 @@ func run() error {
 	roomHub := rooms.NewHub(nil, rooms.WithCodeInUse(accessService.CodeInUse))
 	accessService.SetCodeReserved(roomHub.IsCodeReserved)
 	roomHandlers := handlers.NewRoomHandlers(roomHub, turnIssuer, accessService)
+	nearbyHub := nearby.NewHub(cfg.RateLimits.TrustProxy)
 
 	metricRegistry := metrics.New()
 	handler := routes.New(routes.Deps{
@@ -211,9 +213,11 @@ func run() error {
 		GetShare:    handlers.GetShare(shareService),
 		CloseShare:  handlers.CloseShare(shareService),
 		RevokeShare: handlers.RevokeShare(shareService),
-		ExtendShare: handlers.ExtendShare(shareService),
-		UpdateShare: handlers.UpdateShare(shareService),
-		DeleteShare: handlers.DeleteShare(shareService),
+		ExtendShare:        handlers.ExtendShare(shareService),
+		UpdateShare:        handlers.UpdateShare(shareService),
+		DeleteShare:        handlers.DeleteShare(shareService),
+		IssueShareRecovery: handlers.IssueShareRecovery(shareService),
+		DetachShare:        handlers.DetachShare(shareService),
 
 		ListShareItems:  handlers.ListShareItems(shareService),
 		DeleteShareItem: handlers.DeleteShareItem(shareService),
@@ -287,6 +291,7 @@ func run() error {
 		RoomTicket:              roomHandlers.Ticket,
 		RoomICEServers:          roomHandlers.ICECredentials,
 		SignalRoom:              roomHandlers.Signal,
+		NearbyWS:                nearbyHub.ServeWS,
 	})
 
 	// Deadlines bound how long one client can hold a connection, so a slow or

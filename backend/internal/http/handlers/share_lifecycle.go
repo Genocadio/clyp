@@ -5,6 +5,7 @@ import (
 	"errors"
 	"math"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -44,6 +45,23 @@ type ShareDeleter interface {
 	Delete(ctx context.Context, id string) (sessions.Share, error)
 }
 
+// ShareRecoveryIssuer generates management recovery file metadata on demand.
+type ShareRecoveryIssuer interface {
+	IssueRecovery(ctx context.Context, id, token string, expiresAt time.Time) (shares.RecoveryBundle, error)
+}
+
+// ShareDetacher ends a creator's local session while leaving the link active,
+// applying a 20-minute idle expiry when no recovery file was generated.
+type ShareDetacher interface {
+	Detach(ctx context.Context, id string, hasRecovery bool) (sessions.Share, error)
+}
+
+// ShareActivityToucher bumps the idle window for detached shares when a
+// recipient actively accesses them.
+type ShareActivityToucher interface {
+	TouchActivity(ctx context.Context, id string)
+}
+
 // ShareItemLister lists the items in an accessible share.
 type ShareItemLister interface {
 	ListItems(ctx context.Context, id string) ([]sessions.Item, error)
@@ -69,6 +87,16 @@ type extendShareRequest struct {
 type updateShareRequest struct {
 	LifetimeSeconds *int64  `json:"lifetime_seconds"`
 	PIN             *string `json:"pin"`
+}
+
+type detachShareRequest struct {
+	RecoveryGenerated bool `json:"recovery_generated"`
+}
+
+type recoveryBundleResponse struct {
+	ShareID                  string    `json:"share_id"`
+	ManagementTokenExpiresAt time.Time `json:"management_token_expires_at"`
+	RecoveryHash             string    `json:"recovery_hash"`
 }
 
 // GetShare handles GET /v1/shares/{id}.
@@ -190,6 +218,58 @@ func DeleteShare(service ShareDeleter) http.HandlerFunc {
 	}
 }
 
+// IssueShareRecovery handles POST /v1/shares/{id}/recovery. It generates the
+// management recovery hash on demand the first time the creator requests a
+// recovery file.
+func IssueShareRecovery(service ShareRecoveryIssuer) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		management, ok := middleware.ManagementFromContext(r.Context())
+		if !ok {
+			writeError(w, http.StatusInternalServerError, "internal_error", "missing management context")
+			return
+		}
+		header := strings.TrimSpace(r.Header.Get("Authorization"))
+		scheme, token, found := strings.Cut(header, " ")
+		token = strings.TrimSpace(token)
+		if !found || !strings.EqualFold(scheme, "Bearer") || token == "" {
+			writeError(w, http.StatusUnauthorized, "unauthenticated", "a bearer capability token is required")
+			return
+		}
+
+		bundle, err := service.IssueRecovery(r.Context(), management.Share.ID, token, management.Capability.ExpiresAt)
+		if err != nil {
+			writeShareError(w, err)
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		writeJSON(w, http.StatusOK, recoveryBundleResponse{
+			ShareID:                  bundle.ShareID,
+			ManagementTokenExpiresAt: bundle.ManagementTokenExpiresAt,
+			RecoveryHash:             bundle.RecoveryHash,
+		})
+	}
+}
+
+// DetachShare handles POST /v1/shares/{id}/detach. When the creator leaves a
+// link active without generating a recovery file, an active share's expiry is
+// capped to 20 minutes of inactivity.
+func DetachShare(service ShareDetacher) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var request detachShareRequest
+		if err := decodeOptionalJSON(w, r, &request); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_request", "request body must be valid JSON")
+			return
+		}
+		share, err := service.Detach(r.Context(), chi.URLParam(r, "id"), request.RecoveryGenerated)
+		if err != nil {
+			writeShareError(w, err)
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		writeJSON(w, http.StatusOK, shareEnvelope{Share: newShareResponse(share)})
+	}
+}
+
 // ListShareItems handles GET /v1/shares/{id}/items.
 func ListShareItems(service ShareItemLister) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -229,6 +309,9 @@ func ListRecipientItems(service ShareItemLister) http.HandlerFunc {
 		if !ok {
 			writeError(w, http.StatusInternalServerError, "internal_error", "missing recipient context")
 			return
+		}
+		if toucher, ok := service.(ShareActivityToucher); ok {
+			toucher.TouchActivity(r.Context(), recipient.Share.ID)
 		}
 		items, err := service.ListItems(r.Context(), recipient.Share.ID)
 		if err != nil {

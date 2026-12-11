@@ -7,6 +7,7 @@ import { useApi } from '@/lib/api/api-context'
 import { ApiError } from '@/lib/api/client'
 import type { CodeIssue, RoomCreatedResponse, RoomJoinRequest, Share } from '@/lib/api/types'
 import { useManagementKeys } from '@/lib/auth/management-key-context'
+import { useNearby, type NearbyDevice } from '@/lib/nearby/nearby-context'
 import {
   ACTIVE_SHARE_SESSION_KEY,
   publishSessionState,
@@ -48,6 +49,7 @@ interface ActiveShare {
   managementKey: string
   managementExpiresAt: string
   recoveryHash: string
+  recoveryGenerated?: boolean
   sourceRoomID?: string
   share: Share
 }
@@ -57,6 +59,7 @@ interface PersistedShareSession {
   managementKey: string
   managementExpiresAt: string
   recoveryHash: string
+  recoveryGenerated?: boolean
   sourceRoomID?: string
 }
 
@@ -64,6 +67,7 @@ export function CreateShareFlow() {
   const { api } = useApi()
   const router = useRouter()
   const { clearRoomStorageError } = useSessionUi()
+  const { sendInvite } = useNearby()
   const { forgetKey, getKey, getRecoveryMetadata, rememberKey } = useManagementKeys()
   const [step, setStep] = useState<Step>('compose')
   const [busy, setBusy] = useState(false)
@@ -141,12 +145,14 @@ export function CreateShareFlow() {
               managementKey,
               managementExpiresAt: recoveryMetadata.managementExpiresAt,
               recoveryHash: recoveryMetadata.recoveryHash,
+              recoveryGenerated: true,
             }))
             setActive({
               shareId: resumeShareId,
               managementKey,
               managementExpiresAt: recoveryMetadata.managementExpiresAt,
               recoveryHash: recoveryMetadata.recoveryHash,
+              recoveryGenerated: true,
               share,
             })
             setDraft({
@@ -368,6 +374,24 @@ export function CreateShareFlow() {
         timer = window.setTimeout(() => void poll(), 1200)
       } catch (error) {
         if (!activeEffect) return
+        if (
+          error instanceof ApiError &&
+          (error.status === 404 ||
+            error.status === 410 ||
+            error.code === 'room_expired' ||
+            error.code === 'room_unavailable')
+        ) {
+          window.sessionStorage.removeItem(ROOM_RESERVATION_KEY)
+          setPendingRoomRequests([])
+          setCreateError(null)
+          try {
+            const fresh = await reserveRoom()
+            if (activeEffect) saveReservation(fresh)
+          } catch (reserveError) {
+            if (activeEffect) setCreateError(reserveError)
+          }
+          return
+        }
         setCreateError(error)
         timer = window.setTimeout(() => void poll(), 3000)
       }
@@ -401,18 +425,20 @@ export function CreateShareFlow() {
       }
       const recoveryMetadata = {
         managementExpiresAt: created.management_token_expires_at,
-        recoveryHash: created.recovery_hash,
+        recoveryHash: '',
       }
       rememberKey(share.id, created.management_token, recoveryMetadata)
       setSessionPersistenceError(persistShareSession({
         shareId: share.id,
         managementKey: created.management_token,
         ...recoveryMetadata,
+        recoveryGenerated: false,
       }))
       setActive({
         shareId: share.id,
         managementKey: created.management_token,
         ...recoveryMetadata,
+        recoveryGenerated: false,
         share,
       })
       setCodeIssue(null)
@@ -435,11 +461,12 @@ export function CreateShareFlow() {
     return files
   }
 
-  async function startDirect(next: ComposeDraft) {
+  async function startDirect(next: ComposeDraft, invitePeer?: NearbyDevice) {
     if (!reservation) {
       setCreateError(new Error('Your code is not ready yet.'))
       return
     }
+    const targetCode = reservation.roomCode
     setBusy(true)
     setCreateError(null)
     setSessionWarning(null)
@@ -466,6 +493,38 @@ export function CreateShareFlow() {
       setPendingRoomRequests([])
       setActiveRoom(room)
       setStep('quick-send')
+      if (invitePeer) {
+        sendInvite(invitePeer.id, 'quick_send', targetCode, files.length)
+      }
+    } catch (error) {
+      setCreateError(error)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function inviteNearbyPeer(peer: NearbyDevice, draft: ComposeDraft | null) {
+    if (!reservation) {
+      setCreateError(new Error('Your code is not ready yet.'))
+      return
+    }
+    if (draft) {
+      await startDirect(draft, peer)
+      return
+    }
+    const targetCode = reservation.roomCode
+    setBusy(true)
+    setCreateError(null)
+    setSessionWarning(null)
+    try {
+      await api.activateRoom(reservation.roomID, reservation.participantToken, 'direct_session')
+      const room: ActiveRoom = { ...reservation, files: [], receivedFiles: [] }
+      persistRoomSession(reservation, 'session')
+      setReservation(null)
+      setPendingRoomRequests([])
+      setActiveRoom(room)
+      setStep('room')
+      sendInvite(peer.id, 'session', targetCode, 0)
     } catch (error) {
       setCreateError(error)
     } finally {
@@ -528,7 +587,7 @@ export function CreateShareFlow() {
 
     const recoveryMetadata = {
       managementExpiresAt: created.management_token_expires_at,
-      recoveryHash: created.recovery_hash,
+      recoveryHash: '',
     }
     const sourceRoomID = activeRoom.roomID
     const uploadDeadline = Date.parse(created.share.upload_deadline ?? created.share.expires_at ?? '')
@@ -685,12 +744,10 @@ export function CreateShareFlow() {
     })
   }
 
-  async function endShareSession() {
-    if (!active) return
-    await api.deleteShare(active.shareId, active.managementKey)
-    if (active.sourceRoomID) {
+  async function clearActiveShareLocalState(current: ActiveShare) {
+    if (current.sourceRoomID) {
       try {
-        await clearRoomFiles(active.sourceRoomID)
+        await clearRoomFiles(current.sourceRoomID)
       } catch (error) {
         setCreateError(error)
       }
@@ -698,7 +755,7 @@ export function CreateShareFlow() {
     clearShareSession()
     window.sessionStorage.removeItem(ROOM_RESERVATION_KEY)
     window.sessionStorage.removeItem(ROOM_SESSION_KEY)
-    forgetKey(active.shareId)
+    forgetKey(current.shareId)
     setActive(null)
     setDraft(null)
     setCodeIssue(null)
@@ -712,6 +769,18 @@ export function CreateShareFlow() {
     codeIssueCompleted.current = false
     setStep('compose')
     void reserveRoom().then(saveReservation).catch(setCreateError)
+  }
+
+  async function leaveShareActive(recoveryGenerated: boolean) {
+    if (!active) return
+    await api.detachShare(active.shareId, active.managementKey, recoveryGenerated)
+    await clearActiveShareLocalState(active)
+  }
+
+  async function endShareSession() {
+    if (!active) return
+    await api.deleteShare(active.shareId, active.managementKey)
+    await clearActiveShareLocalState(active)
   }
 
   function roomCodeBound() {
@@ -788,6 +857,7 @@ export function CreateShareFlow() {
           onCreateLink={createLink}
           onApproveRoomJoin={acceptRoomJoin}
           onRejectRoomJoin={rejectRoomJoin}
+          onInviteNearbyPeer={(peer, draft) => void inviteNearbyPeer(peer, draft)}
         />
       ) : null}
 
@@ -834,8 +904,7 @@ export function CreateShareFlow() {
           key={active.shareId}
           shareId={active.shareId}
           managementKey={active.managementKey}
-          managementExpiresAt={active.managementExpiresAt}
-          recoveryHash={active.recoveryHash}
+          recoveryGenerated={Boolean(active.recoveryGenerated)}
           share={active.share}
           files={draft?.files ?? []}
           note={draft?.noteText.trim() ? { title: draft.noteTitle, text: draft.noteText } : null}
@@ -846,6 +915,7 @@ export function CreateShareFlow() {
           codeIssuing={codeIssuing}
           onIssueCode={() => void issueShareCode(active.managementKey, linkReservation)}
           onShareChange={updateShare}
+          onLeaveActive={leaveShareActive}
           onEndSession={endShareSession}
           onConvertedFilesUploaded={active.sourceRoomID ? finishConvertedUpload : undefined}
         />

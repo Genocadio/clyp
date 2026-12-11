@@ -2,6 +2,7 @@ import type {
   AccessRequest,
   CodeIssue,
   CreateShareResponse,
+  RecoveryBundleResponse,
   DownloadClaim,
   DownloadLease,
   Item,
@@ -131,7 +132,7 @@ export function createApiClient(apiBasePath: string, transport: Transport) {
     ready: () => json<{ status: string }>('/readyz'),
 
     createRoom: () => json<RoomCreatedResponse>('/v1/rooms', { method: 'POST', json: {} }),
-    activateRoom: (roomId: string, participantToken: string, mode?: 'session' | 'quick_send') =>
+    activateRoom: (roomId: string, participantToken: string, mode?: 'session' | 'quick_send' | 'direct_session') =>
       json<{ room: LiveRoom }>(`/v1/rooms/${encodeURIComponent(roomId)}/activate`, {
         method: 'POST',
         token: participantToken,
@@ -176,8 +177,11 @@ export function createApiClient(apiBasePath: string, transport: Transport) {
         token: managementToken,
         json: { participant_token: participantToken },
       }),
-    requestRoomJoin: (code: string, pin = '') =>
-      json<RoomJoinResponse>('/v1/rooms/join-requests', { method: 'POST', json: { code, pin } }),
+    requestRoomJoin: (code: string, pin = '', requesterName = '') =>
+      json<RoomJoinResponse>('/v1/rooms/join-requests', {
+        method: 'POST',
+        json: requesterName ? { code, pin, requester_name: requesterName } : { code, pin },
+      }),
     getRoomJoinStatus: (requestId: string, statusToken: string) =>
       json<{ request: RoomJoinRequest }>(`/v1/rooms/join-requests/${encodeURIComponent(requestId)}`, {
         token: statusToken,
@@ -223,11 +227,19 @@ export function createApiClient(apiBasePath: string, transport: Transport) {
       url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:'
       return url.toString()
     },
+    nearbyWsUrl: () => {
+      const baseURL = process.env.NODE_ENV === 'development'
+        ? process.env.NEXT_PUBLIC_CLYP_DEV_API_ORIGIN ?? window.location.href
+        : window.location.href
+      const url = new URL(`${apiBasePath}/v1/nearby/ws`, baseURL)
+      url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:'
+      return url.toString()
+    },
 
     createShare: async (lifetimeSeconds: number) => {
       const result = await json<CreateShareResponse>('/v1/shares', {
         method: 'POST',
-        json: { lifetime_seconds: lifetimeSeconds },
+        json: { lifetime_seconds: lifetimeSeconds, require_approval: false },
       })
       return { ...result, share: normalizeShare(result.share) }
     },
@@ -240,6 +252,16 @@ export function createApiClient(apiBasePath: string, transport: Transport) {
       return { share: normalizeShare(result.share) }
     },
     deleteShare: (shareId: string, token: string) => discard(`/v1/shares/${shareId}`, { method: 'DELETE', token }),
+    issueShareRecovery: (shareId: string, token: string) =>
+      json<RecoveryBundleResponse>(`/v1/shares/${shareId}/recovery`, { method: 'POST', token }),
+    detachShare: async (shareId: string, token: string, recoveryGenerated: boolean) => {
+      const result = await json<{ share: Share }>(`/v1/shares/${shareId}/detach`, {
+        method: 'POST',
+        token,
+        json: { recovery_generated: recoveryGenerated },
+      })
+      return { share: normalizeShare(result.share) }
+    },
     closeShare: async (shareId: string, token: string) => {
       const result = await json<{ share: Share }>(`/v1/shares/${shareId}/close`, { method: 'POST', token })
       return { share: normalizeShare(result.share) }
@@ -248,11 +270,11 @@ export function createApiClient(apiBasePath: string, transport: Transport) {
       const result = await json<{ share: Share }>(`/v1/shares/${shareId}/revoke`, { method: 'POST', token })
       return { share: normalizeShare(result.share) }
     },
-    extendShare: async (shareId: string, token: string, lifetimeSeconds: number) => {
+    extendShare: async (shareId: string, token: string, additionalSeconds: number) => {
       const result = await json<{ share: Share }>(`/v1/shares/${shareId}/extend`, {
         method: 'POST',
         token,
-        json: { lifetime_seconds: lifetimeSeconds },
+        json: { additional_seconds: additionalSeconds },
       })
       return { share: normalizeShare(result.share) }
     },

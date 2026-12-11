@@ -1,12 +1,15 @@
 'use client'
 
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
-import { Check, ClipboardPaste, FileUp, Files, Link2, Send, StickyNote, UserRound, X } from 'lucide-react'
+import { Check, FileUp, Files, Link2, Send, StickyNote, UserRound, X } from 'lucide-react'
 import { Button } from '@/components/ui/button'
+import { NoteEditor } from '@/components/ui/note-editor'
 import { SegmentedTabs } from '@/components/ui/segmented-tabs'
 import { formatBytes } from '@/lib/format'
 import { appPath } from '@/lib/config/runtime-config'
 import type { RoomJoinRequest } from '@/lib/api/types'
+import { useNearby, type NearbyDevice } from '@/lib/nearby/nearby-context'
+import { useSessionUi } from '@/lib/session/session-ui-context'
 import { LIFETIME_OPTIONS, MAX_FILE_BYTES, MAX_TEXT_BYTES, PIN_PATTERN, utf8ByteLength } from '@/lib/validation'
 import { PairingStage } from './pairing-stage'
 
@@ -56,6 +59,7 @@ interface ComposeFormProps {
   onCreateLink: (draft: ComposeDraft) => void
   onApproveRoomJoin: (requestID: string, draft: ComposeDraft) => void
   onRejectRoomJoin: (requestID: string) => void
+  onInviteNearbyPeer: (peer: NearbyDevice, draft: ComposeDraft | null) => void
 }
 
 export function ComposeForm({
@@ -68,7 +72,10 @@ export function ComposeForm({
   onCreateLink,
   onApproveRoomJoin,
   onRejectRoomJoin,
+  onInviteNearbyPeer,
 }: ComposeFormProps) {
+  const { self: nearbySelf, peers: nearbyPeers, joinNearbyRoom } = useNearby()
+  const { setHasComposeContent } = useSessionUi()
   const filesInput = useRef<HTMLInputElement>(null)
   const linkPressTimer = useRef<number | null>(null)
   const suppressSubmitTimer = useRef<number | null>(null)
@@ -88,10 +95,15 @@ export function ComposeForm({
   const canSendNow = hasContent
   const errorMessage = Object.values(errors).find(Boolean)
 
+  useEffect(() => {
+    setHasComposeContent(hasContent)
+  }, [hasContent, setHasComposeContent])
+
   useEffect(() => () => {
+    setHasComposeContent(false)
     if (linkPressTimer.current !== null) window.clearTimeout(linkPressTimer.current)
     if (suppressSubmitTimer.current !== null) window.clearTimeout(suppressSubmitTimer.current)
-  }, [])
+  }, [setHasComposeContent])
 
   useEffect(() => {
     if (!reservation) {
@@ -244,26 +256,33 @@ export function ComposeForm({
                 mode === 'files' ? 'absolute -top-2 left-1/2 -translate-x-1/2' : 'self-center'
               }`}
             >
-              {pendingRoomRequests.map((request, index) => (
+              {pendingRoomRequests.map((request, index) => {
+                const requesterLabel = request.requester_name || `Receiver ${index + 1}`
+                return (
                 <div
                   key={request.id}
                   role="group"
-                  aria-label={`Receiver ${index + 1} connection request`}
+                  aria-label={`${requesterLabel} connection request`}
                   className="flex items-center gap-1.5 rounded-full bg-background p-1.5 neu-raised animate-pop"
                 >
                   <span
                     aria-hidden="true"
                     className="relative grid size-9 shrink-0 place-items-center rounded-full bg-primary/10 text-primary"
-                    title={`Receiver ${index + 1}`}
+                    title={requesterLabel}
                   >
                     <span className="absolute inset-0 rounded-full border border-primary/30 animate-ping" />
                     <UserRound className="relative size-4" />
                   </span>
+                  {request.requester_name ? (
+                    <span className="max-w-28 truncate px-1 text-xs font-medium text-foreground">
+                      {request.requester_name}
+                    </span>
+                  ) : null}
                   <Button
                     type="button"
                     size="icon"
-                    aria-label={`Accept & start for receiver ${index + 1}`}
-                    title="Accept and start transfer"
+                    aria-label={`Accept & start for ${requesterLabel}`}
+                    title={`Accept ${requesterLabel}`}
                     className="rounded-full"
                     onClick={() => acceptRoomJoin(request.id)}
                   >
@@ -273,15 +292,16 @@ export function ComposeForm({
                     type="button"
                     size="icon"
                     variant="destructive"
-                    aria-label={`Reject receiver ${index + 1}`}
-                    title="Reject connection"
+                    aria-label={`Reject ${requesterLabel}`}
+                    title={`Reject ${requesterLabel}`}
                     className="rounded-full"
                     onClick={() => onRejectRoomJoin(request.id)}
                   >
                     <X className="size-4" aria-hidden />
                   </Button>
                 </div>
-              ))}
+                )
+              })}
             </div>
           </>
         ) : null}
@@ -291,43 +311,33 @@ export function ComposeForm({
             onChoose={openFilePicker}
             qrValue={qrValue}
             roomCode={reservation?.roomCode}
+            nearbyPeers={nearbyPeers}
+            selfDeviceName={nearbySelf?.name}
+            onSelectNearbyPeer={(peer) => {
+              if (busy) return
+              if (peer.status === 'in_room' && peer.room_code) {
+                joinNearbyRoom(peer.room_code)
+                return
+              }
+              if (!reservation || peer.status !== 'available') return
+              const draft = hasContent ? getDraft() : null
+              if (hasContent && !draft) return
+              onInviteNearbyPeer(peer, draft)
+            }}
           />
         ) : null}
 
         {mode === 'note' ? (
-          <div className="relative w-full">
-            <textarea
-              aria-label="Note"
-              value={noteText}
-              onChange={(event) => {
-                setNoteText(event.currentTarget.value)
-                setTyping(true)
-              }}
-              className="h-56 w-full rounded-3xl border border-input bg-surface p-4 pr-14 pb-14 text-base text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring md:h-80"
-            />
-            {noteText ? (
-              <button
-                type="button"
-                onClick={clearNote}
-                aria-label="Clear note"
-                title="Clear note"
-                className="absolute top-3 right-3 inline-flex size-10 items-center justify-center rounded-full bg-muted text-foreground transition-colors hover:bg-input"
-              >
-                <X className="size-4" aria-hidden />
-              </button>
-            ) : null}
-            {!typing ? (
-              <button
-                type="button"
-                onClick={() => void pasteIntoNote()}
-                aria-label="Paste"
-                title="Paste"
-                className="absolute bottom-3 right-3 inline-flex size-10 items-center justify-center rounded-full bg-muted text-foreground transition-colors hover:bg-input animate-rise"
-              >
-                <ClipboardPaste className="size-4" aria-hidden />
-              </button>
-            ) : null}
-          </div>
+          <NoteEditor
+            ariaLabel="Note"
+            value={noteText}
+            onChange={(next) => {
+              setNoteText(next)
+              setPasteBlocked(false)
+            }}
+            onPasteBlocked={() => setPasteBlocked(true)}
+            className="h-56 md:h-80"
+          />
         ) : null}
 
         <input
@@ -343,7 +353,9 @@ export function ComposeForm({
           }}
         />
 
-        <SegmentedTabs idPrefix="send-mode" label="Send mode" options={MODE_OPTIONS} value={mode} onChange={setMode} />
+        {files.length === 0 ? (
+          <SegmentedTabs idPrefix="send-mode" label="Send mode" options={MODE_OPTIONS} value={mode} onChange={setMode} />
+        ) : null}
       </section>
 
       <section className="flex min-h-0 flex-col gap-4">
@@ -416,29 +428,31 @@ export function ComposeForm({
             {busy ? <Link2 className="size-6 animate-pulse" aria-hidden /> : <Send className="size-6" aria-hidden />}
           </Button>
         </div>
-        <button
-          type="button"
-          disabled={!canSendNow || busy || !reservation}
-          onPointerDown={startLinkHold}
-          onPointerUp={endLinkHold}
-          onPointerLeave={endLinkHold}
-          onPointerCancel={endLinkHold}
-          onContextMenu={(event) => event.preventDefault()}
-          onClick={() => {
-            if (linkTriggeredByHold.current) {
-              linkTriggeredByHold.current = false
-              if (suppressSubmitTimer.current !== null) window.clearTimeout(suppressSubmitTimer.current)
-              suppressSubmitTimer.current = null
-              return
-            }
-            createLink()
-          }}
-          className="self-center text-sm text-muted-foreground underline-offset-4 hover:text-foreground hover:underline disabled:pointer-events-none disabled:opacity-50"
-          aria-label="Create a short-lived link instead of sending directly. Hold to activate."
-        >
-          <Link2 className="mr-1 inline size-3.5" aria-hidden />
-          Create a link instead (hold)
-        </button>
+        {hasContent ? (
+          <button
+            type="button"
+            disabled={!canSendNow || busy || !reservation}
+            onPointerDown={startLinkHold}
+            onPointerUp={endLinkHold}
+            onPointerLeave={endLinkHold}
+            onPointerCancel={endLinkHold}
+            onContextMenu={(event) => event.preventDefault()}
+            onClick={() => {
+              if (linkTriggeredByHold.current) {
+                linkTriggeredByHold.current = false
+                if (suppressSubmitTimer.current !== null) window.clearTimeout(suppressSubmitTimer.current)
+                suppressSubmitTimer.current = null
+                return
+              }
+              createLink()
+            }}
+            className="self-center text-sm text-muted-foreground underline-offset-4 hover:text-foreground hover:underline disabled:pointer-events-none disabled:opacity-50"
+            aria-label="Create a short-lived link instead of sending directly. Hold to activate."
+          >
+            <Link2 className="mr-1 inline size-3.5" aria-hidden />
+            Create a link instead (hold)
+          </button>
+        ) : null}
       </section>
 
       {dragging ? (

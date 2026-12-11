@@ -15,6 +15,8 @@ const SESSION_STATE_EVENT = 'clyp:session-state'
 
 interface SessionUiContextValue {
   activeMode: SessionMode | null
+  hasComposeContent: boolean
+  setHasComposeContent: (hasContent: boolean) => void
   roomStorageError: string | null
   clearRoomStorageError: () => void
 }
@@ -39,6 +41,7 @@ export function publishSessionState(mode: SessionMode | null) {
 
 export function SessionUiProvider({ children }: { children: ReactNode }) {
   const [activeMode, setActiveMode] = useState<SessionMode | null>(null)
+  const [hasComposeContent, setHasComposeContent] = useState(false)
   const [roomStorageError, setRoomStorageError] = useState<string | null>(null)
 
   useEffect(() => {
@@ -68,8 +71,8 @@ export function SessionUiProvider({ children }: { children: ReactNode }) {
 
   const clearRoomStorageError = useCallback(() => setRoomStorageError(null), [])
   const value = useMemo(
-    () => ({ activeMode, roomStorageError, clearRoomStorageError }),
-    [activeMode, roomStorageError, clearRoomStorageError],
+    () => ({ activeMode, hasComposeContent, setHasComposeContent, roomStorageError, clearRoomStorageError }),
+    [activeMode, hasComposeContent, roomStorageError, clearRoomStorageError],
   )
   return <SessionUiContext.Provider value={value}>{children}</SessionUiContext.Provider>
 }

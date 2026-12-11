@@ -61,6 +61,8 @@ export interface LiveRoomState {
   upgradeDeclined: boolean
   participantID: string | null
   participants: string[]
+  disconnectedPeers: string[]
+  peerNames: Record<string, string>
   dataPeers: string[]
   pendingJoins: RoomJoinRequest[]
   sentFiles: LiveFileProgress[]
@@ -106,6 +108,7 @@ interface UseLiveRoomOptions {
   participantToken: string
   files: File[]
   initialReceivedFiles?: ReceivedLiveFile[]
+  selfName?: string | null
   api: ApiClient
 }
 
@@ -150,7 +153,7 @@ function removeIncomingProgress(setState: Dispatch<SetStateAction<LiveRoomState>
   }))
 }
 
-export function useLiveRoom({ roomID, participantToken, files, initialReceivedFiles = [], api }: UseLiveRoomOptions): {
+export function useLiveRoom({ roomID, participantToken, files, initialReceivedFiles = [], selfName = null, api }: UseLiveRoomOptions): {
   state: LiveRoomState
   decideJoin: (requestID: string, approve: boolean) => Promise<void>
   retryFile: (fileID: string, peerID: string) => void
@@ -164,6 +167,8 @@ export function useLiveRoom({ roomID, participantToken, files, initialReceivedFi
     upgradeDeclined: false,
     participantID: null,
     participants: [],
+    disconnectedPeers: [],
+    peerNames: {},
     dataPeers: [],
     pendingJoins: [],
     sentFiles: [],
@@ -172,6 +177,8 @@ export function useLiveRoom({ roomID, participantToken, files, initialReceivedFi
   })
   const filesRef = useRef(files)
   filesRef.current = files
+  const selfNameRef = useRef(selfName)
+  selfNameRef.current = selfName
   const refreshFilesRef = useRef<() => void>(() => undefined)
   const retryFileRef = useRef<(fileID: string, peerID: string) => void>(() => undefined)
   const transferProgressRef = useRef(new Map<string, string>())
@@ -373,6 +380,13 @@ export function useLiveRoom({ roomID, participantToken, files, initialReceivedFi
       channel.onopen = () => {
         updateDataPeer(participantID, true)
         setConnection('connected')
+        if (selfNameRef.current) {
+          try {
+            channel.send(JSON.stringify({ type: 'peer_identity', name: selfNameRef.current }))
+          } catch {
+            // Ignore identity send failure if channel closes immediately.
+          }
+        }
         void sendFilesToPeer(participantID, peer)
       }
       channel.onclose = () => {
@@ -396,6 +410,16 @@ export function useLiveRoom({ roomID, participantToken, files, initialReceivedFi
         receiveChain = receiveChain.then(async () => {
           if (typeof event.data === 'string') {
             const message = JSON.parse(event.data) as Record<string, unknown>
+            if (message.type === 'peer_identity' && typeof message.name === 'string') {
+              const trimmed = message.name.trim().slice(0, 48)
+              if (trimmed) {
+                setState((current) => ({
+                  ...current,
+                  peerNames: { ...current.peerNames, [participantID]: trimmed },
+                }))
+              }
+              return
+            }
             if (message.type === 'file_start') {
               const duplicate = typeof message.name === 'string' &&
                 typeof message.size === 'number' &&
@@ -678,9 +702,17 @@ export function useLiveRoom({ roomID, participantToken, files, initialReceivedFi
         }
         if (message.status === 'joined') {
           updateParticipantList(message.participant_id, true)
+          setState((current) => ({
+            ...current,
+            disconnectedPeers: current.disconnectedPeers.filter((id) => id !== message.participant_id),
+          }))
           if (message.participant_id !== selfID) ensurePeer(message.participant_id)
         } else if (message.status === 'left' || message.status === 'removed') {
           updateParticipantList(message.participant_id, false, false)
+          setState((current) => ({
+            ...current,
+            disconnectedPeers: current.disconnectedPeers.filter((id) => id !== message.participant_id),
+          }))
           closePeer(message.participant_id)
           if (connectedParticipants.size < 2) {
             removedFromRoom = true
@@ -688,6 +720,14 @@ export function useLiveRoom({ roomID, participantToken, files, initialReceivedFi
           }
         } else if (message.status === 'disconnected') {
           updateParticipantList(message.participant_id, false, true)
+          if (message.participant_id !== selfID) {
+            setState((current) => ({
+              ...current,
+              disconnectedPeers: current.disconnectedPeers.includes(message.participant_id!)
+                ? current.disconnectedPeers
+                : [...current.disconnectedPeers, message.participant_id!],
+            }))
+          }
           closePeer(message.participant_id)
           waitForParticipantReconnect()
         }
@@ -865,7 +905,11 @@ export function useLiveRoom({ roomID, participantToken, files, initialReceivedFi
       if (socket?.readyState !== WebSocket.OPEN) return
       void api.listRoomJoinRequests(roomID, participantToken)
         .then(({ requests }) => setState((current) => ({ ...current, pendingJoins: requests })))
-        .catch(() => undefined)
+        .catch((error: unknown) => {
+          if (isRoomUnavailableError(error)) {
+            exitLiveRoom('This room is no longer available. Returning to room setup…')
+          }
+        })
     }, POLL_INTERVAL_MS)
 
     return () => {
