@@ -159,7 +159,7 @@ const COPY_BY_CODE: Record<string, ErrorCopy> = {
   },
   file_too_large: {
     title: 'File too large',
-    message: 'This file is larger than the 50 MB upload limit.',
+    message: 'This file is larger than the 1 GB upload limit.',
     retryable: false,
   },
   text_too_large: {

@@ -380,7 +380,7 @@ export function AddContentStep({
     if (newFiles.length === 0) return
     const tooLarge = newFiles.find((file) => file.size > MAX_FILE_BYTES)
     if (tooLarge) {
-      setAddError(new Error(`${tooLarge.name} is over 50 MB.`))
+      setAddError(new Error(`${tooLarge.name} is over 1 GB.`))
       return
     }
     setAddError(null)

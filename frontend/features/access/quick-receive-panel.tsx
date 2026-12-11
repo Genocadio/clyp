@@ -87,6 +87,14 @@ export function QuickReceivePanel({
     onUpgradeRef.current(receivedFilesRef.current)
   }, [disconnect, state.upgradedToSession])
 
+  // When the sender disconnects after delivering files, mark complete immediately.
+  useEffect(() => {
+    if (transferFinished || upgradedHandled.current) return
+    if (state.receivedFiles.length > 0 && state.incomingFiles.length === 0 && state.dataPeers.length === 0) {
+      setTransferFinished(true)
+    }
+  }, [state.dataPeers.length, state.incomingFiles.length, state.receivedFiles.length, transferFinished])
+
   // When the sender ends the one-shot session after sending, show completion state.
   useEffect(() => {
     if (!state.shouldExitRoom || upgradedHandled.current || exitHandled.current) return

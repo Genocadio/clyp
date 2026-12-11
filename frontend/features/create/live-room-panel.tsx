@@ -10,7 +10,16 @@ import { QrCode } from '@/components/ui/qr-code'
 import { ApiError, type ApiClient } from '@/lib/api/client'
 import { formatBytes } from '@/lib/format'
 import { appPath } from '@/lib/config/runtime-config'
-import { LIFETIME_OPTIONS, MAX_DIRECT_BYTES, MAX_DIRECT_FILES, MAX_FILE_BYTES, MAX_TEXT_BYTES, PIN_PATTERN, utf8ByteLength } from '@/lib/validation'
+import {
+  LIFETIME_OPTIONS,
+  MAX_DIRECT_BYTES,
+  MAX_DIRECT_FILES,
+  MAX_DIRECT_FILE_BYTES,
+  MAX_IN_MEMORY_DIRECT_BYTES,
+  MAX_TEXT_BYTES,
+  PIN_PATTERN,
+  utf8ByteLength,
+} from '@/lib/validation'
 import {
   clearRoomFiles,
   saveOutgoingRoomFiles,
@@ -412,8 +421,8 @@ export function LiveRoomPanel({
       return false
     }
     const selected = Array.from(fileList)
-    if (selected.some((file) => file.size > MAX_FILE_BYTES)) {
-      showToast('A file is over 50 MB and cannot be sent directly.')
+    if (selected.some((file) => file.size > MAX_DIRECT_FILE_BYTES)) {
+      showToast('A file is over 10 GB and cannot be sent directly.')
       return false
     }
     if (files.length + selected.length > MAX_DIRECT_FILES) {
@@ -421,12 +430,15 @@ export function LiveRoomPanel({
       return false
     }
     if ([...files, ...selected].reduce((total, file) => total + file.size, 0) > MAX_DIRECT_BYTES) {
-      showToast('Direct rooms support up to 250 MB in total.')
+      showToast('Direct rooms support up to 20 GB in total.')
       return false
     }
     setSavingFiles(true)
     try {
-      await saveOutgoingRoomFiles(roomID, selected)
+      const cacheable = selected.filter((file) => file.size <= MAX_IN_MEMORY_DIRECT_BYTES)
+      if (cacheable.length > 0) {
+        await saveOutgoingRoomFiles(roomID, cacheable)
+      }
       clearRoomStorageError()
       onFilesAdded(selected)
       return true

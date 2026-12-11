@@ -4,13 +4,50 @@ import { useEffect, useRef, useState, type Dispatch, type SetStateAction } from 
 import { ApiError, type ApiClient } from '@/lib/api/client'
 import type { RoomJoinRequest } from '@/lib/api/types'
 import { saveReceivedRoomFile } from '@/lib/session/room-file-storage'
-import { MAX_DIRECT_BYTES, MAX_DIRECT_FILES, MAX_FILE_BYTES } from '@/lib/validation'
+import {
+  isOpfsWritableSupported,
+  openOpfsTransferWriter,
+  type OpfsTransferWriter,
+} from '@/lib/session/opfs-stream'
+import {
+  MAX_DIRECT_BYTES,
+  MAX_DIRECT_FILES,
+  MAX_DIRECT_FILE_BYTES,
+  MAX_IN_MEMORY_DIRECT_BYTES,
+} from '@/lib/validation'
 
-const CHUNK_BYTES = 32 * 1024
-const BUFFER_LIMIT = 512 * 1024
+const CHUNK_BYTES = 64 * 1024
+const MAX_INCOMING_CHUNK_BYTES = 256 * 1024
+const SLAB_BYTES = 2 * 1024 * 1024
+const BUFFER_HIGH = 4 * 1024 * 1024
+const BUFFER_LOW = 1024 * 1024
 const POLL_INTERVAL_MS = 1500
 const PEER_DISCONNECT_GRACE_MS = 5000
 const ROOM_RECONNECT_GRACE_MS = 30_000
+
+function waitForBufferLow(channel: RTCDataChannel, limit: number): Promise<void> {
+  if (channel.readyState !== 'open' || channel.bufferedAmount <= limit) {
+    return Promise.resolve()
+  }
+  return new Promise((resolve) => {
+    const cleanup = () => {
+      channel.removeEventListener('bufferedamountlow', onDone)
+      channel.removeEventListener('close', onDone)
+      channel.removeEventListener('error', onDone)
+    }
+    const onDone = () => {
+      cleanup()
+      resolve()
+    }
+    channel.addEventListener('bufferedamountlow', onDone)
+    channel.addEventListener('close', onDone)
+    channel.addEventListener('error', onDone)
+    if (channel.readyState !== 'open' || channel.bufferedAmount <= limit) {
+      cleanup()
+      resolve()
+    }
+  })
+}
 
 class RoomRejoinUnavailableError extends Error {
   constructor() {
@@ -87,6 +124,7 @@ interface IncomingTransfer {
   sha256: string
   startedAt: number
   chunks: ArrayBuffer[]
+  opfsWriter: OpfsTransferWriter | null
   received: number
   sequence: number
   expectingBinary: boolean
@@ -309,7 +347,7 @@ export function useLiveRoom({ roomID, participantToken, files, initialReceivedFi
       let lastProgressUpdateAt = 0
       try {
         for (const [index, file] of filesRef.current.entries()) {
-          if (file.size > MAX_FILE_BYTES) continue
+          if (file.size > MAX_DIRECT_FILE_BYTES) continue
           const fileID = `${file.name}:${file.size}:${file.lastModified}:${index}`
           const peerFileKey = `${participantID}:${fileID}`
           if (sentToPeers.has(peerFileKey)) continue
@@ -334,7 +372,7 @@ export function useLiveRoom({ roomID, participantToken, files, initialReceivedFi
             ],
           }))
           try {
-            const sha256 = await digest(file)
+            const sha256 = file.size <= MAX_IN_MEMORY_DIRECT_BYTES ? await digest(file) : ''
             channel.send(JSON.stringify({
               type: 'file_start',
               transfer_id: transferID,
@@ -343,19 +381,23 @@ export function useLiveRoom({ roomID, participantToken, files, initialReceivedFi
               content_type: file.type || 'application/octet-stream',
               sha256,
             }))
-            for (let offset = 0, sequence = 0; offset < file.size; offset += CHUNK_BYTES, sequence++) {
-              while (active && channel.readyState === 'open' && channel.bufferedAmount > BUFFER_LIMIT) {
-                await wait(20)
-              }
+            channel.bufferedAmountLowThreshold = BUFFER_LOW
+            for (let slabOffset = 0; slabOffset < file.size; slabOffset += SLAB_BYTES) {
               if (!active || channel.readyState !== 'open') throw new Error('Connection interrupted.')
-              const chunk = await file.slice(offset, offset + CHUNK_BYTES).arrayBuffer()
-              channel.send(JSON.stringify({ type: 'file_chunk', transfer_id: transferID, sequence }))
-              channel.send(chunk)
-              const sentBytes = Math.min(offset + chunk.byteLength, file.size)
-              const now = Date.now()
-              if (now - lastProgressUpdateAt >= 100 || sentBytes === file.size) {
-                lastProgressUpdateAt = now
-                updateProgress(setState, progressID, { sentBytes })
+              const slab = await file.slice(slabOffset, Math.min(slabOffset + SLAB_BYTES, file.size)).arrayBuffer()
+              for (let sub = 0; sub < slab.byteLength; sub += CHUNK_BYTES) {
+                if (channel.bufferedAmount > BUFFER_HIGH) {
+                  await waitForBufferLow(channel, BUFFER_LOW)
+                }
+                if (!active || channel.readyState !== 'open') throw new Error('Connection interrupted.')
+                const end = Math.min(sub + CHUNK_BYTES, slab.byteLength)
+                channel.send(new Uint8Array(slab, sub, end - sub))
+                const sentBytes = Math.min(slabOffset + end, file.size)
+                const now = Date.now()
+                if (now - lastProgressUpdateAt >= 100 || sentBytes === file.size) {
+                  lastProgressUpdateAt = now
+                  updateProgress(setState, progressID, { sentBytes })
+                }
               }
             }
             channel.send(JSON.stringify({ type: 'file_end', transfer_id: transferID }))
@@ -395,7 +437,11 @@ export function useLiveRoom({ roomID, participantToken, files, initialReceivedFi
           receivedBytesRef.current -= incoming.size
           receivedCountRef.current--
         }
-        if (incoming) removeIncomingProgress(setState, incoming.id)
+        if (incoming) {
+          const abortedWriter = incoming.opfsWriter
+          if (abortedWriter) void abortedWriter.abort()
+          removeIncomingProgress(setState, incoming.id)
+        }
         incoming = null
         for (const [transferID, peerFileKey] of transferPeerFileKeys) {
           if (!peerFileKey.startsWith(`${participantID}:`) || completedFileKeys.has(peerFileKey)) continue
@@ -424,6 +470,7 @@ export function useLiveRoom({ roomID, participantToken, files, initialReceivedFi
               const duplicate = typeof message.name === 'string' &&
                 typeof message.size === 'number' &&
                 typeof message.sha256 === 'string' &&
+                message.sha256.length > 0 &&
                 receivedFileHashesRef.current.has(`${message.name}:${message.size}:${message.sha256}`)
               if (
                 incoming ||
@@ -431,12 +478,27 @@ export function useLiveRoom({ roomID, participantToken, files, initialReceivedFi
                 typeof message.name !== 'string' ||
                 typeof message.size !== 'number' ||
                 message.size < 0 ||
-                message.size > MAX_FILE_BYTES ||
+                message.size > MAX_DIRECT_FILE_BYTES ||
                 (!duplicate && receivedCountRef.current >= MAX_DIRECT_FILES) ||
                 (!duplicate && receivedBytesRef.current + message.size > MAX_DIRECT_BYTES) ||
                 typeof message.sha256 !== 'string'
               ) {
                 throw new Error('Invalid incoming file metadata.')
+              }
+              const contentType =
+                typeof message.content_type === 'string' ? message.content_type : 'application/octet-stream'
+              let opfsWriter: OpfsTransferWriter | null = null
+              if (!duplicate && message.size > MAX_IN_MEMORY_DIRECT_BYTES) {
+                if (isOpfsWritableSupported()) {
+                  try {
+                    opfsWriter = await openOpfsTransferWriter(message.transfer_id, message.name, contentType)
+                  } catch {
+                    opfsWriter = null
+                  }
+                }
+                if (!opfsWriter && message.size > 512 * 1024 * 1024) {
+                  throw new Error('This browser cannot stream files over 512 MB directly. Try Chrome, Edge, Firefox, or a link upload.')
+                }
               }
               if (!duplicate) {
                 receivedBytesRef.current += message.size
@@ -446,10 +508,11 @@ export function useLiveRoom({ roomID, participantToken, files, initialReceivedFi
                 id: message.transfer_id,
                 name: message.name,
                 size: message.size,
-                contentType: typeof message.content_type === 'string' ? message.content_type : 'application/octet-stream',
+                contentType,
                 sha256: message.sha256,
                 startedAt: Date.now(),
                 chunks: [],
+                opfsWriter,
                 received: 0,
                 sequence: 0,
                 expectingBinary: false,
@@ -476,28 +539,25 @@ export function useLiveRoom({ roomID, participantToken, files, initialReceivedFi
               return
             }
             if (message.type === 'file_chunk') {
-              if (
-                !incoming ||
-                message.transfer_id !== incoming.id ||
-                message.sequence !== incoming.sequence ||
-                incoming.expectingBinary
-              ) {
+              // Legacy per-chunk metadata frame (kept for backward compatibility).
+              if (!incoming || message.transfer_id !== incoming.id) {
                 throw new Error('Invalid incoming file chunk.')
               }
               incoming.sequence++
-              incoming.expectingBinary = true
               return
             }
             if (message.type === 'file_end') {
-              if (!incoming || message.transfer_id !== incoming.id || incoming.expectingBinary || incoming.received !== incoming.size) {
+              if (!incoming || message.transfer_id !== incoming.id || incoming.received !== incoming.size) {
                 throw new Error('Incoming file was incomplete.')
               }
               const transfer = incoming
               if (!transfer.discard) {
                 updateIncomingProgress(setState, transfer.id, { status: 'verifying', receivedBytes: transfer.received })
               }
-              const blob = new Blob(transfer.chunks, { type: transfer.contentType })
-              const valid = (await digest(blob)) === transfer.sha256
+              const blob: Blob = transfer.opfsWriter
+                ? await transfer.opfsWriter.finish()
+                : new Blob(transfer.chunks, { type: transfer.contentType })
+              const valid = transfer.sha256 ? (await digest(blob)) === transfer.sha256 : true
               if (!valid) {
                 if (!transfer.discard) {
                   receivedBytesRef.current -= transfer.size
@@ -521,21 +581,9 @@ export function useLiveRoom({ roomID, participantToken, files, initialReceivedFi
                 sha256: transfer.sha256,
                 receivedAt: transfer.startedAt,
               }
-              try {
-                await saveReceivedRoomFile(roomID, receivedFile)
-              } catch (error) {
-                receivedBytesRef.current -= transfer.size
-                receivedCountRef.current--
-                removeIncomingProgress(setState, transfer.id)
-                incoming = null
-                setState((current) => ({
-                  ...current,
-                  error: error instanceof Error ? error.message : 'Could not save the received file locally.',
-                }))
-                channel.send(JSON.stringify({ type: 'file_error', transfer_id: transfer.id }))
-                return
+              if (transfer.sha256) {
+                receivedFileHashesRef.current.add(`${transfer.name}:${transfer.size}:${transfer.sha256}`)
               }
-              receivedFileHashesRef.current.add(`${transfer.name}:${transfer.size}:${transfer.sha256}`)
               setState((current) => ({
                 ...current,
                 incomingFiles: current.incomingFiles.filter((file) => file.id !== transfer.id),
@@ -543,6 +591,11 @@ export function useLiveRoom({ roomID, participantToken, files, initialReceivedFi
               }))
               incoming = null
               channel.send(JSON.stringify({ type: 'file_complete', transfer_id: transfer.id }))
+              if (transfer.size <= MAX_IN_MEMORY_DIRECT_BYTES) {
+                void saveReceivedRoomFile(roomID, receivedFile).catch(() => {
+                  // Best-effort local persistence; do not block live delivery or ACK.
+                })
+              }
               return
             }
             if (message.type === 'file_complete' || message.type === 'file_error') {
@@ -565,28 +618,34 @@ export function useLiveRoom({ roomID, participantToken, files, initialReceivedFi
             }
             throw new Error('Unknown file transfer message.')
           }
-          if (!incoming || !incoming.expectingBinary) throw new Error('Unexpected binary file chunk.')
+          if (!incoming) throw new Error('Unexpected binary file chunk.')
           const chunk = event.data instanceof Blob ? await event.data.arrayBuffer() : event.data
           if (
             !(chunk instanceof ArrayBuffer) ||
-            chunk.byteLength > CHUNK_BYTES ||
+            chunk.byteLength > MAX_INCOMING_CHUNK_BYTES ||
             incoming.received + chunk.byteLength > incoming.size
           ) {
             throw new Error('Incoming file chunk exceeds its declared size.')
           }
-          incoming.chunks.push(chunk)
+          if (incoming.opfsWriter) {
+            await incoming.opfsWriter.write(chunk)
+          } else if (!incoming.discard) {
+            incoming.chunks.push(chunk)
+          }
           incoming.received += chunk.byteLength
-          incoming.expectingBinary = false
           const now = Date.now()
           if (!incoming.discard && now - lastIncomingProgressAt >= 100) {
             lastIncomingProgressAt = now
             updateIncomingProgress(setState, incoming.id, { receivedBytes: incoming.received })
           }
         }).catch((error: unknown) => {
-          if (incoming && !incoming.discard) {
-            receivedBytesRef.current -= incoming.size
-            receivedCountRef.current--
-            removeIncomingProgress(setState, incoming.id)
+          if (incoming) {
+            if (incoming.opfsWriter) void incoming.opfsWriter.abort()
+            if (!incoming.discard) {
+              receivedBytesRef.current -= incoming.size
+              receivedCountRef.current--
+              removeIncomingProgress(setState, incoming.id)
+            }
           }
           incoming = null
           setConnection('connected', error instanceof Error ? error.message : 'File transfer failed.')

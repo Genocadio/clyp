@@ -28,7 +28,13 @@ import { AddContentStep } from './add-content-step'
 import { ComposeForm, type ComposeDraft } from './compose-form'
 import { LiveRoomPanel, type ConvertToLinkOptions } from './live-room-panel'
 import { QuickSendPanel } from './quick-send-panel'
-import { MAX_DIRECT_BYTES, MAX_DIRECT_FILES, MAX_FILE_BYTES, SHARE_ID_PATTERN } from '@/lib/validation'
+import {
+  MAX_DIRECT_BYTES,
+  MAX_DIRECT_FILES,
+  MAX_DIRECT_FILE_BYTES,
+  MAX_IN_MEMORY_DIRECT_BYTES,
+  SHARE_ID_PATTERN,
+} from '@/lib/validation'
 
 type Step = 'compose' | 'content' | 'quick-send' | 'room'
 
@@ -472,14 +478,18 @@ export function CreateShareFlow() {
     setSessionWarning(null)
     try {
       const files = filesForDraft(next)
+      if (files.some((file) => file.size > MAX_DIRECT_FILE_BYTES)) {
+        throw new Error('Direct transfers support up to 10 GB per file.')
+      }
       if (files.length > MAX_DIRECT_FILES) throw new Error(`Direct rooms support up to ${MAX_DIRECT_FILES} files.`)
       if (files.reduce((total, file) => total + file.size, 0) > MAX_DIRECT_BYTES) {
-        throw new Error('Direct rooms support up to 250 MB in total.')
+        throw new Error('Direct rooms support up to 20 GB in total.')
       }
-      if (files.length > 0) {
+      const cacheableFiles = files.filter((file) => file.size <= MAX_IN_MEMORY_DIRECT_BYTES)
+      if (cacheableFiles.length > 0) {
         await purgeExpiredRoomFiles()
         clearRoomStorageError()
-        await saveOutgoingRoomFiles(reservation.roomID, files)
+        await saveOutgoingRoomFiles(reservation.roomID, cacheableFiles)
       }
       try {
         await api.activateRoom(reservation.roomID, reservation.participantToken, 'quick_send')
@@ -539,15 +549,18 @@ export function CreateShareFlow() {
     setSessionWarning(null)
     try {
       const files = filesForDraft(next)
-      if (files.some((file) => file.size > MAX_FILE_BYTES)) throw new Error('A file is over 50 MB.')
+      if (files.some((file) => file.size > MAX_DIRECT_FILE_BYTES)) {
+        throw new Error('Direct transfers support up to 10 GB per file.')
+      }
       if (files.length > MAX_DIRECT_FILES) throw new Error(`Direct rooms support up to ${MAX_DIRECT_FILES} files.`)
       if (files.reduce((total, file) => total + file.size, 0) > MAX_DIRECT_BYTES) {
-        throw new Error('Direct rooms support up to 250 MB in total.')
+        throw new Error('Direct rooms support up to 20 GB in total.')
       }
-      if (files.length > 0) {
+      const cacheableFiles = files.filter((file) => file.size <= MAX_IN_MEMORY_DIRECT_BYTES)
+      if (cacheableFiles.length > 0) {
         await purgeExpiredRoomFiles()
         clearRoomStorageError()
-        await saveOutgoingRoomFiles(reservation.roomID, files)
+        await saveOutgoingRoomFiles(reservation.roomID, cacheableFiles)
       }
       const isQuickSend = files.length > 0
       try {

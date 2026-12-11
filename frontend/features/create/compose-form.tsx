@@ -10,7 +10,16 @@ import { appPath } from '@/lib/config/runtime-config'
 import type { RoomJoinRequest } from '@/lib/api/types'
 import { useNearby, type NearbyDevice } from '@/lib/nearby/nearby-context'
 import { useSessionUi } from '@/lib/session/session-ui-context'
-import { LIFETIME_OPTIONS, MAX_FILE_BYTES, MAX_TEXT_BYTES, PIN_PATTERN, utf8ByteLength } from '@/lib/validation'
+import {
+  LIFETIME_OPTIONS,
+  MAX_DIRECT_BYTES,
+  MAX_DIRECT_FILE_BYTES,
+  MAX_FILE_BYTES,
+  MAX_SHARE_BYTES,
+  MAX_TEXT_BYTES,
+  PIN_PATTERN,
+  utf8ByteLength,
+} from '@/lib/validation'
 import { PairingStage } from './pairing-stage'
 
 export interface ComposeDraft {
@@ -40,10 +49,23 @@ const MODE_OPTIONS = [
 
 type FieldErrors = Partial<Record<'content' | 'files' | 'noteText' | 'pin', string>>
 
-function validateDraft(files: File[], noteText: string, pin: string): FieldErrors {
+function validateDraft(files: File[], noteText: string, pin: string, target: 'direct' | 'link' = 'direct'): FieldErrors {
   const errors: FieldErrors = {}
   if (files.length === 0 && noteText.trim().length === 0) errors.content = 'Add a file or note.'
-  if (files.some((file) => file.size > MAX_FILE_BYTES)) errors.files = 'A file is over 50 MB.'
+  const totalBytes = files.reduce((sum, file) => sum + file.size, 0)
+  if (target === 'link') {
+    if (files.some((file) => file.size > MAX_FILE_BYTES)) {
+      errors.files = 'Link uploads support up to 1 GB per file. Use Direct Send for larger files.'
+    } else if (totalBytes > MAX_SHARE_BYTES) {
+      errors.files = 'Link uploads support up to 2 GB in total. Use Direct Send for larger transfers.'
+    }
+  } else {
+    if (files.some((file) => file.size > MAX_DIRECT_FILE_BYTES)) {
+      errors.files = 'Direct transfers support up to 10 GB per file.'
+    } else if (totalBytes > MAX_DIRECT_BYTES) {
+      errors.files = 'Direct transfers support up to 20 GB in total.'
+    }
+  }
   if (utf8ByteLength(noteText) > MAX_TEXT_BYTES) errors.noteText = 'Note is too long.'
   if (pin && !PIN_PATTERN.test(pin)) errors.pin = '4 to 8 digits.'
   return errors
@@ -183,8 +205,8 @@ export function ComposeForm({
     }
   }
 
-  function getDraft(): ComposeDraft | null {
-    const nextErrors = validateDraft(files, noteText, '')
+  function getDraft(target: 'direct' | 'link' = 'direct'): ComposeDraft | null {
+    const nextErrors = validateDraft(files, noteText, '', target)
     setErrors(nextErrors)
     if (Object.keys(nextErrors).length > 0) return null
     return { files, noteTitle: NOTE_TITLE, noteText, lifetimeSeconds, pin: '' }
@@ -198,12 +220,12 @@ export function ComposeForm({
       suppressSubmitTimer.current = null
       return
     }
-    const draft = getDraft()
+    const draft = getDraft('direct')
     if (draft) onSubmit(draft)
   }
 
   function createLink() {
-    const draft = getDraft()
+    const draft = getDraft('link')
     if (draft && (draft.files.length > 0 || draft.noteText.trim().length > 0)) onCreateLink(draft)
   }
 

@@ -3,9 +3,12 @@ export const MANAGEMENT_KEY_PATTERN = /^clyp_[A-Za-z0-9_-]{43}$/
 export const ACCESS_CODE_PATTERN = /^\d{6}$/
 export const PIN_PATTERN = /^\d{4,8}$/
 
-export const MAX_FILE_BYTES = 50 * 1024 * 1024
-export const MAX_DIRECT_FILES = 20
-export const MAX_DIRECT_BYTES = 250 * 1024 * 1024
+export const MAX_FILE_BYTES = 1024 * 1024 * 1024 // 1 GiB per file for link uploads
+export const MAX_SHARE_BYTES = 2 * 1024 * 1024 * 1024 // 2 GiB total per link share
+export const MAX_DIRECT_FILE_BYTES = 10 * 1024 * 1024 * 1024 // 10 GiB per file over direct WebRTC
+export const MAX_DIRECT_FILES = 50
+export const MAX_DIRECT_BYTES = 20 * 1024 * 1024 * 1024 // 20 GiB total per live room
+export const MAX_IN_MEMORY_DIRECT_BYTES = 64 * 1024 * 1024 // Stream via OPFS above 64 MiB
 export const MAX_TEXT_BYTES = 100_000
 export const MAX_NAME_LENGTH = 255
 
