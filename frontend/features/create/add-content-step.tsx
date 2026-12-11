@@ -319,8 +319,9 @@ export function AddContentStep({
   const expiresAt = share.expires_at ?? share.upload_deadline
   const validExpiresAt = expiresAt && Number.isFinite(Date.parse(expiresAt)) ? expiresAt : undefined
 
-  const items = useSWR(['upload-session-items', shareId, managementKey] as const, ([, id, key]) =>
-    api.listItems(id, key),
+  const items = useSWR(
+    share.status === 'active' ? (['upload-session-items', shareId, managementKey] as const) : null,
+    ([, id, key]) => api.listItems(id, key),
   )
   const uploads = useSWR(['upload-session-uploads', shareId, managementKey] as const, ([, id, key]) =>
     api.listUploads(id, key),
@@ -697,7 +698,7 @@ export function AddContentStep({
         {noteState === 'failed' ? <ErrorAlert error={noteError} onRetry={saveNote} /> : null}
         {addError ? <ErrorAlert error={addError} /> : null}
         {items.error ? <ErrorAlert error={items.error} onRetry={() => void items.mutate()} /> : null}
-        {!items.error && !items.data ? <p role="status" className="text-sm text-muted-foreground">Loading saved files…</p> : null}
+        {share.status === 'active' && !items.error && !items.data ? <p role="status" className="text-sm text-muted-foreground">Loading saved files…</p> : null}
         {uploads.error ? <ErrorAlert error={uploads.error} onRetry={() => void uploads.mutate()} /> : null}
         {pendingUploads.length > 0 ? (
           <div className="rounded-2xl bg-surface p-4">
