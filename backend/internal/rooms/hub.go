@@ -133,14 +133,15 @@ type Hub struct {
 }
 
 type Message struct {
-	Type          string        `json:"type"`
-	To            string        `json:"to,omitempty"`
-	From          string        `json:"from,omitempty"`
-	ParticipantID string        `json:"participant_id,omitempty"`
-	Status        string        `json:"status,omitempty"`
-	SDP           string        `json:"sdp,omitempty"`
-	Candidate     *ICECandidate `json:"candidate,omitempty"`
-	Relay         *RelayMeta    `json:"relay,omitempty"`
+	Type          string             `json:"type"`
+	To            string             `json:"to,omitempty"`
+	From          string             `json:"from,omitempty"`
+	ParticipantID string             `json:"participant_id,omitempty"`
+	Status        string             `json:"status,omitempty"`
+	SDP           string             `json:"sdp,omitempty"`
+	Candidate     *ICECandidate      `json:"candidate,omitempty"`
+	Relay         *RelayMeta         `json:"relay,omitempty"`
+	Telemetry     *TransferTelemetry `json:"telemetry,omitempty"`
 }
 
 type ICECandidate struct {

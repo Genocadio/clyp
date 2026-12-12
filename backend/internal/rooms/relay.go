@@ -3,6 +3,8 @@ package rooms
 import (
 	"errors"
 	"io"
+	"log/slog"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -26,6 +28,92 @@ type RelayMeta struct {
 	SHA256      string `json:"sha256,omitempty"`
 	Offset      int64  `json:"offset,omitempty"`
 	Status      string `json:"status,omitempty"`
+}
+
+type TransferTelemetry struct {
+	Event        string `json:"event"`
+	Mode         string `json:"mode"`
+	TransferID   string `json:"transfer_id,omitempty"`
+	PeerID       string `json:"peer_id,omitempty"`
+	Size         int64  `json:"size,omitempty"`
+	Bytes        int64  `json:"bytes,omitempty"`
+	ResumeOffset int64  `json:"resume_offset,omitempty"`
+	DurationMs   int64  `json:"duration_ms,omitempty"`
+	Reason       string `json:"reason,omitempty"`
+}
+
+func mbPerSec(bytes int64, durationMs int64) float64 {
+	if bytes <= 0 || durationMs <= 0 {
+		return 0
+	}
+	mb := float64(bytes) / (1024 * 1024)
+	secs := float64(durationMs) / 1000
+	return math.Round((mb/secs)*100) / 100
+}
+
+func sanitizeLogField(raw string, maxLen int) string {
+	cleaned := make([]rune, 0, min(len(raw), maxLen))
+	for _, r := range raw {
+		if r < 32 || r == 127 {
+			continue
+		}
+		cleaned = append(cleaned, r)
+		if len(cleaned) >= maxLen {
+			break
+		}
+	}
+	return strings.TrimSpace(string(cleaned))
+}
+
+func (h *Hub) logTransferTelemetry(p *peer, t *TransferTelemetry) {
+	if p == nil || t == nil {
+		return
+	}
+	event := sanitizeLogField(t.Event, 32)
+	mode := sanitizeLogField(t.Mode, 32)
+	if event == "" || mode == "" {
+		return
+	}
+	attrs := []any{
+		"source", "client",
+		"event", event,
+		"mode", mode,
+		"room_id", p.roomID,
+		"participant_id", p.participantID,
+	}
+	if t.PeerID != "" {
+		attrs = append(attrs, "peer_id", sanitizeLogField(t.PeerID, 64))
+	}
+	if t.TransferID != "" {
+		attrs = append(attrs, "transfer_id", sanitizeLogField(t.TransferID, 128))
+	}
+	if t.Size > 0 {
+		attrs = append(attrs, "size", t.Size)
+	}
+	if t.Bytes > 0 {
+		attrs = append(attrs, "bytes", t.Bytes)
+	}
+	if t.ResumeOffset > 0 {
+		attrs = append(attrs, "resume_offset", t.ResumeOffset)
+	}
+	if t.DurationMs > 0 {
+		attrs = append(attrs, "duration_ms", t.DurationMs)
+		if speed := mbPerSec(t.Bytes, t.DurationMs); speed > 0 {
+			attrs = append(attrs, "mb_per_sec", speed)
+		}
+	}
+	if t.Reason != "" {
+		attrs = append(attrs, "reason", sanitizeLogField(t.Reason, 160))
+	}
+
+	switch event {
+	case "failed":
+		slog.Error("transfer_event", attrs...)
+	case "fallback", "paused":
+		slog.Warn("transfer_event", attrs...)
+	default:
+		slog.Info("transfer_event", attrs...)
+	}
 }
 
 type relayStream struct {
@@ -205,16 +293,58 @@ func (h *Hub) ServeRelayUpload(w http.ResponseWriter, r *http.Request, roomID, t
 	case <-r.Context().Done():
 		joinTimer.Stop()
 		stream.abort(r.Context().Err())
+		slog.Warn("transfer_event",
+			"source", "server",
+			"event", "relay_canceled",
+			"mode", "http_relay",
+			"room_id", roomID,
+			"transfer_id", transferID,
+			"from", sender.id,
+			"to", target.id,
+			"reason", "sender_disconnected_before_receiver",
+		)
 		return
 	case <-stream.done:
 		joinTimer.Stop()
+		slog.Warn("transfer_event",
+			"source", "server",
+			"event", "relay_closed",
+			"mode", "http_relay",
+			"room_id", roomID,
+			"transfer_id", transferID,
+			"from", sender.id,
+			"to", target.id,
+			"reason", "room_closed",
+		)
 		http.Error(w, "relay closed", http.StatusGone)
 		return
 	case <-joinTimer.C:
 		stream.abort(errors.New("receiver did not connect in time"))
+		slog.Warn("transfer_event",
+			"source", "server",
+			"event", "relay_timeout",
+			"mode", "http_relay",
+			"room_id", roomID,
+			"transfer_id", transferID,
+			"from", sender.id,
+			"to", target.id,
+			"reason", "receiver_timeout",
+		)
 		http.Error(w, "receiver timeout", http.StatusGatewayTimeout)
 		return
 	}
+
+	startedAt := time.Now()
+	slog.Info("transfer_event",
+		"source", "server",
+		"event", "relay_started",
+		"mode", "http_relay",
+		"room_id", roomID,
+		"transfer_id", transferID,
+		"from", sender.id,
+		"to", target.id,
+		"size", declaredSize,
+	)
 
 	// Cancel the pipe if the upload context drops.
 	ctxDone := make(chan struct{})
@@ -230,9 +360,24 @@ func (h *Hub) ServeRelayUpload(w http.ResponseWriter, r *http.Request, roomID, t
 	buf := make([]byte, relayCopyBufBytes)
 	written, copyErr := io.CopyBuffer(stream.pw, limitedBody, buf)
 	close(ctxDone)
+	durationMs := time.Since(startedAt).Milliseconds()
 
 	if copyErr != nil {
 		stream.abort(copyErr)
+		slog.Warn("transfer_event",
+			"source", "server",
+			"event", "relay_interrupted",
+			"mode", "http_relay",
+			"room_id", roomID,
+			"transfer_id", transferID,
+			"from", sender.id,
+			"to", target.id,
+			"size", declaredSize,
+			"bytes", written,
+			"duration_ms", durationMs,
+			"mb_per_sec", mbPerSec(written, durationMs),
+			"reason", copyErr.Error(),
+		)
 		if r.Context().Err() == nil {
 			http.Error(w, "relay stream interrupted", http.StatusBadGateway)
 		}
@@ -240,11 +385,34 @@ func (h *Hub) ServeRelayUpload(w http.ResponseWriter, r *http.Request, roomID, t
 	}
 	if written > maxRelayFileBytes {
 		stream.abort(errors.New("relay exceeded size limit"))
+		slog.Error("transfer_event",
+			"source", "server",
+			"event", "relay_failed",
+			"mode", "http_relay",
+			"room_id", roomID,
+			"transfer_id", transferID,
+			"from", sender.id,
+			"to", target.id,
+			"bytes", written,
+			"reason", "size_limit_exceeded",
+		)
 		http.Error(w, "file exceeds relay size limit", http.StatusRequestEntityTooLarge)
 		return
 	}
 
 	stream.finish()
+	slog.Info("transfer_event",
+		"source", "server",
+		"event", "relay_completed",
+		"mode", "http_relay",
+		"room_id", roomID,
+		"transfer_id", transferID,
+		"from", sender.id,
+		"to", target.id,
+		"bytes", written,
+		"duration_ms", durationMs,
+		"mb_per_sec", mbPerSec(written, durationMs),
+	)
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusNoContent)
 }

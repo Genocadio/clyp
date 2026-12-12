@@ -127,6 +127,10 @@ func (h *Hub) ServeSignal(w http.ResponseWriter, r *http.Request, roomID string)
 			closeWithReason(conn, websocket.ClosePolicyViolation, "invalid signaling message")
 			return
 		}
+		if message.Type == "transfer_telemetry" {
+			h.logTransferTelemetry(joined, message.Telemetry)
+			continue
+		}
 		if err := h.forward(joined, message); err != nil {
 			closeWithReason(conn, websocket.ClosePolicyViolation, "signaling message rejected")
 			return
