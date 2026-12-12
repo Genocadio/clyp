@@ -291,6 +291,8 @@ func run() error {
 		RoomTicket:              roomHandlers.Ticket,
 		RoomICEServers:          roomHandlers.ICECredentials,
 		SignalRoom:              roomHandlers.Signal,
+		RelayRoomUpload:         roomHandlers.RelayUpload,
+		RelayRoomDownload:       roomHandlers.RelayDownload,
 		NearbyWS:                nearbyHub.ServeWS,
 	})
 

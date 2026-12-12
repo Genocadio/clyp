@@ -227,6 +227,18 @@ export function createApiClient(apiBasePath: string, transport: Transport) {
       url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:'
       return url.toString()
     },
+    roomRelayUrl: (roomId: string, transferId: string, params?: { to?: string; size?: number }) => {
+      const baseURL = process.env.NODE_ENV === 'development'
+        ? process.env.NEXT_PUBLIC_CLYP_DEV_API_ORIGIN ?? window.location.href
+        : window.location.href
+      const url = new URL(
+        `${apiBasePath}/v1/rooms/${encodeURIComponent(roomId)}/relay/${encodeURIComponent(transferId)}`,
+        baseURL,
+      )
+      if (params?.to) url.searchParams.set('to', params.to)
+      if (typeof params?.size === 'number' && params.size >= 0) url.searchParams.set('size', String(params.size))
+      return url.toString()
+    },
     nearbyWsUrl: (preferredName?: string) => {
       const baseURL = process.env.NODE_ENV === 'development'
         ? process.env.NEXT_PUBLIC_CLYP_DEV_API_ORIGIN ?? window.location.href

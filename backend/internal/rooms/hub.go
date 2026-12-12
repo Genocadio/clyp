@@ -124,6 +124,8 @@ type Hub struct {
 	now            func() time.Time
 	rooms          map[string]*roomState
 	codes          map[[32]byte]string
+	relays         map[string]*relayStream
+	relayWaiters   map[string]chan struct{}
 	roomLifetime   time.Duration
 	reserveLife    time.Duration
 	ticketLifetime time.Duration
@@ -138,6 +140,7 @@ type Message struct {
 	Status        string        `json:"status,omitempty"`
 	SDP           string        `json:"sdp,omitempty"`
 	Candidate     *ICECandidate `json:"candidate,omitempty"`
+	Relay         *RelayMeta    `json:"relay,omitempty"`
 }
 
 type ICECandidate struct {
@@ -169,6 +172,8 @@ func NewHub(now func() time.Time, options ...Option) *Hub {
 		now:            now,
 		rooms:          make(map[string]*roomState),
 		codes:          make(map[[32]byte]string),
+		relays:         make(map[string]*relayStream),
+		relayWaiters:   make(map[string]chan struct{}),
 		roomLifetime:   defaultRoomLifetime,
 		reserveLife:    defaultReserveLife,
 		ticketLifetime: defaultTicketLife,
@@ -1059,11 +1064,18 @@ func (h *Hub) forward(peer *peer, message Message) error {
 	}
 	switch message.Type {
 	case "offer", "answer":
-		if message.SDP == "" || len(message.SDP) > 12<<10 || message.Candidate != nil {
+		if message.SDP == "" || len(message.SDP) > 12<<10 || message.Candidate != nil || message.Relay != nil {
 			return ErrInvalidSignal
 		}
 	case "candidate":
-		if message.SDP != "" || message.Candidate == nil || len(message.Candidate.Candidate) > 2048 {
+		if message.SDP != "" || message.Candidate == nil || len(message.Candidate.Candidate) > 2048 || message.Relay != nil {
+			return ErrInvalidSignal
+		}
+	case "relay_offer", "relay_ack":
+		if message.SDP != "" || message.Candidate != nil || message.Relay == nil ||
+			!validTransferID(message.Relay.TransferID) || len(message.Relay.Name) > 255 ||
+			len(message.Relay.ContentType) > 128 || len(message.Relay.SHA256) > 128 ||
+			message.Relay.Size < 0 || message.Relay.Size > maxRelayFileBytes || message.Relay.Offset < 0 {
 			return ErrInvalidSignal
 		}
 	default:
@@ -1150,6 +1162,7 @@ func (h *Hub) pruneLocked(now time.Time) {
 }
 
 func (h *Hub) deleteRoomLocked(id string, state *roomState) {
+	h.closeRoomRelaysLocked(id)
 	for _, member := range state.participants {
 		member.close()
 	}

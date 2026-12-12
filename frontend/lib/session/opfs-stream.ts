@@ -3,6 +3,8 @@ const WRITE_BATCH_BYTES = 1024 * 1024 // 1 MiB write coalescing buffer
 
 export interface OpfsTransferWriter {
   write: (chunk: ArrayBuffer) => Promise<void>
+  /** Flushes pending bytes and closes the handle while keeping the partial file on disk for resume. */
+  pause: () => Promise<number>
   finish: () => Promise<File>
   abort: () => Promise<void>
 }
@@ -21,26 +23,22 @@ async function getTransfersDir(): Promise<FileSystemDirectoryHandle> {
   return root.getDirectoryHandle(OPFS_DIR_NAME, { create: true })
 }
 
-function safeOpfsFilename(transferId: string): string {
-  return `${transferId.replace(/[^a-zA-Z0-9_-]/g, '_')}.bin`
+function safeOpfsFilename(transferKey: string): string {
+  return `${transferKey.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120)}.bin`
 }
 
-/**
- * Opens an OPFS-backed streaming writer that coalesces incoming WebRTC chunks
- * into ~1 MiB writes so multi-GB transfers use minimal RAM and disk I/O.
- */
-export async function openOpfsTransferWriter(
-  transferId: string,
+async function createWriterFromHandle(
+  dir: FileSystemDirectoryHandle,
+  filename: string,
+  handle: FileSystemFileHandle,
+  writable: FileSystemWritableFileStream,
+  initialBytes: number,
   originalName: string,
   contentType: string,
 ): Promise<OpfsTransferWriter> {
-  const dir = await getTransfersDir()
-  const filename = safeOpfsFilename(transferId)
-  const handle = await dir.getFileHandle(filename, { create: true })
-  const writable = await handle.createWritable()
-
   let pending: Uint8Array[] = []
   let pendingBytes = 0
+  let writtenBytes = initialBytes
   let closed = false
 
   async function flush() {
@@ -56,6 +54,7 @@ export async function openOpfsTransferWriter(
       }
       await writable.write(merged)
     }
+    writtenBytes += pendingBytes
     pending = []
     pendingBytes = 0
   }
@@ -69,13 +68,30 @@ export async function openOpfsTransferWriter(
         await flush()
       }
     },
+    async pause() {
+      if (closed) return writtenBytes
+      try {
+        await flush()
+        await writable.close()
+      } catch {
+        // Ignore close errors if browser already interrupted the stream.
+      } finally {
+        closed = true
+      }
+      try {
+        const partial = await handle.getFile()
+        writtenBytes = partial.size
+      } catch {
+        // Keep tracked writtenBytes if getFile fails.
+      }
+      return writtenBytes
+    },
     async finish() {
       if (closed) throw new Error('Transfer writer is already closed.')
       await flush()
       await writable.close()
       closed = true
       const rawFile = await handle.getFile()
-      // Return a disk-backed File view with the original name and content type.
       return new File([rawFile], originalName, {
         type: contentType || 'application/octet-stream',
         lastModified: Date.now(),
@@ -101,11 +117,65 @@ export async function openOpfsTransferWriter(
   }
 }
 
-export async function removeOpfsTransfer(transferId: string): Promise<void> {
+/**
+ * Opens a fresh OPFS-backed streaming writer that coalesces incoming chunks
+ * into ~1 MiB writes so multi-GB transfers use minimal RAM and disk I/O.
+ */
+export async function openOpfsTransferWriter(
+  transferKey: string,
+  originalName: string,
+  contentType: string,
+): Promise<OpfsTransferWriter> {
+  const dir = await getTransfersDir()
+  const filename = safeOpfsFilename(transferKey)
+  const handle = await dir.getFileHandle(filename, { create: true })
+  const writable = await handle.createWritable()
+  return createWriterFromHandle(dir, filename, handle, writable, 0, originalName, contentType)
+}
+
+/**
+ * Reopens a previously paused OPFS transfer file at `expectedOffset` so an
+ * interrupted transfer can resume without re-downloading already-received bytes.
+ */
+export async function resumeOpfsTransferWriter(
+  transferKey: string,
+  originalName: string,
+  contentType: string,
+  expectedOffset: number,
+): Promise<{ writer: OpfsTransferWriter; offset: number } | null> {
+  if (!isOpfsWritableSupported() || expectedOffset <= 0) return null
+  try {
+    const dir = await getTransfersDir()
+    const filename = safeOpfsFilename(transferKey)
+    const handle = await dir.getFileHandle(filename, { create: false })
+    const existing = await handle.getFile()
+    if (existing.size === 0) return null
+    const resumeOffset = Math.min(existing.size, expectedOffset)
+    const writable = await handle.createWritable({ keepExistingData: true })
+    if (resumeOffset < existing.size) {
+      await writable.truncate(resumeOffset)
+    }
+    await writable.seek(resumeOffset)
+    const writer = await createWriterFromHandle(
+      dir,
+      filename,
+      handle,
+      writable,
+      resumeOffset,
+      originalName,
+      contentType,
+    )
+    return { writer, offset: resumeOffset }
+  } catch {
+    return null
+  }
+}
+
+export async function removeOpfsTransfer(transferKey: string): Promise<void> {
   if (!isOpfsWritableSupported()) return
   try {
     const dir = await getTransfersDir()
-    await dir.removeEntry(safeOpfsFilename(transferId))
+    await dir.removeEntry(safeOpfsFilename(transferKey))
   } catch {
     // Ignore cleanup errors.
   }

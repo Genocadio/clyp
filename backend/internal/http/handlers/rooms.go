@@ -38,6 +38,8 @@ type roomHub interface {
 	GetRoom(string, string) (rooms.Room, error)
 	IssueTicket(string, string) (rooms.Ticket, error)
 	ServeSignal(http.ResponseWriter, *http.Request, string)
+	ServeRelayUpload(http.ResponseWriter, *http.Request, string, string, string)
+	ServeRelayDownload(http.ResponseWriter, *http.Request, string, string, string)
 }
 
 type roomLinkCodeIssuer interface {
@@ -394,6 +396,14 @@ func (h *RoomHandlers) ICECredentials(w http.ResponseWriter, r *http.Request) {
 
 func (h *RoomHandlers) Signal(w http.ResponseWriter, r *http.Request) {
 	h.hub.ServeSignal(w, r, chi.URLParam(r, "roomID"))
+}
+
+func (h *RoomHandlers) RelayUpload(w http.ResponseWriter, r *http.Request) {
+	h.hub.ServeRelayUpload(w, r, chi.URLParam(r, "roomID"), chi.URLParam(r, "transferID"), bearerToken(r))
+}
+
+func (h *RoomHandlers) RelayDownload(w http.ResponseWriter, r *http.Request) {
+	h.hub.ServeRelayDownload(w, r, chi.URLParam(r, "roomID"), chi.URLParam(r, "transferID"), bearerToken(r))
 }
 
 func bearerToken(r *http.Request) string {

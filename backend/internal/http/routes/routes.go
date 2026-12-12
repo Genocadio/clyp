@@ -117,6 +117,8 @@ type Deps struct {
 	RoomTicket              http.HandlerFunc
 	RoomICEServers          http.HandlerFunc
 	SignalRoom              http.HandlerFunc
+	RelayRoomUpload         http.HandlerFunc
+	RelayRoomDownload       http.HandlerFunc
 	NearbyWS                http.HandlerFunc
 }
 
@@ -366,6 +368,12 @@ func New(d Deps) http.Handler {
 		}
 		if d.SignalRoom != nil {
 			r.Get("/rooms/{roomID}/signal", d.SignalRoom)
+		}
+		if d.RelayRoomUpload != nil {
+			r.Put("/rooms/{roomID}/relay/{transferID}", d.RelayRoomUpload)
+		}
+		if d.RelayRoomDownload != nil {
+			r.Get("/rooms/{roomID}/relay/{transferID}", d.RelayRoomDownload)
 		}
 		if d.NearbyWS != nil {
 			r.Get("/nearby/ws", d.NearbyWS)
