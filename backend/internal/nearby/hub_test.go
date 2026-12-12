@@ -41,11 +41,14 @@ func TestGroupForRequestDistinguishesLANSubnetAndPublicIP(t *testing.T) {
 
 func TestNearbyPresenceBusyStatusAndInviteFlow(t *testing.T) {
 	hub := NewHub(false)
-	devA, err := hub.register("lan:192.168.0.0/24", "lan", "desktop", "Chrome")
+	devA, err := hub.register("lan:192.168.0.0/24", "lan", "desktop", "Chrome", "Mint Robin")
 	if err != nil {
 		t.Fatalf("register(A) error = %v", err)
 	}
-	devB, err := hub.register("lan:192.168.0.0/24", "lan", "phone", "Firefox")
+	if devA.info.Name != "Mint Robin" {
+		t.Fatalf("devA.info.Name = %q, want Mint Robin", devA.info.Name)
+	}
+	devB, err := hub.register("lan:192.168.0.0/24", "lan", "phone", "Firefox", "")
 	if err != nil {
 		t.Fatalf("register(B) error = %v", err)
 	}

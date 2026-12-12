@@ -882,7 +882,22 @@ export function CreateShareFlow() {
   }
 
   function updateShare(share: Share) {
-    setActive((current) => (current ? { ...current, share } : current))
+    setActive((current) => {
+      if (!current) return current
+      const next = { ...current, share }
+      persistShareSession(
+        {
+          shareId: next.shareId,
+          managementKey: next.managementKey,
+          managementExpiresAt: next.managementExpiresAt,
+          recoveryHash: next.recoveryHash,
+          recoveryGenerated: next.recoveryGenerated,
+          sourceRoomID: next.sourceRoomID,
+        },
+        share.expires_at ?? share.upload_deadline ?? undefined,
+      )
+      return next
+    })
     if (share.status === 'active' && active && !codeIssue && !codeIssuing) {
       void issueShareCode(active.managementKey, linkReservation)
     }

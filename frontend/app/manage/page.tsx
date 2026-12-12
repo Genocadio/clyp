@@ -7,6 +7,8 @@ import { Alert } from '@/components/ui/alert'
 import { KeyEntryForm } from '@/features/manage/key-entry-form'
 import { ManageDashboard } from '@/features/manage/manage-dashboard'
 import { useManagementKeys } from '@/lib/auth/management-key-context'
+import { loadPersistedSession } from '@/lib/session/session-persistence'
+import { ACTIVE_SHARE_SESSION_KEY } from '@/lib/session/session-ui-context'
 import { SHARE_ID_PATTERN } from '@/lib/validation'
 import { BootSkeleton } from '@/components/ui/skeleton'
 
@@ -15,7 +17,32 @@ export default function ManagePage() {
   const pathname = usePathname()
   const [routePath, setRoutePath] = useState<string | null>(null)
   const { getKey, rememberKey, forgetKey } = useManagementKeys()
-  useEffect(() => setRoutePath(pathname), [pathname])
+  useEffect(() => {
+    setRoutePath(pathname)
+    const persisted = loadPersistedSession<{
+      shareId?: string
+      managementKey?: string
+      managementExpiresAt?: string
+      recoveryHash?: string
+    }>(ACTIVE_SHARE_SESSION_KEY)
+    if (!persisted?.shareId || !persisted.managementKey || !SHARE_ID_PATTERN.test(persisted.shareId)) return
+    const segments = pathname.split('/').filter(Boolean)
+    const targetShareId = segments.length === 2 && segments[0] === 'manage' ? segments[1] : ''
+    if (!targetShareId) {
+      rememberKey(persisted.shareId, persisted.managementKey, {
+        managementExpiresAt: persisted.managementExpiresAt ?? '',
+        recoveryHash: persisted.recoveryHash ?? '',
+      })
+      router.replace('/')
+      return
+    }
+    if (decodeURIComponent(targetShareId) === persisted.shareId && !getKey(persisted.shareId)) {
+      rememberKey(persisted.shareId, persisted.managementKey, {
+        managementExpiresAt: persisted.managementExpiresAt ?? '',
+        recoveryHash: persisted.recoveryHash ?? '',
+      })
+    }
+  }, [getKey, pathname, rememberKey, router])
   if (routePath === null) return <BootSkeleton />
 
   const segments = routePath.split('/').filter(Boolean)

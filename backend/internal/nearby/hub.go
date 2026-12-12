@@ -163,7 +163,8 @@ func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request) {
 
 	groupKey, scope := groupForRequest(r, h.trustProxy)
 	deviceType, browser := parseUserAgent(r.UserAgent())
-	c, err := h.register(groupKey, scope, deviceType, browser)
+	preferredName := sanitizeDeviceName(r.URL.Query().Get("name"))
+	c, err := h.register(groupKey, scope, deviceType, browser, preferredName)
 	if err != nil {
 		_ = conn.WriteControl(
 			websocket.CloseMessage,
@@ -240,12 +241,15 @@ func writePump(ctx context.Context, conn *websocket.Conn, c *client) {
 	}
 }
 
-func (h *Hub) register(groupKey, scope, deviceType, browser string) (*client, error) {
+func (h *Hub) register(groupKey, scope, deviceType, browser, preferredName string) (*client, error) {
 	devID, err := id.New("dev")
 	if err != nil {
 		return nil, err
 	}
-	name := randomDeviceName()
+	name := preferredName
+	if name == "" {
+		name = randomDeviceName()
+	}
 
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -491,6 +495,33 @@ func parseUserAgent(ua string) (deviceType, browser string) {
 		browser = "Browser"
 	}
 	return deviceType, browser
+}
+
+func sanitizeDeviceName(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	var b strings.Builder
+	lastSpace := false
+	count := 0
+	for _, r := range trimmed {
+		if r == ' ' || r == '\t' {
+			if !lastSpace && count > 0 {
+				b.WriteRune(' ')
+				lastSpace = true
+				count++
+			}
+		} else if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
+			b.WriteRune(r)
+			lastSpace = false
+			count++
+		}
+		if count >= 32 {
+			break
+		}
+	}
+	return strings.TrimSpace(b.String())
 }
 
 func randomDeviceName() string {

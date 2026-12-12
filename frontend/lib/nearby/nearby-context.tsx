@@ -56,6 +56,25 @@ interface NearbyContextValue {
 const NearbyContext = createContext<NearbyContextValue | null>(null)
 
 const RECONNECT_MS = 2500
+const DEVICE_NAME_STORAGE_KEY = 'clyp.nearby-device-name.v1'
+
+function readStoredDeviceName(): string {
+  if (typeof window === 'undefined') return ''
+  try {
+    return (window.localStorage.getItem(DEVICE_NAME_STORAGE_KEY) ?? '').trim().slice(0, 32)
+  } catch {
+    return ''
+  }
+}
+
+function writeStoredDeviceName(name: string) {
+  if (typeof window === 'undefined' || !name.trim()) return
+  try {
+    window.localStorage.setItem(DEVICE_NAME_STORAGE_KEY, name.trim().slice(0, 32))
+  } catch {
+    // Ignore storage errors.
+  }
+}
 
 export function NearbyProvider({ children }: { children: ReactNode }) {
   const { api } = useApi()
@@ -111,7 +130,8 @@ export function NearbyProvider({ children }: { children: ReactNode }) {
       if (!active) return
       let nextSocket: WebSocket
       try {
-        nextSocket = new WebSocket(api.nearbyWsUrl())
+        const storedName = readStoredDeviceName()
+        nextSocket = new WebSocket(api.nearbyWsUrl(storedName || undefined))
       } catch {
         reconnectTimer = window.setTimeout(connect, RECONNECT_MS)
         return
@@ -130,6 +150,7 @@ export function NearbyProvider({ children }: { children: ReactNode }) {
         try {
           const msg = JSON.parse(String(event.data)) as NearbyServerMessage
           if (msg.type === 'welcome') {
+            if (msg.self?.name) writeStoredDeviceName(msg.self.name)
             setSelf(msg.self ?? null)
             setPeers(msg.peers ?? [])
           } else if (msg.type === 'peers') {
