@@ -737,33 +737,19 @@ func (h *Hub) RequestRejoin(roomID, participantToken string) (JoinRequest, strin
 		return JoinRequest{}, "", ErrNotFound
 	}
 	member := h.findParticipantLocked(state, participantToken)
-	if member == nil || !member.hasJoined || member.connected {
+	if member == nil || !member.approved || !member.hasJoined || member.connected {
 		return JoinRequest{}, "", ErrUnauthenticated
 	}
-	if connectedCountLocked(state) == 0 {
-		member.rejoinApproved = true
-		request, statusToken, _, err := h.newJoinLocked(state, now, member, "")
-		if err != nil {
-			return JoinRequest{}, "", err
-		}
-		record := state.requests[request.ID]
-		record.request.Status = "approved"
-		state.requests[request.ID] = record
-		return record.request, statusToken, nil
-	}
-	for _, pending := range state.requests {
-		if pending.participantID == member.id && pending.request.Status == "pending" && now.Before(pending.request.ExpiresAt) {
-			statusToken, statusHash, err := capabilities.GenerateToken()
-			if err != nil {
-				return JoinRequest{}, "", err
-			}
-			pending.statusHash = statusHash
-			state.requests[pending.request.ID] = pending
-			return pending.request, statusToken, nil
-		}
-	}
+	// Returning members who were already approved in this room rejoin without re-approval.
+	member.rejoinApproved = true
 	request, statusToken, _, err := h.newJoinLocked(state, now, member, "")
-	return request, statusToken, err
+	if err != nil {
+		return JoinRequest{}, "", err
+	}
+	record := state.requests[request.ID]
+	record.request.Status = "approved"
+	state.requests[request.ID] = record
+	return record.request, statusToken, nil
 }
 
 func (h *Hub) newJoinLocked(state *roomState, now time.Time, existing *participant, requesterName string) (JoinRequest, string, string, error) {
@@ -1011,13 +997,6 @@ func (h *Hub) IssueTicket(roomID, participantToken string) (Ticket, error) {
 	if member.connected {
 		return Ticket{}, ErrAlreadyConnected
 	}
-	if member.hasJoined && !member.rejoinApproved {
-		if connectedCountLocked(state) == 0 {
-			member.rejoinApproved = true
-		} else {
-			return Ticket{}, ErrJoinPending
-		}
-	}
 	ticketCount := 0
 	for _, ticket := range state.tickets {
 		if ticket.participantID == member.id && now.Before(ticket.expiresAt) {
@@ -1057,13 +1036,10 @@ func (h *Hub) join(roomID, token string) (*peer, error) {
 	if member == nil || !member.approved || member.connected {
 		return nil, ErrUnauthenticated
 	}
-	if member.hasJoined && !member.rejoinApproved {
-		return nil, ErrJoinPending
-	}
 	delete(state.tickets, hash)
 	member.connected = true
 	member.hasJoined = true
-	member.rejoinApproved = false
+	member.rejoinApproved = true
 	p := &peer{roomID: roomID, participantID: member.id, participant: member}
 	member.enqueue(Message{Type: "peer_status", Status: "joined", ParticipantID: member.id})
 	for _, other := range state.participants {
@@ -1134,12 +1110,8 @@ func (h *Hub) detach(peer *peer) {
 		return
 	}
 	member.connected = false
-	if member.upgradeReconnect {
-		member.rejoinApproved = true
-		member.upgradeReconnect = false
-	} else {
-		member.rejoinApproved = false
-	}
+	member.rejoinApproved = true
+	member.upgradeReconnect = false
 	member.close()
 	member.closeOnce = sync.Once{}
 	member.outbound = make(chan Message, outboundBuffer)

@@ -252,25 +252,30 @@ func TestRejoinRequiresApprovalFromAnActiveParticipant(t *testing.T) {
 		<-host.participant.outbound
 	}
 	hub.detach(joining)
-	if _, err := hub.IssueTicket(created.Room.ID, participantToken); !errors.Is(err, ErrJoinPending) {
-		t.Fatalf("IssueTicket(rejoin without approval) error = %v, want ErrJoinPending", err)
-	}
-	rejoin, statusToken, err := hub.RequestRejoin(created.Room.ID, participantToken)
+	// Returning approved members can rejoin immediately without re-approval.
+	rejoinTicket, err := hub.IssueTicket(created.Room.ID, participantToken)
 	if err != nil {
-		t.Fatalf("RequestRejoin() error = %v", err)
+		t.Fatalf("IssueTicket(returning member) error = %v", err)
 	}
-	if _, err := hub.DecideJoin(created.Room.ID, rejoin.ID, created.ParticipantToken, true); err != nil {
-		t.Fatalf("DecideJoin(rejoin) error = %v", err)
+	rejoined, err := hub.join(created.Room.ID, rejoinTicket.Token)
+	if err != nil {
+		t.Fatalf("join(returning member) error = %v", err)
+	}
+	// RequestRejoin also auto-approves a disconnected approved member.
+	hub.detach(rejoined)
+	rejoin, statusToken, err := hub.RequestRejoin(created.Room.ID, participantToken)
+	if err != nil || rejoin.Status != "approved" {
+		t.Fatalf("RequestRejoin() = %#v, %v; want approved", rejoin, err)
 	}
 	status, err := hub.GetJoinStatus(rejoin.ID, statusToken)
 	if err != nil || status.Status != "approved" {
 		t.Fatalf("GetJoinStatus(rejoin) = %#v, %v", status, err)
 	}
-	rejoinTicket, err := hub.IssueTicket(created.Room.ID, participantToken)
+	rejoinTicket2, err := hub.IssueTicket(created.Room.ID, participantToken)
 	if err != nil {
 		t.Fatalf("IssueTicket(approved rejoin) error = %v", err)
 	}
-	if _, err := hub.join(created.Room.ID, rejoinTicket.Token); err != nil {
+	if _, err := hub.join(created.Room.ID, rejoinTicket2.Token); err != nil {
 		t.Fatalf("join(approved rejoin) error = %v", err)
 	}
 }
@@ -904,19 +909,16 @@ func TestBothParticipantsRefreshingBreaksDeadlockAndReconnects(t *testing.T) {
 		t.Fatalf("join(returning host) error = %v", err)
 	}
 
-	// Second returning participant now requests rejoin and is approved by the connected host.
+	// Second returning participant also rejoins immediately without re-approval.
 	rejoinReq, _, err := hub.RequestRejoin(created.Room.ID, guestToken)
-	if err != nil || rejoinReq.Status != "pending" {
-		t.Fatalf("RequestRejoin(second returning guest) = %#v, %v; want pending", rejoinReq, err)
-	}
-	if _, err := hub.DecideJoin(created.Room.ID, rejoinReq.ID, created.ParticipantToken, true); err != nil {
-		t.Fatalf("DecideJoin(rejoin) error = %v", err)
+	if err != nil || rejoinReq.Status != "approved" {
+		t.Fatalf("RequestRejoin(second returning guest) = %#v, %v; want approved", rejoinReq, err)
 	}
 	reGuestTicket, err := hub.IssueTicket(created.Room.ID, guestToken)
 	if err != nil {
-		t.Fatalf("IssueTicket(approved guest) error = %v", err)
+		t.Fatalf("IssueTicket(returning guest) error = %v", err)
 	}
 	if _, err := hub.join(created.Room.ID, reGuestTicket.Token); err != nil {
-		t.Fatalf("join(approved guest) error = %v", err)
+		t.Fatalf("join(returning guest) error = %v", err)
 	}
 }

@@ -16,11 +16,12 @@ import {
   MAX_IN_MEMORY_DIRECT_BYTES,
 } from '@/lib/validation'
 
-const CHUNK_BYTES = 64 * 1024
+const CHUNK_BYTES = 32 * 1024
+const MIN_CHUNK_BYTES = 16 * 1024
 const MAX_INCOMING_CHUNK_BYTES = 256 * 1024
 const SLAB_BYTES = 2 * 1024 * 1024
-const BUFFER_HIGH = 4 * 1024 * 1024
-const BUFFER_LOW = 1024 * 1024
+const BUFFER_HIGH = 1024 * 1024
+const BUFFER_LOW = 256 * 1024
 const POLL_INTERVAL_MS = 1500
 const PEER_DISCONNECT_GRACE_MS = 5000
 const ROOM_RECONNECT_GRACE_MS = 30_000
@@ -30,7 +31,12 @@ function waitForBufferLow(channel: RTCDataChannel, limit: number): Promise<void>
     return Promise.resolve()
   }
   return new Promise((resolve) => {
+    let pollTimer: number | null = null
     const cleanup = () => {
+      if (pollTimer !== null) {
+        window.clearInterval(pollTimer)
+        pollTimer = null
+      }
       channel.removeEventListener('bufferedamountlow', onDone)
       channel.removeEventListener('close', onDone)
       channel.removeEventListener('error', onDone)
@@ -42,6 +48,12 @@ function waitForBufferLow(channel: RTCDataChannel, limit: number): Promise<void>
     channel.addEventListener('bufferedamountlow', onDone)
     channel.addEventListener('close', onDone)
     channel.addEventListener('error', onDone)
+    // Fallback poll guards against browsers (notably Firefox) occasionally missing bufferedamountlow.
+    pollTimer = window.setInterval(() => {
+      if (channel.readyState !== 'open' || channel.bufferedAmount <= limit) {
+        onDone()
+      }
+    }, 50)
     if (channel.readyState !== 'open' || channel.bufferedAmount <= limit) {
       cleanup()
       resolve()
@@ -396,15 +408,20 @@ export function useLiveRoom({ roomID, participantToken, files, initialReceivedFi
               sha256,
             }))
             channel.bufferedAmountLowThreshold = BUFFER_LOW
+            const negotiatedMax = peer.connection.sctp?.maxMessageSize
+            const chunkBytes =
+              typeof negotiatedMax === 'number' && Number.isFinite(negotiatedMax) && negotiatedMax >= MIN_CHUNK_BYTES
+                ? Math.min(CHUNK_BYTES, Math.floor(negotiatedMax))
+                : MIN_CHUNK_BYTES
             for (let slabOffset = 0; slabOffset < file.size; slabOffset += SLAB_BYTES) {
               if (!active || channel.readyState !== 'open') throw new Error('Connection interrupted.')
               const slab = await file.slice(slabOffset, Math.min(slabOffset + SLAB_BYTES, file.size)).arrayBuffer()
-              for (let sub = 0; sub < slab.byteLength; sub += CHUNK_BYTES) {
+              for (let sub = 0; sub < slab.byteLength; sub += chunkBytes) {
                 if (channel.bufferedAmount > BUFFER_HIGH) {
                   await waitForBufferLow(channel, BUFFER_LOW)
                 }
                 if (!active || channel.readyState !== 'open') throw new Error('Connection interrupted.')
-                const end = Math.min(sub + CHUNK_BYTES, slab.byteLength)
+                const end = Math.min(sub + chunkBytes, slab.byteLength)
                 channel.send(new Uint8Array(slab, sub, end - sub))
                 const sentBytes = Math.min(slabOffset + end, file.size)
                 const now = Date.now()
