@@ -175,7 +175,7 @@ jobs:
           file: ./backend/Dockerfile
           push: true
           build-args: |
-            CLYP_BASE_PATH=/clyp
+            CLYP_BASE_PATH=
             CLYP_DEPLOYMENT=cloud
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}

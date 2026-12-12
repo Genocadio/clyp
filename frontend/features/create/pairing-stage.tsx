@@ -78,17 +78,17 @@ export function PairingStage({
   }
 
   return (
-    <div className="flex flex-col items-center gap-4">
-      <div className="relative grid size-72 place-items-center md:size-80">
+    <div className="flex flex-col items-center gap-3 pt-6 md:gap-4 md:pt-4">
+      <div className="relative grid size-64 place-items-center md:size-80">
         <button
           type="button"
           onClick={onChoose}
           aria-label="Choose files"
           title="Choose files"
-          className="relative grid size-60 place-items-center rounded-full outline-none transition-transform hover:scale-[1.02] focus-visible:ring-2 focus-visible:ring-ring md:size-68"
+          className="relative grid size-52 place-items-center rounded-full outline-none transition-transform hover:scale-[1.02] focus-visible:ring-2 focus-visible:ring-ring md:size-68"
         >
           <RadarRings />
-          <span className="relative grid size-52 place-items-center rounded-full neu-pressed md:size-60">
+          <span className="relative grid size-44 place-items-center rounded-full neu-pressed md:size-60">
             {qrValue ? (
               <QrMark
                 value={qrValue}
@@ -115,15 +115,17 @@ export function PairingStage({
         disabled={!roomCode}
         aria-label={copied ? 'Pairing code copied' : roomCode ? `Copy pairing code ${roomCode}` : 'Preparing pairing code'}
         title={copyBlocked ? 'Code selected; clipboard access was blocked' : copied ? 'Copied' : 'Tap to copy pairing code'}
-        className={`inline-flex items-center justify-center rounded-full bg-background px-6 py-2 font-mono text-2xl tabular-nums tracking-[0.2em] transition-[box-shadow,color] focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-wait disabled:opacity-70 ${copied ? 'neu-pressed text-success' : 'neu-raised text-foreground active:neu-pressed'}`}
+        className={`inline-flex flex-col items-center justify-center rounded-3xl bg-background px-6 py-2 transition-[box-shadow,color] focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-wait disabled:opacity-70 ${copied ? 'neu-pressed text-success' : 'neu-raised text-foreground active:neu-pressed'}`}
       >
-        <code ref={codeRef}>{roomCode ? formatCode(roomCode) : '--- ---'}</code>
+        <code ref={codeRef} className="font-mono text-2xl leading-tight tabular-nums tracking-[0.2em]">
+          {roomCode ? formatCode(roomCode) : '--- ---'}
+        </code>
+        {selfDeviceName ? (
+          <span className="mt-0.5 text-[10px] font-medium leading-none tracking-normal text-muted-foreground">
+            {selfDeviceName}
+          </span>
+        ) : null}
       </button>
-      {selfDeviceName && nearbyPeers.length > 0 ? (
-        <p className="text-xs text-muted-foreground">
-          Visible nearby as <span className="font-medium text-foreground">{selfDeviceName}</span>
-        </p>
-      ) : null}
       <p role="status" aria-live="polite" className="sr-only">
         {copied ? 'Pairing code copied.' : copyBlocked ? 'Copy blocked. The pairing code is selected.' : ''}
       </p>

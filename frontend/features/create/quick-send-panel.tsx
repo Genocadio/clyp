@@ -243,11 +243,11 @@ export function QuickSendPanel({
             ? 'Connecting to receiver…'
             : invitedPeerName
               ? `Sent invite to ${invitedPeerName} — waiting for acceptance…`
-              : 'Ready — tap a nearby device or enter this code on the receiver'
+              : ''
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col gap-6 md:grid md:grid-cols-2 md:items-center md:gap-12">
-      <section className="flex flex-col items-center gap-4">
+    <div className="flex min-h-0 flex-1 flex-col gap-3 md:grid md:grid-cols-2 md:items-center md:gap-12">
+      <section className="flex shrink-0 flex-col items-center gap-2 md:gap-4">
         <PairingStage
           onChoose={() => {}}
           qrValue={qrValue}
@@ -258,10 +258,12 @@ export function QuickSendPanel({
         />
       </section>
 
-      <section className="flex min-h-0 flex-col gap-4">
-        <p role="status" aria-live="polite" className="text-center text-sm font-medium text-muted-foreground md:text-left">
-          {statusText}
-        </p>
+      <section className="flex min-h-0 flex-1 flex-col justify-between gap-3 md:flex-initial md:justify-start md:gap-4">
+        {statusText ? (
+          <p role="status" aria-live="polite" className="text-center text-sm font-medium text-muted-foreground md:text-left">
+            {statusText}
+          </p>
+        ) : null}
 
         {state.upgradeRequestFrom ? (
           <div
@@ -343,7 +345,7 @@ export function QuickSendPanel({
           </p>
         ) : null}
 
-        <div className="flex items-center gap-2 self-center rounded-full bg-background p-2 neu-raised">
+        <div className="mb-1 flex shrink-0 items-center gap-2 self-center rounded-full bg-background p-2 neu-raised">
           <Button
             type="button"
             variant="outline"
