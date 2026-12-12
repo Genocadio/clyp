@@ -1,4 +1,3 @@
-import { Analytics } from '@vercel/analytics/next'
 import type { Metadata, Viewport } from 'next'
 import { IBM_Plex_Mono, IBM_Plex_Sans } from 'next/font/google'
 import { Providers } from '@/components/providers'
@@ -21,14 +20,63 @@ const plexMono = IBM_Plex_Mono({
   display: 'swap',
 })
 
+const SITE_URL = 'https://clyp.app'
+const SITE_TITLE = 'Clyp: share files and notes without an account'
+const SITE_DESCRIPTION =
+  'Share files and notes directly peer-to-peer or via short-lived links with a 6-digit code. No account required.'
+
 export const metadata: Metadata = {
+  metadataBase: new URL(SITE_URL),
+  applicationName: 'Clyp',
   title: {
-    default: 'Clyp: share files and notes without an account',
+    default: SITE_TITLE,
     template: '%s · Clyp',
   },
-  description:
-    'Create a share, send a link and a numeric code, and manage its lifetime. No account required.',
-  generator: 'v0.app',
+  description: SITE_DESCRIPTION,
+  authors: [{ name: 'Geno Yves Cadiot', url: SITE_URL }],
+  creator: 'Geno Yves Cadiot',
+  publisher: 'Geno Yves Cadiot',
+  alternates: {
+    canonical: '/',
+  },
+  manifest: '/site.webmanifest',
+  icons: {
+    icon: [
+      { url: '/favicon.ico', sizes: '32x32' },
+      { url: '/favicon.svg', type: 'image/svg+xml' },
+    ],
+    apple: [{ url: '/apple-touch-icon.png', sizes: '180x180', type: 'image/png' }],
+  },
+  appleWebApp: {
+    capable: true,
+    title: 'Clyp',
+    statusBarStyle: 'default',
+  },
+  openGraph: {
+    type: 'website',
+    url: SITE_URL,
+    siteName: 'Clyp',
+    title: SITE_TITLE,
+    description: SITE_DESCRIPTION,
+    images: [
+      {
+        url: '/og-image.png',
+        width: 1200,
+        height: 630,
+        alt: 'Clyp — Share files and notes without an account',
+      },
+    ],
+  },
+  twitter: {
+    card: 'summary_large_image',
+    title: SITE_TITLE,
+    description: SITE_DESCRIPTION,
+    images: ['/og-image.png'],
+  },
+  robots: {
+    index: true,
+    follow: true,
+  },
 }
 
 export const viewport: Viewport = {
@@ -63,7 +111,6 @@ export default function RootLayout({
           </main>
           <HoverLabel />
         </Providers>
-        {process.env.NODE_ENV === 'production' && <Analytics />}
       </body>
     </html>
   )
