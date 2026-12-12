@@ -15,6 +15,13 @@ import { ApiError } from '@/lib/api/client'
 import type { RecipientSession, ResolveResult, RoomJoinResponse } from '@/lib/api/types'
 import type { ScanTarget } from './qr-scanner-sheet'
 import {
+  claimSessionOwnership,
+  clearPersistedSession,
+  isSessionOwnedByAnotherTab,
+  loadPersistedSession,
+  savePersistedSession,
+} from '@/lib/session/session-persistence'
+import {
   publishSessionState,
   RECEIVE_ROOM_SESSION_KEY,
   RECIPIENT_SHARE_SESSION_KEY,
@@ -34,6 +41,7 @@ interface ResolvedCode {
 
 interface PersistedRoomSession {
   phase?: string
+  mode?: 'quick_send' | 'session'
   code?: string
   roomID?: string
   participantToken?: string
@@ -93,12 +101,39 @@ export function ReceiveFlow({ expectedShareId }: ReceiveFlowProps) {
     consumeAcceptedInviteCode()
   }, [acceptedInviteCode, consumeAcceptedInviteCode])
 
-  const persistReceiveRoom = useCallback((record: unknown) => {
-    try {
-      window.sessionStorage.setItem(RECEIVE_ROOM_SESSION_KEY, JSON.stringify(record))
-      setSessionPersistenceError(null)
-    } catch (error) {
-      setSessionPersistenceError(error instanceof Error ? error.message : 'Could not save this session for refresh.')
+  const receiveRoomOwnerReleaseRef = useRef<(() => void) | null>(null)
+
+  useEffect(() => () => {
+    receiveRoomOwnerReleaseRef.current?.()
+    receiveRoomOwnerReleaseRef.current = null
+  }, [])
+
+  const clearReceiveRoomSession = useCallback(() => {
+    clearPersistedSession(RECEIVE_ROOM_SESSION_KEY)
+    receiveRoomOwnerReleaseRef.current?.()
+    receiveRoomOwnerReleaseRef.current = null
+  }, [])
+
+  const persistReceiveRoom = useCallback((record: PersistedRoomSession) => {
+    if (record.phase === 'active' && record.mode !== 'quick_send') {
+      const errorMessage = savePersistedSession(
+        RECEIVE_ROOM_SESSION_KEY,
+        record,
+        Date.now() + 2 * 60 * 60 * 1000,
+      )
+      receiveRoomOwnerReleaseRef.current?.()
+      receiveRoomOwnerReleaseRef.current = claimSessionOwnership(RECEIVE_ROOM_SESSION_KEY)
+      setSessionPersistenceError(errorMessage)
+    } else {
+      clearPersistedSession(RECEIVE_ROOM_SESSION_KEY)
+      receiveRoomOwnerReleaseRef.current?.()
+      receiveRoomOwnerReleaseRef.current = null
+      try {
+        window.sessionStorage.setItem(RECEIVE_ROOM_SESSION_KEY, JSON.stringify(record))
+        setSessionPersistenceError(null)
+      } catch (error) {
+        setSessionPersistenceError(error instanceof Error ? error.message : 'Could not save this session for refresh.')
+      }
     }
     publishSessionState('receive')
   }, [])
@@ -130,15 +165,9 @@ export function ReceiveFlow({ expectedShareId }: ReceiveFlowProps) {
         publishSessionState(null)
       }
 
-      const savedRoom = window.sessionStorage.getItem(RECEIVE_ROOM_SESSION_KEY)
-      if (savedRoom) {
-        let record: PersistedRoomSession | null = null
-        try {
-          record = JSON.parse(savedRoom) as PersistedRoomSession
-        } catch {
-          record = null
-        }
-        if (record?.phase === 'active' && record.code && record.roomID && record.participantToken) {
+      const record = loadPersistedSession<PersistedRoomSession>(RECEIVE_ROOM_SESSION_KEY)
+      if (record && !(await isSessionOwnedByAnotherTab(RECEIVE_ROOM_SESSION_KEY))) {
+        if (record.phase === 'active' && record.code && record.roomID && record.participantToken) {
           let files: File[] = []
           let receivedFiles: ReceivedLiveFile[] = []
           try {
@@ -156,6 +185,10 @@ export function ReceiveFlow({ expectedShareId }: ReceiveFlowProps) {
             }
           }
           if (activeEffect) {
+            if (record.mode !== 'quick_send') {
+              receiveRoomOwnerReleaseRef.current?.()
+              receiveRoomOwnerReleaseRef.current = claimSessionOwnership(RECEIVE_ROOM_SESSION_KEY)
+            }
             setLiveRoom({
               roomID: record.roomID,
               roomCode: record.code,
@@ -167,14 +200,14 @@ export function ReceiveFlow({ expectedShareId }: ReceiveFlowProps) {
           }
           return
         }
-        if (record?.phase === 'pending' && record.code && record.statusToken && record.response?.request) {
+        if (record.phase === 'pending' && record.code && record.statusToken && record.response?.request) {
           if (activeEffect) {
             setRoomJoin({ code: record.code, response: record.response })
             publishSessionState('receive')
           }
           return
         }
-        window.sessionStorage.removeItem(RECEIVE_ROOM_SESSION_KEY)
+        clearReceiveRoomSession()
         publishSessionState(null)
       }
 
@@ -194,7 +227,7 @@ export function ReceiveFlow({ expectedShareId }: ReceiveFlowProps) {
     setSession(null)
     setRoomJoin(null)
     setLiveRoom(null)
-    window.sessionStorage.removeItem(RECEIVE_ROOM_SESSION_KEY)
+    clearReceiveRoomSession()
     window.sessionStorage.removeItem(RECIPIENT_SHARE_SESSION_KEY)
     setSessionPersistenceError(null)
     publishSessionState(null)
@@ -290,7 +323,7 @@ export function ReceiveFlow({ expectedShareId }: ReceiveFlowProps) {
     setLiveRoom(null)
     setRoomJoin(null)
     setSessionPersistenceError(null)
-    window.sessionStorage.removeItem(RECEIVE_ROOM_SESSION_KEY)
+    clearReceiveRoomSession()
     publishSessionState(null)
   }, [])
 
@@ -343,7 +376,7 @@ export function ReceiveFlow({ expectedShareId }: ReceiveFlowProps) {
         onDone={() => {
           setQuickReceive(null)
           setSessionPersistenceError(null)
-          window.sessionStorage.removeItem(RECEIVE_ROOM_SESSION_KEY)
+          clearReceiveRoomSession()
           publishSessionState(null)
         }}
       />
@@ -394,7 +427,7 @@ export function ReceiveFlow({ expectedShareId }: ReceiveFlowProps) {
                 participantToken,
               })
               setRoomJoin(null)
-              window.sessionStorage.removeItem(RECEIVE_ROOM_SESSION_KEY)
+              clearReceiveRoomSession()
               publishSessionState('receive')
               return
             }
@@ -418,7 +451,7 @@ export function ReceiveFlow({ expectedShareId }: ReceiveFlowProps) {
             setRoomJoin(null)
             setInitialCode('')
             setSessionPersistenceError(null)
-            window.sessionStorage.removeItem(RECEIVE_ROOM_SESSION_KEY)
+            clearReceiveRoomSession()
             publishSessionState(null)
             showToast(reason)
           }}
@@ -426,7 +459,7 @@ export function ReceiveFlow({ expectedShareId }: ReceiveFlowProps) {
             setRoomJoin(null)
             setInitialCode('')
             setSessionPersistenceError(null)
-            window.sessionStorage.removeItem(RECEIVE_ROOM_SESSION_KEY)
+            clearReceiveRoomSession()
             publishSessionState(null)
           }}
         />

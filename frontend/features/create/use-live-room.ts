@@ -158,7 +158,21 @@ function toHex(bytes: ArrayBuffer): string {
   return Array.from(new Uint8Array(bytes), (byte) => byte.toString(16).padStart(2, '0')).join('')
 }
 
+function randomTransferID(): string {
+  if (typeof globalThis.crypto?.randomUUID === 'function') {
+    return globalThis.crypto.randomUUID()
+  }
+  const bytes = new Uint8Array(16)
+  if (typeof globalThis.crypto?.getRandomValues === 'function') {
+    globalThis.crypto.getRandomValues(bytes)
+  } else {
+    for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256)
+  }
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('')
+}
+
 async function digest(blob: Blob): Promise<string> {
+  if (!globalThis.crypto?.subtle) return ''
   return toHex(await crypto.subtle.digest('SHA-256', await blob.arrayBuffer()))
 }
 
@@ -352,7 +366,7 @@ export function useLiveRoom({ roomID, participantToken, files, initialReceivedFi
           const peerFileKey = `${participantID}:${fileID}`
           if (sentToPeers.has(peerFileKey)) continue
           sentToPeers.add(peerFileKey)
-          const transferID = crypto.randomUUID()
+          const transferID = randomTransferID()
           const progressID = `${participantID}:${fileID}`
           transferProgressRef.current.set(transferID, progressID)
           transferPeerFileKeys.set(transferID, peerFileKey)
@@ -557,7 +571,7 @@ export function useLiveRoom({ roomID, participantToken, files, initialReceivedFi
               const blob: Blob = transfer.opfsWriter
                 ? await transfer.opfsWriter.finish()
                 : new Blob(transfer.chunks, { type: transfer.contentType })
-              const valid = transfer.sha256 ? (await digest(blob)) === transfer.sha256 : true
+              const valid = transfer.sha256 && globalThis.crypto?.subtle ? (await digest(blob)) === transfer.sha256 : true
               if (!valid) {
                 if (!transfer.discard) {
                   receivedBytesRef.current -= transfer.size

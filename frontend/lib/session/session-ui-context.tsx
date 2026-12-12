@@ -25,10 +25,7 @@ const SessionUiContext = createContext<SessionUiContextValue | null>(null)
 
 function readActiveMode(): SessionMode | null {
   try {
-    if (window.sessionStorage.getItem(ACTIVE_SHARE_SESSION_KEY)) return 'send'
-    if (window.sessionStorage.getItem(ROOM_SESSION_KEY)) return 'send'
     if (window.sessionStorage.getItem(RECIPIENT_SHARE_SESSION_KEY)) return 'receive'
-    if (window.sessionStorage.getItem(RECEIVE_ROOM_SESSION_KEY)) return 'receive'
   } catch {
     return null
   }

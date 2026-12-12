@@ -1,6 +1,6 @@
 'use client'
 
-import { useCallback, useEffect, useState, type FormEvent } from 'react'
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
 import { ArrowRight, Inbox, Loader2, ScanLine } from 'lucide-react'
 import { ErrorAlert } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
@@ -35,6 +35,7 @@ export function CodeForm({ expectedShareId, initialCode = '', onResolved, onRoom
   const [busy, setBusy] = useState(false)
   const [scannerOpen, setScannerOpen] = useState(false)
   const [scanSupported, setScanSupported] = useState(false)
+  const lastAutoResolvedRef = useRef<string>('')
   const [roomPinRequired, setRoomPinRequired] = useState(false)
   const [roomPin, setRoomPin] = useState('')
   const [roomPinError, setRoomPinError] = useState<string | null>(null)
@@ -109,10 +110,14 @@ export function CodeForm({ expectedShareId, initialCode = '', onResolved, onRoom
   }, [])
 
   useEffect(() => {
-    if (initialCode) {
-      setCode(initialCode)
-      void resolve(initialCode)
+    if (!initialCode) {
+      lastAutoResolvedRef.current = ''
+      return
     }
+    if (lastAutoResolvedRef.current === initialCode) return
+    lastAutoResolvedRef.current = initialCode
+    setCode(initialCode)
+    void resolve(initialCode)
   }, [initialCode, resolve])
 
   useEffect(() => {

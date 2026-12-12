@@ -43,13 +43,13 @@ export function HomeScreen() {
           <div
             role="alert"
             aria-live="assertive"
-            className="pointer-events-auto flex max-w-md animate-rise flex-wrap items-center justify-between gap-3 rounded-2xl border border-primary/30 bg-surface px-4 py-3 text-sm text-foreground shadow-xl"
+            className="pointer-events-auto flex w-fit max-w-[calc(100vw-2rem)] animate-rise flex-col items-center justify-center gap-3 rounded-2xl border border-primary/30 bg-surface px-5 py-3.5 text-center text-sm text-foreground shadow-xl"
           >
-            <div className="flex min-w-0 items-center gap-2.5">
+            <div className="flex items-center justify-center gap-2.5">
               <span className="grid size-8 shrink-0 place-items-center rounded-full bg-primary/15 text-primary">
                 <DeviceIcon type={incomingInvite.fromDeviceType} />
               </span>
-              <p className="min-w-0 leading-snug">
+              <p className="leading-snug">
                 <strong className="font-semibold">{incomingInvite.fromName}</strong>{' '}
                 {incomingInvite.mode === 'quick_send'
                   ? incomingInvite.fileCount > 1
@@ -58,7 +58,7 @@ export function HomeScreen() {
                   : 'wants to start a live session'}
               </p>
             </div>
-            <div className="flex items-center gap-2">
+            <div className="flex items-center justify-center gap-2.5">
               <Button type="button" size="sm" onClick={acceptInvite}>
                 <Check className="mr-1 size-4" aria-hidden />
                 Accept

@@ -71,12 +71,25 @@ function readRoomRecords(roomID: string): Promise<RoomFileRecord[]> {
   }))
 }
 
+function randomRecordID(): string {
+  if (typeof globalThis.crypto?.randomUUID === 'function') {
+    return globalThis.crypto.randomUUID()
+  }
+  const bytes = new Uint8Array(16)
+  if (typeof globalThis.crypto?.getRandomValues === 'function') {
+    globalThis.crypto.getRandomValues(bytes)
+  } else {
+    for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256)
+  }
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('')
+}
+
 export async function saveOutgoingRoomFiles(roomID: string, files: File[]): Promise<void> {
   const existing = await readRoomRecords(roomID)
   let position = existing.reduce((highest, record) => Math.max(highest, record.position ?? -1), -1) + 1
   const expiresAt = Date.now() + ROOM_FILE_TTL_MS
   await writeRecords(files.map((file) => ({
-    key: `${roomID}:outgoing:${crypto.randomUUID()}`,
+    key: `${roomID}:outgoing:${randomRecordID()}`,
     roomID,
     direction: 'outgoing',
     expiresAt,

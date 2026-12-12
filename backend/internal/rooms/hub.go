@@ -818,7 +818,18 @@ func (h *Hub) newJoinLocked(state *roomState, now time.Time, existing *participa
 	}
 	if existing == nil {
 		autoApprove := false
-		if state.active && (state.mode == "quick_send" || state.autoApproveFirst) {
+		if state.active && state.mode == "quick_send" {
+			connectedGuests := 0
+			for _, member := range state.participants {
+				if member.id != state.hostID && member.connected {
+					connectedGuests++
+				}
+			}
+			if connectedGuests == 0 {
+				autoApprove = true
+				request.Status = "approved"
+			}
+		} else if state.active && state.autoApproveFirst {
 			approvedGuests := 0
 			for _, member := range state.participants {
 				if member.id != state.hostID && member.approved {

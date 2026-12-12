@@ -9,6 +9,7 @@ import { ApiError, type ApiClient } from '@/lib/api/client'
 import { appPath } from '@/lib/config/runtime-config'
 import { formatBytes } from '@/lib/format'
 import { clearRoomFiles } from '@/lib/session/room-file-storage'
+import { useNearby, type NearbyDevice } from '@/lib/nearby/nearby-context'
 import { useSessionUi } from '@/lib/session/session-ui-context'
 import { LIFETIME_OPTIONS, PIN_PATTERN } from '@/lib/validation'
 import { PairingStage } from './pairing-stage'
@@ -41,12 +42,15 @@ export function QuickSendPanel({
   onComplete,
 }: QuickSendPanelProps) {
   const { clearRoomStorageError } = useSessionUi()
+  const { self: nearbySelf, peers: nearbyPeers, sendInvite } = useNearby()
   const { state, disconnect } = useLiveRoom({
     roomID,
     participantToken,
     files,
+    selfName: nearbySelf?.name,
     api,
   })
+  const [invitedPeerName, setInvitedPeerName] = useState<string | null>(null)
   const [qrValue, setQrValue] = useState('')
   const [busy, setBusy] = useState(false)
   const [upgrading, setUpgrading] = useState(false)
@@ -221,6 +225,12 @@ export function QuickSendPanel({
     }
   }
 
+  function handleSelectNearbyPeer(peer: NearbyDevice) {
+    if (peer.status !== 'available' || completed || state.dataPeers.length > 0 || finishing.current) return
+    sendInvite(peer.id, 'quick_send', roomCode, files.length)
+    setInvitedPeerName(peer.name)
+  }
+
   const statusText = completed
     ? 'Sent! Finishing up…'
     : upgradeRequestedBySelf
@@ -231,12 +241,21 @@ export function QuickSendPanel({
           ? 'Sending directly…'
           : state.participants.length > 1
             ? 'Connecting to receiver…'
-            : 'Ready — enter this code on the receiving device'
+            : invitedPeerName
+              ? `Sent invite to ${invitedPeerName} — waiting for acceptance…`
+              : 'Ready — tap a nearby device or enter this code on the receiver'
 
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-6 md:grid md:grid-cols-2 md:items-center md:gap-12">
       <section className="flex flex-col items-center gap-4">
-        <PairingStage onChoose={() => {}} qrValue={qrValue} roomCode={roomCode} />
+        <PairingStage
+          onChoose={() => {}}
+          qrValue={qrValue}
+          roomCode={roomCode}
+          nearbyPeers={nearbyPeers}
+          selfDeviceName={nearbySelf?.name}
+          onSelectNearbyPeer={handleSelectNearbyPeer}
+        />
       </section>
 
       <section className="flex min-h-0 flex-col gap-4">
