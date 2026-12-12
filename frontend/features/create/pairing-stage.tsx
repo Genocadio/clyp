@@ -1,33 +1,13 @@
 'use client'
 
 import { useRef, useState } from 'react'
-import { Link } from 'lucide-react'
+import { CLYP_QR_CENTER_MARK, ClypLogo } from '@/components/ui/clyp-logo'
 import { NearbyOrbit } from '@/components/ui/nearby-orbit'
 import { RadarRings } from '@/components/ui/radar'
 import { QrMark } from '@/components/ui/qr-mark'
 import type { NearbyDevice } from '@/lib/nearby/nearby-context'
 
 const HOTSPOT_KNOCKOUT_RADIUS = 0.16
-const LINK_MARK = (
-  <>
-    <path
-      d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"
-      fill="none"
-      stroke="currentColor"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      strokeWidth="2"
-    />
-    <path
-      d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"
-      fill="none"
-      stroke="currentColor"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      strokeWidth="2"
-    />
-  </>
-)
 
 interface PairingStageProps {
   onChoose: () => void
@@ -94,13 +74,13 @@ export function PairingStage({
                 value={qrValue}
                 alt="QR code to enter the pairing code"
                 knockoutRadius={HOTSPOT_KNOCKOUT_RADIUS}
-                centerMark={LINK_MARK}
-                centerMarkSize={8}
+                centerMark={CLYP_QR_CENTER_MARK}
+                centerMarkSize={8.5}
                 className="size-[70%] animate-pop text-foreground"
               />
             ) : (
               <span aria-hidden className="relative grid size-[70%] place-items-center animate-pulse rounded-2xl bg-muted">
-                <Link className="size-8 text-primary" />
+                <ClypLogo className="size-10 text-primary" />
               </span>
             )}
           </span>

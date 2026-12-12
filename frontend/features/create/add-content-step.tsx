@@ -6,6 +6,7 @@ import useSWR from 'swr'
 import { Check, Copy, FilePlus2, Loader2, LogOut, QrCode as QrCodeIcon, SlidersHorizontal, Trash2, X } from 'lucide-react'
 import { Alert, ErrorAlert } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
+import { CLYP_QR_CENTER_MARK } from '@/components/ui/clyp-logo'
 import { ConfirmDialog } from '@/components/ui/confirm-dialog'
 import { EndShareSessionDialog } from '@/components/ui/end-share-session-dialog'
 import { QrMark } from '@/components/ui/qr-mark'
@@ -24,26 +25,6 @@ import { ResumeUploadsSection } from '@/features/manage/resume-uploads-section'
 import { ShareOptionsSheet } from './share-options-sheet'
 
 const HOTSPOT_KNOCKOUT_RADIUS = 0.16
-const LINK_MARK = (
-  <>
-    <path
-      d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"
-      fill="none"
-      stroke="currentColor"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      strokeWidth="2"
-    />
-    <path
-      d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"
-      fill="none"
-      stroke="currentColor"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      strokeWidth="2"
-    />
-  </>
-)
 
 function formatCode(code: string): string {
   return code.length === 6 ? `${code.slice(0, 3)} ${code.slice(3)}` : code
@@ -209,8 +190,8 @@ function ShareAccessDisclosure({
                     value={link}
                     alt="QR code for the share link"
                     knockoutRadius={HOTSPOT_KNOCKOUT_RADIUS}
-                    centerMark={LINK_MARK}
-                    centerMarkSize={8}
+                    centerMark={CLYP_QR_CENTER_MARK}
+                    centerMarkSize={8.5}
                     className="size-full text-foreground"
                   />
                 </div>

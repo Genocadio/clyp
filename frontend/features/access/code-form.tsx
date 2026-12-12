@@ -1,7 +1,8 @@
 'use client'
 
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
-import { ArrowRight, Inbox, Loader2, ScanLine } from 'lucide-react'
+import { ArrowRight, Loader2, ScanLine } from 'lucide-react'
+import { ClypLogo } from '@/components/ui/clyp-logo'
 import { ErrorAlert } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import { NearbyOrbit } from '@/components/ui/nearby-orbit'
@@ -147,7 +148,7 @@ export function CodeForm({ expectedShareId, initialCode = '', onResolved, onRoom
       <div className="flex flex-col items-center gap-2">
         <div className="relative grid size-64 place-items-center">
           <Radar>
-            <Inbox className="size-8" aria-hidden />
+            <ClypLogo className="size-12" aria-hidden />
           </Radar>
           <NearbyOrbit
             peers={nearbyPeers}
