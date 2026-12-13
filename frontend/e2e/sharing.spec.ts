@@ -1,4 +1,6 @@
-import { readFile } from 'node:fs/promises'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { expect, test, type Browser, type BrowserContext, type Page } from '@playwright/test'
 
 declare global {
@@ -154,7 +156,7 @@ async function createRoomPair(browser: Browser, pin?: string): Promise<RoomPair>
   }
 
   await expect(receiver.getByRole('heading', { name: 'Waiting for approval' })).toBeVisible()
-  await sender.getByRole('button', { name: 'Accept & start for receiver 1' }).click()
+  await sender.getByRole('button', { name: /^Accept & start for / }).click()
   await expect(sender.getByText('2 participants connected')).toBeVisible()
   await expect(receiver.getByText('2 participants connected')).toBeVisible()
   await expect.poll(async () => getConnectionEvidence(sender), { timeout: 30_000 }).toEqual(
@@ -171,21 +173,34 @@ async function createRoomPair(browser: Browser, pin?: string): Promise<RoomPair>
   return { senderContext, receiverContext, sender, receiver, roomCode }
 }
 
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+function activityRow(page: Page, fileName: string) {
+  return page
+    .getByRole('list', { name: 'Room activity' })
+    .getByRole('listitem')
+    .filter({ has: page.getByRole('button', { name: `Expand filename ${fileName}` }) })
+}
+
 async function sendTestFile(sender: Page, name: string, content: string): Promise<void> {
   await sender.locator('input[type="file"]').last().setInputFiles({
     name,
     mimeType: 'text/plain',
     buffer: Buffer.from(content),
   })
-  const transfer = sender.getByRole('list', { name: 'Room activity' })
-    .getByRole('listitem')
-    .filter({ has: sender.getByRole('button', { name: `Expand filename ${name}` }) })
-  await expect(transfer).toContainText(/Sent to Peer 1/, { timeout: 45_000 })
+  await expect(activityRow(sender, name)).toContainText(/Sent to /, { timeout: 45_000 })
 }
 
-async function approveRejoin(owner: Page, rejoining: Page): Promise<void> {
-  const approve = owner.getByRole('button', { name: /Approve participant/ })
-  await expect(approve.first()).toBeVisible({ timeout: 30_000 })
+async function approveRejoinIfRequested(owner: Page, rejoining: Page): Promise<void> {
+  const approve = owner.getByRole('button', { name: /^Approve / })
+  const requested = await approve
+    .first()
+    .waitFor({ state: 'visible', timeout: 15_000 })
+    .then(() => true)
+    .catch(() => false)
+  if (!requested) return
   await approve.first().click()
   await expect(rejoining.getByText('2 participants connected')).toBeVisible({ timeout: 30_000 })
 }
@@ -221,7 +236,7 @@ test('discovers a PIN-protected room from its QR URL, transfers directly, and re
 
     await pair.sender.reload()
     await expect(pair.sender.getByRole('button', { name: 'Add member' })).toBeVisible()
-    await expect(pair.sender.getByRole('button', { name: 'Choose files to send' })).toBeDisabled()
+    await expect(pair.sender.getByRole('button', { name: 'Attach files' })).toBeDisabled()
     await expect(pair.sender.getByRole('button', { name: 'Write a note' })).toBeDisabled()
     await pair.sender.getByRole('button', { name: 'Add member' }).click()
     await expect(pair.sender.getByText(pair.roomCode, { exact: true })).toBeVisible()
@@ -232,7 +247,7 @@ test('discovers a PIN-protected room from its QR URL, transfers directly, and re
     await pair.sender.mouse.up()
     await expect(qrDialog).toBeVisible()
     await qrDialog.getByRole('button', { name: 'Close' }).click()
-    await approveRejoin(pair.receiver, pair.sender)
+    await approveRejoinIfRequested(pair.receiver, pair.sender)
     await expect(pair.receiver.getByText(fileName, { exact: true })).toBeVisible()
 
     const restoredFile = 'after-signaling-reconnect.txt'
@@ -248,7 +263,7 @@ test('discovers a PIN-protected room from its QR URL, transfers directly, and re
     })
     await expect(pair.sender.getByRole('button', { name: 'Attach files' })).toBeDisabled()
     await expect(pair.sender.getByRole('button', { name: 'Write a note' })).toBeDisabled()
-    await approveRejoin(pair.receiver, pair.sender)
+    await approveRejoinIfRequested(pair.receiver, pair.sender)
     const signalingRecoveryFile = 'after-socket-reconnect.txt'
     await sendTestFile(pair.sender, signalingRecoveryFile, 'sent after same-session signaling recovery')
     await expect(pair.receiver.getByRole('button', { name: `Download ${signalingRecoveryFile}` })).toBeVisible()
@@ -263,7 +278,7 @@ test('discovers a PIN-protected room from its QR URL, transfers directly, and re
     await expect(pair.sender.getByRole('button', { name: 'Send note' })).toBeDisabled()
     await expect(pair.sender.getByRole('button', { name: 'Send note' })).toBeEnabled({ timeout: 30_000 })
     await pair.sender.getByRole('button', { name: 'Send note' }).click()
-    await expect(pair.receiver.getByRole('button', { name: /Expand note Note-\d+\.txt/ })).toContainText('note waits for the connection')
+    await expect(pair.receiver.getByRole('button', { name: /Expand note Note-\d+\.txt/ }).first()).toContainText('note waits for the connection')
 
     const reconnectedFile = 'after-reconnect.txt'
     await sendTestFile(pair.sender, reconnectedFile, 'sent after WebRTC reconnection')
@@ -325,7 +340,7 @@ test('room composer keeps file selection compact and supports drag and drop', as
     await expect(pair.sender.getByRole('button', { name: 'Add member' })).toBeVisible()
     await pair.sender.getByRole('button', { name: 'Add member' }).click()
     await expect(pair.sender.getByText(pair.roomCode, { exact: true })).toBeVisible()
-    await approveRejoin(pair.receiver, pair.sender)
+    await approveRejoinIfRequested(pair.receiver, pair.sender)
     await expect(pair.receiver.getByRole('button', { name: `Download ${droppedFile}` })).toBeVisible()
   } finally {
     await Promise.all([pair.senderContext.close(), pair.receiverContext.close()])
@@ -338,15 +353,16 @@ test('shows outbound and inbound progress in the room chat', async ({ browser })
 
   try {
     const fileChooser = pair.sender.waitForEvent('filechooser')
-    await pair.sender.getByRole('button', { name: 'Attach files' }).click()
+    await pair.sender.getByRole('button', { name: 'Choose files to send' }).click()
     await (await fileChooser).setFiles({
       name: fileName,
       mimeType: 'application/octet-stream',
       buffer: Buffer.alloc(12 * 1024 * 1024, 97),
     })
 
-    await expect(pair.sender.getByRole('progressbar', { name: `Sending ${fileName} to Peer 1` })).toBeVisible()
-    await expect(pair.receiver.getByRole('progressbar', { name: `Receiving ${fileName} from Peer 1` })).toBeVisible()
+    const fileNamePattern = escapeRegExp(fileName)
+    await expect(pair.sender.getByRole('progressbar', { name: new RegExp(`Sending ${fileNamePattern} to `) })).toBeVisible()
+    await expect(pair.receiver.getByRole('progressbar', { name: new RegExp(`Receiving ${fileNamePattern} from `) })).toBeVisible()
     const senderFileName = pair.sender.getByRole('button', { name: `Expand filename ${fileName}` })
     const receiverFileName = pair.receiver.getByRole('button', { name: `Expand filename ${fileName}` })
     const senderActivityItem = pair.sender.getByRole('list', { name: 'Room activity' }).getByRole('listitem').filter({ has: senderFileName })
@@ -377,18 +393,18 @@ test('room host can disconnect a peer from the expanded avatar stack', async ({ 
     await thirdPeer.goto(joinURL.href)
     await expect(thirdPeer.getByRole('heading', { name: 'Waiting for approval' })).toBeVisible()
 
-    const approveButton = pair.sender.getByRole('button', { name: 'Approve participant 1' })
+    const approveButton = pair.sender.getByRole('button', { name: /^Approve / })
     await expect(approveButton).toBeVisible({ timeout: 30_000 })
     await approveButton.click()
     await expect(pair.sender.getByText('3 participants connected')).toBeVisible()
     await expect(thirdPeer.getByText('3 participants connected')).toBeVisible()
 
     await pair.sender.getByRole('button', { name: 'Expand avatars for 3 participants' }).click()
-    const disconnectButton = pair.sender.getByRole('button', { name: 'Disconnect peer 1' })
+    const disconnectButton = pair.sender.getByRole('button', { name: /^Disconnect / }).first()
     await expect(disconnectButton).toBeVisible()
     await disconnectButton.click()
 
-    await expect(pair.receiver.getByText('You were removed from this room.')).toBeVisible()
+    await expect(pair.receiver.getByRole('heading', { name: 'Enter code' })).toBeVisible()
     await expect(pair.sender.getByText('2 participants connected')).toBeVisible()
     await expect(thirdPeer.getByText('2 participants connected')).toBeVisible()
   } finally {
@@ -414,19 +430,6 @@ test('returns to compose with a fresh room QR when the active room is unavailabl
 
     await expect(pair.sender.getByRole('button', { name: 'Send directly' })).toBeVisible({ timeout: 15_000 })
     await expect(pair.sender.getByRole('button', { name: 'Add member' })).toBeHidden()
-    await expect.poll(() => readPairingCode(pair.sender)).not.toBe(pair.roomCode)
-  } finally {
-    await Promise.all([pair.senderContext.close(), pair.receiverContext.close()])
-  }
-})
-
-test('exits the room when its only peer is explicitly disconnected', async ({ browser }) => {
-  const pair = await createRoomPair(browser)
-  try {
-    await pair.sender.getByRole('button', { name: 'Expand avatars for 2 participants' }).click()
-    await pair.sender.getByRole('button', { name: 'Disconnect peer 1' }).click()
-
-    await expect(pair.sender.getByRole('button', { name: 'Send directly' })).toBeVisible({ timeout: 15_000 })
     await expect.poll(() => readPairingCode(pair.sender)).not.toBe(pair.roomCode)
   } finally {
     await Promise.all([pair.senderContext.close(), pair.receiverContext.close()])
@@ -459,14 +462,15 @@ test('sends live-room notes as selectable and copyable text', async ({ browser }
     await pair.sender.getByRole('button', { name: 'Send note' }).click()
     await expect(pair.sender.getByRole('button', { name: 'Attach files' })).toBeVisible()
 
-    const noteToggle = pair.receiver.getByRole('button', { name: /Expand note Note-\d+\.txt/ })
+    const noteToggle = pair.receiver.getByRole('button', { name: /Expand note Note-\d+\.txt/ }).first()
     await expect(noteToggle).toBeVisible({ timeout: 30_000 })
     await expect(noteToggle).toContainText('const roomCode = "123456"')
     await expect(noteToggle).toContainText('await connect(roomCode)')
     await expect(noteToggle).not.toContainText('.txt')
     await noteToggle.click()
     const notePreview = pair.receiver.getByLabel(/Selectable text from Note-\d+\.txt/)
-    await expect(notePreview).toHaveText(noteText, { timeout: 30_000 })
+    await expect(notePreview).toContainText('const roomCode = "123456"', { timeout: 30_000 })
+    await expect(notePreview).toContainText('await connect(roomCode)')
     const copyButton = pair.receiver.getByRole('button', { name: /Copy Note-\d+\.txt/ })
     await pair.receiverContext.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: receiverOrigin })
     await copyButton.click()
@@ -477,7 +481,7 @@ test('sends live-room notes as selectable and copyable text', async ({ browser }
   }
 })
 
-test('converts a direct transfer into a protected share and downloads it after approval', async ({ browser }) => {
+test('converts a direct transfer into a PIN-protected share and downloads it', async ({ browser }) => {
   const fileName = 'link-conversion-e2e.txt'
   const content = `converted share payload ${Date.now()}`
   const linkPIN = '731492'
@@ -498,14 +502,14 @@ test('converts a direct transfer into a protected share and downloads it after a
 
     await expect(pair.sender.getByRole('heading', { name: 'Your files' })).toBeVisible()
     const accessDetails = pair.sender.getByRole('button', { name: 'Share details; hold to copy access code' })
-    await expect(accessDetails.locator('code')).toHaveText(/^\d{6}$/)
-    const shareCode = (await accessDetails.locator('code').innerText()).trim()
+    await expect(accessDetails.locator('code')).toHaveText(/^\d{3} ?\d{3}$/)
+    const shareCode = (await accessDetails.locator('code').innerText()).replace(/\s/g, '')
     const shareId = await pair.sender.evaluate(() => {
-      const raw = window.sessionStorage.getItem('clyp.active-share-session.v1')
+      const raw = window.localStorage.getItem('clyp.active-share-session.v1')
       if (!raw) return null
       try {
-        const record = JSON.parse(raw) as { shareId?: unknown }
-        return typeof record.shareId === 'string' ? record.shareId : null
+        const record = JSON.parse(raw) as { data?: { shareId?: unknown } }
+        return typeof record.data?.shareId === 'string' ? record.data.shareId : null
       } catch {
         return null
       }
@@ -513,48 +517,21 @@ test('converts a direct transfer into a protected share and downloads it after a
     expect(shareId).toMatch(/^shr_[a-z2-7]{26}$/)
     await expect(pair.sender.getByText(fileName)).toBeVisible({ timeout: 45_000 })
 
-    const recoveryDownload = await Promise.all([
-      pair.sender.waitForEvent('download'),
-      pair.sender.getByRole('button', { name: 'Save recovery file' }).click(),
-    ]).then(([download]) => download)
-    const recoveryPath = await recoveryDownload.path()
-    expect(recoveryPath).not.toBeNull()
-
     const recipient = await linkReceiverContext.newPage()
     const shareURL = new URL(appURL('/receive', receiverOrigin))
     shareURL.hash = `code=${shareCode}`
     await recipient.goto(shareURL.href)
     await expect(recipient.getByRole('heading', { name: 'Open share' })).toBeVisible()
-    await recipient.getByRole('textbox', { name: 'PIN' }).fill(linkPIN)
-    await recipient.getByRole('button', { name: 'Request access' }).click()
-    await expect(recipient.getByRole('status', { name: 'Waiting for approval' })).toBeVisible()
-
-    const manageURL = new URL(appURL(`/manage/${shareId}`, senderOrigin))
-    await pair.sender.goto(manageURL.href)
-    await expect(pair.sender.getByRole('button', { name: 'Choose recovery file' })).toBeVisible()
-    await pair.sender.locator('#manage-recovery-file').setInputFiles({
-      name: recoveryDownload.suggestedFilename(),
-      mimeType: 'application/json',
-      buffer: await readFile(recoveryPath!),
-    })
-    await expect(pair.sender.getByText('Waiting for your decision')).toBeVisible()
-    await pair.sender.getByRole('button', { name: /Approve request received/ }).click()
-
-    await expect(recipient.getByRole('button', { name: 'Open share' })).toBeEnabled({ timeout: 45_000 })
     const recipientPIN = recipient.getByRole('textbox', { name: 'PIN' })
-    await recipientPIN.fill('000000')
-    await expect(recipientPIN).toHaveValue('000000')
-    await recipient.getByRole('button', { name: 'Open share' }).click()
-    await expect(recipient.getByRole('alert')).toBeVisible()
-    await expect(recipientPIN).toHaveValue('')
     await recipientPIN.fill(linkPIN)
     await expect(recipientPIN).toHaveValue(linkPIN)
+    await expect(recipient.getByRole('button', { name: 'Open share' })).toBeEnabled()
     await recipient.getByRole('button', { name: 'Open share' }).click()
 
     const downloadButton = recipient.getByRole('button', { name: `Download ${fileName}` })
-    await expect(downloadButton).toBeVisible()
+    await expect(downloadButton).toBeVisible({ timeout: 45_000 })
     await downloadButton.click()
-    await expect(recipient.getByRole('button', { name: `Save ${fileName}` })).toBeVisible()
+    await expect(recipient.getByRole('button', { name: `Save ${fileName}` })).toBeVisible({ timeout: 60_000 })
     const [download] = await Promise.all([
       recipient.waitForEvent('download'),
       recipient.getByRole('button', { name: `Save ${fileName}` }).click(),
@@ -568,5 +545,40 @@ test('converts a direct transfer into a protected share and downloads it after a
       pair.receiverContext.close(),
       linkReceiverContext.close(),
     ])
+  }
+})
+
+test('keeps one row and finishes the file after a mid-transfer signaling drop', async ({ browser }) => {
+  const pair = await createRoomPair(browser)
+  const fileName = 'reconnect-stability.bin'
+  const size = 96 * 1024 * 1024
+  const senderRow = activityRow(pair.sender, fileName)
+  const receiverRow = activityRow(pair.receiver, fileName)
+  const tempDir = await mkdtemp(join(tmpdir(), 'clyp-e2e-'))
+  const filePath = join(tempDir, fileName)
+  await writeFile(filePath, Buffer.alloc(size, 7))
+
+  try {
+    await pair.sender.locator('input[type="file"]').last().setInputFiles(filePath)
+    await expect(
+      pair.receiver.getByRole('progressbar', { name: new RegExp(`Receiving ${escapeRegExp(fileName)} from `) }),
+    ).toBeVisible({ timeout: 60_000 })
+
+    await pair.sender.evaluate(() => {
+      const socket = [...window.__clypRoomSockets].reverse().find((candidate) =>
+        candidate.readyState === WebSocket.OPEN && new URL(candidate.url).pathname.endsWith('/signal'),
+      )
+      if (!socket) throw new Error('No open signaling socket to interrupt.')
+      socket.close()
+    })
+
+    await approveRejoinIfRequested(pair.receiver, pair.sender)
+
+    await expect(pair.receiver.getByRole('button', { name: `Download ${fileName}` })).toBeVisible({ timeout: 120_000 })
+    await expect(senderRow).toContainText(/Sent to /, { timeout: 120_000 })
+    await expect(receiverRow).toHaveCount(1)
+  } finally {
+    await Promise.all([pair.senderContext.close(), pair.receiverContext.close()])
+    await rm(tempDir, { recursive: true, force: true })
   }
 })

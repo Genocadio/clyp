@@ -1,10 +1,13 @@
 'use client'
 
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
-import { Check, FileUp, Files, Link2, Send, StickyNote, UserRound, X } from 'lucide-react'
+import { Check, FileUp, Files, Link2, Send, Settings2, StickyNote, UserRound, X } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { NoteEditor } from '@/components/ui/note-editor'
 import { SegmentedTabs } from '@/components/ui/segmented-tabs'
+import { Sheet } from '@/components/ui/sheet'
+import { Switch } from '@/components/ui/switch'
+import { TextField } from '@/components/ui/field'
 import { formatBytes } from '@/lib/format'
 import { appPath } from '@/lib/config/runtime-config'
 import type { RoomJoinRequest } from '@/lib/api/types'
@@ -111,6 +114,11 @@ export function ComposeForm({
   const [lifetimeSeconds] = useState<number>(LIFETIME_OPTIONS[1].seconds)
   const [errors, setErrors] = useState<FieldErrors>({})
   const [qrValue, setQrValue] = useState('')
+  const [optionsOpen, setOptionsOpen] = useState(false)
+  const [pinEnabled, setPinEnabled] = useState(false)
+  const [pinValue, setPinValue] = useState('')
+  const [pinSaving, setPinSaving] = useState(false)
+  const [pinError, setPinError] = useState<string | null>(null)
 
   const hasNote = noteText.trim().length > 0
   const hasContent = files.length > 0 || hasNote
@@ -136,6 +144,10 @@ export function ComposeForm({
     url.hash = `code=${reservation.roomCode}`
     setQrValue(url.toString())
   }, [reservation])
+
+  useEffect(() => {
+    if (reservation?.pinSet) setPinEnabled(true)
+  }, [reservation?.pinSet])
 
   useEffect(() => {
     if (!typing) return
@@ -180,6 +192,45 @@ export function ComposeForm({
       window.removeEventListener('drop', handleDrop)
     }
   }, [])
+
+  async function saveRoomPIN(pin: string): Promise<boolean> {
+    setPinSaving(true)
+    setPinError(null)
+    try {
+      await onSetRoomPIN(pin)
+      if (!pin) setPinValue('')
+      return true
+    } catch (caught) {
+      setPinError(caught instanceof Error ? caught.message : 'Could not set the PIN. Try again.')
+      return false
+    } finally {
+      setPinSaving(false)
+    }
+  }
+
+  async function closeOptions() {
+    if (pinEnabled) {
+      const alreadySet = Boolean(reservation?.pinSet)
+      if (pinValue.length > 0 && !PIN_PATTERN.test(pinValue)) {
+        setPinError('Enter 4 to 8 digits.')
+        return
+      }
+      if (pinValue.length === 0 && !alreadySet) {
+        setPinError('Enter a PIN of 4 to 8 digits.')
+        return
+      }
+      if (!(await saveRoomPIN(pinValue))) return
+    } else if (reservation?.pinSet) {
+      if (!(await saveRoomPIN(''))) return
+    }
+    setOptionsOpen(false)
+  }
+
+  function togglePIN(next: boolean) {
+    setPinEnabled(next)
+    setPinError(null)
+    if (!next && !reservation?.pinSet) setPinValue('')
+  }
 
   function openFilePicker() {
     filesInput.current?.click()
@@ -266,6 +317,21 @@ export function ComposeForm({
       className="flex min-h-0 flex-1 flex-col gap-6 md:grid md:grid-cols-2 md:items-center md:gap-12"
     >
       <section className="relative flex flex-col items-center gap-6">
+        {mode === 'files' ? (
+          <button
+            type="button"
+            onClick={() => {
+              setPinError(null)
+              setOptionsOpen(true)
+            }}
+            aria-label="Options"
+            title="Room options"
+            className="absolute top-0 right-0 z-10 inline-flex size-11 items-center justify-center rounded-full bg-background text-muted-foreground neu-raised transition-colors hover:text-foreground active:neu-pressed"
+          >
+            <Settings2 className="size-5" aria-hidden />
+          </button>
+        ) : null}
+
         {pendingRoomRequests.length > 0 ? (
           <>
             <p role="status" className="sr-only">
@@ -476,6 +542,38 @@ export function ComposeForm({
           </button>
         ) : null}
       </section>
+
+      <Sheet open={optionsOpen} onClose={() => void closeOptions()} title="Options">
+        <Switch
+          label="PIN"
+          hint="Ask receivers for a PIN before they can join this room."
+          checked={pinEnabled}
+          onChange={togglePIN}
+        />
+        {pinEnabled ? (
+          <TextField
+            id="compose-pin"
+            label="PIN"
+            type="password"
+            inputMode="numeric"
+            autoComplete="off"
+            maxLength={8}
+            placeholder="4 to 8 digits"
+            hint="4 to 8 digits. Receivers must type it before they join."
+            value={pinValue}
+            disabled={pinSaving}
+            error={pinError}
+            onChange={(event) => {
+              setPinValue(event.currentTarget.value.replace(/\D/g, ''))
+              setPinError(null)
+            }}
+          />
+        ) : pinError ? (
+          <p role="alert" className="text-sm text-destructive">
+            {pinError}
+          </p>
+        ) : null}
+      </Sheet>
 
       {dragging ? (
         <div className="pointer-events-none fixed inset-0 z-40 grid place-items-center bg-background/80 backdrop-blur-sm">

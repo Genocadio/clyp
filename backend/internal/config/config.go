@@ -49,6 +49,8 @@ const (
 	DefaultClaimsPerMinute          = 20
 	DefaultTransferCreatesPerMinute = 10
 	DefaultTransferJoinsPerMinute   = 5
+	DefaultRoomCreatesPerMinute     = 5
+	DefaultRoomJoinsPerMinute       = 5
 	DefaultPerCodeAttempts          = 60
 	DefaultPINFailures              = 5
 	DefaultPINBaseDelay             = time.Second
@@ -96,6 +98,10 @@ type RateLimits struct {
 	ClaimsPerMinute          int
 	TransferCreatesPerMinute int
 	TransferJoinsPerMinute   int
+	// RoomCreatesPerMinute bounds direct-room creation per client address.
+	RoomCreatesPerMinute int
+	// RoomJoinsPerMinute bounds room join requests per client address.
+	RoomJoinsPerMinute int
 	// PerCode bounds attempts against one code from one client over its
 	// discovery lifetime, so a single client cannot exhaust a code for others.
 	PerCode int
@@ -379,6 +385,8 @@ func (l *loader) rateLimits() RateLimits {
 		ClaimsPerMinute:          l.intValue("CLYP_RATE_LIMIT_CLAIMS_PER_MINUTE", DefaultClaimsPerMinute),
 		TransferCreatesPerMinute: l.intValue("CLYP_RATE_LIMIT_TRANSFER_CREATES_PER_MINUTE", DefaultTransferCreatesPerMinute),
 		TransferJoinsPerMinute:   l.intValue("CLYP_RATE_LIMIT_TRANSFER_JOINS_PER_MINUTE", DefaultTransferJoinsPerMinute),
+		RoomCreatesPerMinute:     l.intValue("CLYP_RATE_LIMIT_ROOM_CREATES_PER_MINUTE", DefaultRoomCreatesPerMinute),
+		RoomJoinsPerMinute:       l.intValue("CLYP_RATE_LIMIT_ROOM_JOINS_PER_MINUTE", DefaultRoomJoinsPerMinute),
 		PerCode:                  l.intValue("CLYP_RATE_LIMIT_PER_CODE", DefaultPerCodeAttempts),
 		PINFailures:              l.intValue("CLYP_RATE_LIMIT_PIN_FAILURES", DefaultPINFailures),
 		PINBaseDelay:             l.duration("CLYP_RATE_LIMIT_PIN_BASE_DELAY", DefaultPINBaseDelay),

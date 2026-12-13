@@ -11,6 +11,8 @@
 /frontend/*.tsbuildinfo
 /frontend/.env*
 /frontend/AGENTS.md
+/frontend/test-results/
+/frontend/playwright-report/
 
 /backend/bin/
 /backend/data/

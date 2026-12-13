@@ -16,7 +16,12 @@ export default defineConfig({
     acceptDownloads: true,
     trace: 'retain-on-failure',
     launchOptions: {
-      args: ['--use-fake-ui-for-media-stream', '--use-fake-device-for-media-stream'],
+      args: [
+        '--use-fake-ui-for-media-stream',
+        '--use-fake-device-for-media-stream',
+        // Two local peers cannot exchange host candidates while mDNS hides them.
+        '--disable-features=WebRtcHideLocalIpsWithMdns',
+      ],
     },
   },
 })
