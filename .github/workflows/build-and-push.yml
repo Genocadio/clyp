@@ -117,8 +117,7 @@ jobs:
           file: ./backend/Dockerfile
           tags: clyp:ci
           load: true
-          cache-from: type=gha,scope=check
-          cache-to: type=gha,scope=check,mode=max
+          cache-from: type=gha
 
       - name: Build subpath cloud image
         uses: docker/build-push-action@v7
@@ -129,8 +128,7 @@ jobs:
           build-args: |
             CLYP_BASE_PATH=/clyp
             CLYP_DEPLOYMENT=cloud
-          cache-from: type=gha,scope=check
-          cache-to: type=gha,scope=check,mode=max
+          cache-from: type=gha
 
   publish:
     name: Publish Docker Hub image
