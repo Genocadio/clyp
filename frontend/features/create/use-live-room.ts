@@ -27,11 +27,16 @@ const BUFFER_LOW = 256 * 1024
 const OPFS_STREAM_THRESHOLD_BYTES = 16 * 1024 * 1024 // Stream to OPFS above 16 MiB for mobile resume
 const HTTP_RELAY_TURN_THRESHOLD_BYTES = 4 * 1024 * 1024 // Auto-switch TURN relays >= 4 MiB to HTTP/2 stream
 const HTTP_RELAY_FALLBACK_DELAY_MS = 6000
-const RESUME_ACK_TIMEOUT_MS = 1500
+const RESUME_ACK_TIMEOUT_MS = 8000
 const RELAY_READY_TIMEOUT_MS = 8000
+const MAX_AUTO_RETRIES = 12 // Silent auto-resume attempts before a file is marked failed
+const DC_FAILURES_BEFORE_RELAY = 2 // Switch a file to the HTTP relay after repeated WebRTC drops
+const RESEND_DELAY_MS = 1000
+const INCOMING_STALE_MS = 5 * 60_000 // Keep a paused incoming row visible while the sender reconnects
+const ROOM_REJOIN_ATTEMPTS = 60 // Covers the server's 60 s read timeout before we leave the room
 const POLL_INTERVAL_MS = 1500
 const PEER_DISCONNECT_GRACE_MS = 5000
-const ROOM_RECONNECT_GRACE_MS = 30_000
+const ROOM_RECONNECT_GRACE_MS = 90_000
 
 function waitForBufferLow(channel: RTCDataChannel, limit: number): Promise<void> {
   if (channel.readyState !== 'open' || channel.bufferedAmount <= limit) {
@@ -258,13 +263,15 @@ async function detectTransportPath(connection: RTCPeerConnection): Promise<PeerT
   }
 }
 
-function makePartialKey(participantID: string, name: string, size: number): string {
-  return `${participantID}:${name}:${size}`
+// File identity must not include the sender's participant ID: a reconnecting
+// sender can get a new ID, and old rows would then appear as duplicates.
+function makeFileKey(name: string, size: number, sha256: string): string {
+  return sha256 ? `${name}:${size}:${sha256}` : `${name}:${size}`
 }
 
-function makeOpfsKey(roomID: string, participantID: string, name: string, size: number): string {
+function makeOpfsKey(roomID: string, name: string, size: number, sha256: string): string {
   let hash = 2166136261
-  const input = `${roomID}:${participantID}:${name}:${size}`
+  const input = `${roomID}:${name}:${size}:${sha256}`
   for (let i = 0; i < input.length; i++) {
     hash ^= input.charCodeAt(i)
     hash = Math.imul(hash, 16777619)
@@ -285,9 +292,7 @@ function uploadViaHttpRelay(
       return
     }
     const xhr = new XMLHttpRequest()
-    const onAbort = () => xhr.abort()
-    signal?.addEventListener('abort', onAbort, { once: true })
-    const cleanup = () => signal?.removeEventListener('abort', onAbort)
+    signal?.addEventListener('abort', () => xhr.abort(), { once: true })
     xhr.open('PUT', url, true)
     xhr.setRequestHeader('Authorization', `Bearer ${token}`)
     xhr.setRequestHeader('Content-Type', 'application/octet-stream')
@@ -297,7 +302,6 @@ function uploadViaHttpRelay(
       }
     }
     xhr.onload = () => {
-      cleanup()
       if (xhr.status >= 200 && xhr.status < 300) {
         onProgress(body.size)
         resolve()
@@ -305,14 +309,8 @@ function uploadViaHttpRelay(
         reject(new Error(`Relay upload failed (${xhr.status})`))
       }
     }
-    xhr.onerror = () => {
-      cleanup()
-      reject(new Error('Relay upload network error.'))
-    }
-    xhr.onabort = () => {
-      cleanup()
-      reject(new Error('Relay upload aborted.'))
-    }
+    xhr.onerror = () => reject(new Error('Relay upload network error.'))
+    xhr.onabort = () => reject(new Error('Relay upload aborted.'))
     xhr.send(body)
   })
 }
@@ -359,7 +357,15 @@ function updateProgress(
 ): void {
   setState((current) => ({
     ...current,
-    sentFiles: current.sentFiles.map((file) => (file.id === id ? { ...file, ...update } : file)),
+    // Never move the bar backwards: a retry can resume from a slightly lower confirmed offset.
+    sentFiles: current.sentFiles.map((file) => {
+      if (file.id !== id) return file
+      const next = { ...file, ...update }
+      if (typeof update.sentBytes === 'number' && update.sentBytes < file.sentBytes) {
+        next.sentBytes = file.sentBytes
+      }
+      return next
+    }),
   }))
 }
 
@@ -372,6 +378,29 @@ function updateIncomingProgress(
     ...current,
     incomingFiles: current.incomingFiles.map((file) => (file.id === id ? { ...file, ...update } : file)),
   }))
+}
+
+/** Inserts or refreshes an incoming entry so retries of the same file never render as duplicates. */
+function upsertIncomingProgress(
+  setState: Dispatch<SetStateAction<LiveRoomState>>,
+  entry: IncomingFileProgress,
+): void {
+  setState((current) => {
+    const existing = current.incomingFiles.find((file) => file.id === entry.id)
+    if (!existing) return { ...current, incomingFiles: [...current.incomingFiles, entry] }
+    return {
+      ...current,
+      incomingFiles: current.incomingFiles.map((file) =>
+        file.id === entry.id
+          ? {
+              ...entry,
+              startedAt: existing.startedAt,
+              receivedBytes: Math.max(existing.receivedBytes, entry.receivedBytes),
+            }
+          : file,
+      ),
+    }
+  })
 }
 
 function removeIncomingProgress(setState: Dispatch<SetStateAction<LiveRoomState>>, id: string): void {
@@ -412,7 +441,7 @@ export function useLiveRoom({ roomID, participantToken, files, initialReceivedFi
   const transferProgressRef = useRef(new Map<string, string>())
   const receivedBytesRef = useRef(initialReceivedFiles.reduce((total, file) => total + file.blob.size, 0))
   const receivedCountRef = useRef(initialReceivedFiles.length)
-  const receivedFileHashesRef = useRef(new Set(initialReceivedFiles.map((file) => `${file.name}:${file.blob.size}:${file.sha256}`)))
+  const receivedFileKeysRef = useRef(new Set(initialReceivedFiles.map((file) => makeFileKey(file.name, file.blob.size, file.sha256))))
   const disconnectRef = useRef<() => void>(() => undefined)
 
   useEffect(() => {
@@ -433,16 +462,53 @@ export function useLiveRoom({ roomID, participantToken, files, initialReceivedFi
     const sentToPeers = new Set<string>()
     const completedFileKeys = new Set<string>()
     const transferPeerFileKeys = new Map<string, string>()
-    const activePeerSends = new Set<string>()
-    const activeOutgoingByFile = new Map<string, { transferID: string; mode: 'webrtc' | 'http_relay'; abort: () => void }>()
-    const activeIncomingByPartialKey = new Map<string, { transferID: string; abort: () => void }>()
-    const relayFallbackPeers = new Set<string>()
     const pausedIncoming = new Map<string, PausedIncoming>()
     const resumeWaiters = new Map<string, (offset: number) => void>()
     const relayReadyWaiters = new Map<string, (offset: number) => void>()
     const relayCompleteWaiters = new Map<string, (ok: boolean) => void>()
     const activeRelayDownloads = new Set<string>()
+    // Sender: one send loop per participant (survives PeerState restarts) and per-file retry state.
+    const sendingParticipants = new Set<string>()
+    const resendRequested = new Set<string>()
+    const autoRetries = new Map<string, number>()
+    const inFlightModes = new Map<string, 'webrtc' | 'http_relay'>()
+    const activeRelayUploads = new Set<AbortController>()
+    // Receiver: per-file (sender:name:size) coordination so retries supersede instead of duplicating.
+    const pausePromises = new Map<string, Promise<void>>()
+    const relayAbortByKey = new Map<string, AbortController>()
+    const relayDoneByKey = new Map<string, Promise<void>>()
+    const incomingRemovalTimers = new Map<string, number>()
     let signalingChain = Promise.resolve()
+
+    function cancelIncomingRemoval(uiID: string) {
+      const timer = incomingRemovalTimers.get(uiID)
+      if (timer !== undefined) {
+        window.clearTimeout(timer)
+        incomingRemovalTimers.delete(uiID)
+      }
+    }
+
+    function scheduleIncomingRemoval(uiID: string) {
+      cancelIncomingRemoval(uiID)
+      incomingRemovalTimers.set(uiID, window.setTimeout(() => {
+        incomingRemovalTimers.delete(uiID)
+        removeIncomingProgress(setState, uiID)
+      }, INCOMING_STALE_MS))
+    }
+
+    function finishIncoming(uiID: string) {
+      cancelIncomingRemoval(uiID)
+      removeIncomingProgress(setState, uiID)
+    }
+
+    /** Stops any older attempt for the same file and waits until its partial data is safely paused. */
+    async function supersedeIncoming(partialKey: string) {
+      relayAbortByKey.get(partialKey)?.abort()
+      const relayDone = relayDoneByKey.get(partialKey)
+      if (relayDone) await relayDone
+      const pausing = pausePromises.get(partialKey)
+      if (pausing) await pausing
+    }
 
     function setConnection(connection: LiveRoomState['connection'], error?: string) {
       if (!active) return
@@ -544,11 +610,11 @@ export function useLiveRoom({ roomID, participantToken, files, initialReceivedFi
       }
     }
 
-    function waitForResumeOffset(transferID: string): Promise<number> {
+    function waitForResumeOffset(transferID: string): Promise<number | null> {
       return new Promise((resolve) => {
         const timer = window.setTimeout(() => {
           resumeWaiters.delete(transferID)
-          resolve(0)
+          resolve(null)
         }, RESUME_ACK_TIMEOUT_MS)
         resumeWaiters.set(transferID, (offset) => {
           window.clearTimeout(timer)
@@ -586,75 +652,99 @@ export function useLiveRoom({ roomID, participantToken, files, initialReceivedFi
       })
     }
 
-    async function sendFilesToPeer(participantID: string, peer: PeerState) {
-      const channel = peer.channel
-      const dcOpen = channel?.readyState === 'open'
-      const wsOpen = socket?.readyState === WebSocket.OPEN
-      const canRelay = (peer.httpRelayFallback || relayFallbackPeers.has(participantID)) && wsOpen
-      if ((!dcOpen && !canRelay) || activePeerSends.has(participantID)) return
-      activePeerSends.add(participantID)
-      peer.sendLock = true
+    function canSendTo(peer: PeerState | undefined): peer is PeerState {
+      if (!peer) return false
+      return peer.channel?.readyState === 'open' ||
+        (peer.httpRelayFallback && socket?.readyState === WebSocket.OPEN)
+    }
+
+    function requestResend(participantID: string) {
+      if (!active) return
+      if (sendingParticipants.has(participantID)) {
+        resendRequested.add(participantID)
+        return
+      }
+      window.setTimeout(() => void sendFilesToPeer(participantID), RESEND_DELAY_MS)
+    }
+
+    /** Records a failed attempt; returns true when the file should silently auto-resume. */
+    function noteAttemptFailure(peerFileKey: string, progressID: string): boolean {
+      const attempts = (autoRetries.get(peerFileKey) ?? 0) + 1
+      autoRetries.set(peerFileKey, attempts)
+      if (active && attempts <= MAX_AUTO_RETRIES) return true
+      updateProgress(setState, progressID, { status: 'failed' })
+      return false
+    }
+
+    async function sendFilesToPeer(participantID: string, _peerHint?: PeerState) {
+      if (!active) return
+      // Single-flight per participant: PeerState objects are replaced on reconnect, so a lock on
+      // the peer let several loops stream the same file at once (duplicate rows, jumping progress).
+      if (sendingParticipants.has(participantID)) {
+        resendRequested.add(participantID)
+        return
+      }
+      if (!canSendTo(peers.get(participantID))) return
+      sendingParticipants.add(participantID)
       let lastProgressUpdateAt = 0
       try {
-        if (dcOpen && peer.transportPath === 'unknown') {
-          peer.transportPath = await detectTransportPath(peer.connection)
-        }
         for (const [index, file] of filesRef.current.entries()) {
+          const peer = peers.get(participantID)
+          if (!active || !canSendTo(peer)) break
+          if (peer.channel?.readyState === 'open' && peer.transportPath === 'unknown') {
+            peer.transportPath = await detectTransportPath(peer.connection)
+          }
           if (file.size > MAX_DIRECT_FILE_BYTES) continue
           const fileID = `${file.name}:${file.size}:${file.lastModified}:${index}`
           const peerFileKey = `${participantID}:${fileID}`
-          if (sentToPeers.has(peerFileKey) || completedFileKeys.has(peerFileKey) || activeOutgoingByFile.has(peerFileKey)) {
-            continue
-          }
+          if (sentToPeers.has(peerFileKey) || completedFileKeys.has(peerFileKey)) continue
           sentToPeers.add(peerFileKey)
           const transferID = randomTransferID()
-          const progressID = `${participantID}:${fileID}`
-          const abortController = new AbortController()
+          const progressID = peerFileKey
           transferProgressRef.current.set(transferID, progressID)
           transferPeerFileKeys.set(transferID, peerFileKey)
-          setState((current) => ({
-            ...current,
-            sentFiles: [
-              ...current.sentFiles.filter((entry) => entry.id !== progressID),
-              {
-                id: progressID,
-                name: file.name,
-                peerID: participantID,
-                size: file.size,
-                sentBytes: 0,
-                status: 'sending',
-                startedAt: Date.now(),
-              },
-            ],
-          }))
+          setState((current) => {
+            const existing = current.sentFiles.find((entry) => entry.id === progressID)
+            const entry: LiveFileProgress = {
+              id: progressID,
+              name: file.name,
+              peerID: participantID,
+              size: file.size,
+              sentBytes: existing && existing.status !== 'sent' ? existing.sentBytes : 0,
+              status: 'sending',
+              startedAt: existing?.startedAt ?? Date.now(),
+            }
+            return {
+              ...current,
+              sentFiles: existing
+                ? current.sentFiles.map((item) => (item.id === progressID ? entry : item))
+                : [...current.sentFiles, entry],
+            }
+          })
           const transferStartedAt = Date.now()
           let activeMode: TransferTelemetry['mode'] = webrtcModeLabel(peer.transportPath)
-          const isCurrentTransfer = () => activeOutgoingByFile.get(peerFileKey)?.transferID === transferID
+          const relayAbort = new AbortController()
           try {
             const sha256 = file.size <= MAX_IN_MEMORY_DIRECT_BYTES ? await digest(file) : ''
-            const livePeer = peers.get(participantID) ?? peer
-            const canUseWebRTC = livePeer.channel?.readyState === 'open'
-            const turnSwitch = canUseWebRTC && livePeer.transportPath === 'turn' && file.size >= HTTP_RELAY_TURN_THRESHOLD_BYTES
+            const canUseWebRTC = peer.channel?.readyState === 'open'
+            const turnSwitch = canUseWebRTC && peer.transportPath === 'turn' && file.size >= HTTP_RELAY_TURN_THRESHOLD_BYTES
+            const unstableWebRTC = canUseWebRTC && (autoRetries.get(peerFileKey) ?? 0) >= DC_FAILURES_BEFORE_RELAY
             const preferHttpRelay =
               socket?.readyState === WebSocket.OPEN &&
-              (!canUseWebRTC || turnSwitch)
+              (!canUseWebRTC || turnSwitch || unstableWebRTC)
 
             if (preferHttpRelay) {
               activeMode = 'http_relay'
-              relayFallbackPeers.add(participantID)
-              activeOutgoingByFile.set(peerFileKey, {
-                transferID,
-                mode: 'http_relay',
-                abort: () => abortController.abort(),
-              })
-              if (turnSwitch) {
+              inFlightModes.set(peerFileKey, 'http_relay')
+              activeRelayUploads.add(relayAbort)
+              if (turnSwitch || unstableWebRTC) {
                 reportTransferEvent({
                   event: 'fallback',
                   mode: 'http_relay',
                   transfer_id: transferID,
                   peer_id: participantID,
                   size: file.size,
-                  reason: 'turn_large_file',
+                  reason: unstableWebRTC ? 'webrtc_unstable' : 'turn_large_file',
                 })
               }
               const readyPromise = waitForRelayReady(transferID)
@@ -683,7 +773,7 @@ export function useLiveRoom({ roomID, participantToken, files, initialReceivedFi
                 size: file.size,
                 resume_offset: clampedOffset,
               })
-              if (clampedOffset > 0 && isCurrentTransfer()) {
+              if (clampedOffset > 0) {
                 updateProgress(setState, progressID, { sentBytes: clampedOffset })
               }
               const payload = clampedOffset > 0 ? file.slice(clampedOffset) : file
@@ -691,26 +781,15 @@ export function useLiveRoom({ roomID, participantToken, files, initialReceivedFi
                 to: participantID,
                 size: payload.size,
               })
-              let maxSentBytes = clampedOffset
-              await uploadViaHttpRelay(
-                relayUrl,
-                participantToken,
-                payload,
-                (loaded) => {
-                  if (!isCurrentTransfer()) return
-                  const sentBytes = Math.max(maxSentBytes, Math.min(clampedOffset + loaded, file.size))
-                  maxSentBytes = sentBytes
-                  const now = Date.now()
-                  if (now - lastProgressUpdateAt >= 100 || sentBytes === file.size) {
-                    lastProgressUpdateAt = now
-                    updateProgress(setState, progressID, { sentBytes })
-                  }
-                },
-                abortController.signal,
-              )
-              if (isCurrentTransfer()) {
-                updateProgress(setState, progressID, { status: 'verifying', sentBytes: file.size })
-              }
+              await uploadViaHttpRelay(relayUrl, participantToken, payload, (loaded) => {
+                const sentBytes = Math.min(clampedOffset + loaded, file.size)
+                const now = Date.now()
+                if (now - lastProgressUpdateAt >= 100 || sentBytes === file.size) {
+                  lastProgressUpdateAt = now
+                  updateProgress(setState, progressID, { sentBytes })
+                }
+              }, relayAbort.signal)
+              updateProgress(setState, progressID, { status: 'verifying', sentBytes: file.size })
               const ok = await completePromise
               if (!ok) throw new Error('Receiver could not verify relayed file.')
               reportTransferEvent({
@@ -724,25 +803,19 @@ export function useLiveRoom({ roomID, participantToken, files, initialReceivedFi
                 duration_ms: Math.max(1, Date.now() - transferStartedAt),
               })
               completedFileKeys.add(peerFileKey)
-              if (isCurrentTransfer()) {
-                activeOutgoingByFile.delete(peerFileKey)
-                updateProgress(setState, progressID, { status: 'sent', sentBytes: file.size })
-              }
+              autoRetries.delete(peerFileKey)
               transferPeerFileKeys.delete(transferID)
               transferProgressRef.current.delete(transferID)
+              updateProgress(setState, progressID, { status: 'sent', sentBytes: file.size })
               continue
             }
 
-            const activeChannel = livePeer.channel
+            inFlightModes.set(peerFileKey, 'webrtc')
+            const activeChannel = peer.channel
             if (!activeChannel || activeChannel.readyState !== 'open') {
               throw new Error('Connection interrupted.')
             }
-            activeOutgoingByFile.set(peerFileKey, {
-              transferID,
-              mode: 'webrtc',
-              abort: () => abortController.abort(),
-            })
-            const resumePromise = file.size >= OPFS_STREAM_THRESHOLD_BYTES
+            const resumePromise: Promise<number | null> = file.size >= OPFS_STREAM_THRESHOLD_BYTES
               ? waitForResumeOffset(transferID)
               : Promise.resolve(0)
             activeChannel.send(JSON.stringify({
@@ -754,7 +827,9 @@ export function useLiveRoom({ roomID, participantToken, files, initialReceivedFi
               sha256,
               supports_resume: file.size >= OPFS_STREAM_THRESHOLD_BYTES,
             }))
-            const resumeOffset = Math.max(0, Math.min(await resumePromise, file.size))
+            const confirmedOffset = await resumePromise
+            if (confirmedOffset === null) throw new Error('Receiver did not confirm the resume offset.')
+            const resumeOffset = Math.max(0, Math.min(confirmedOffset, file.size))
             reportTransferEvent({
               event: resumeOffset > 0 ? 'resumed' : 'started',
               mode: activeMode,
@@ -763,34 +838,26 @@ export function useLiveRoom({ roomID, participantToken, files, initialReceivedFi
               size: file.size,
               resume_offset: resumeOffset,
             })
-            if (resumeOffset > 0 && isCurrentTransfer()) {
-              updateProgress(setState, progressID, { sentBytes: resumeOffset })
-            }
+            updateProgress(setState, progressID, { sentBytes: resumeOffset })
             activeChannel.bufferedAmountLowThreshold = BUFFER_LOW
-            const negotiatedMax = livePeer.connection.sctp?.maxMessageSize
+            const negotiatedMax = peer.connection.sctp?.maxMessageSize
             const chunkBytes =
               typeof negotiatedMax === 'number' && Number.isFinite(negotiatedMax) && negotiatedMax >= MIN_CHUNK_BYTES
                 ? Math.min(CHUNK_BYTES, Math.floor(negotiatedMax))
                 : MIN_CHUNK_BYTES
-            let maxSentBytes = resumeOffset
             for (let slabOffset = resumeOffset; slabOffset < file.size; slabOffset += SLAB_BYTES) {
-              if (!active || abortController.signal.aborted || activeChannel.readyState !== 'open') {
-                throw new Error('Connection interrupted.')
-              }
+              if (!active || activeChannel.readyState !== 'open') throw new Error('Connection interrupted.')
               const slab = await file.slice(slabOffset, Math.min(slabOffset + SLAB_BYTES, file.size)).arrayBuffer()
               for (let sub = 0; sub < slab.byteLength; sub += chunkBytes) {
                 if (activeChannel.bufferedAmount > BUFFER_HIGH) {
                   await waitForBufferLow(activeChannel, BUFFER_LOW)
                 }
-                if (!active || abortController.signal.aborted || activeChannel.readyState !== 'open') {
-                  throw new Error('Connection interrupted.')
-                }
+                if (!active || activeChannel.readyState !== 'open') throw new Error('Connection interrupted.')
                 const end = Math.min(sub + chunkBytes, slab.byteLength)
                 activeChannel.send(new Uint8Array(slab, sub, end - sub))
-                const sentBytes = Math.max(maxSentBytes, Math.min(slabOffset + end, file.size))
-                maxSentBytes = sentBytes
+                const sentBytes = Math.min(slabOffset + end, file.size)
                 const now = Date.now()
-                if (isCurrentTransfer() && (now - lastProgressUpdateAt >= 100 || sentBytes === file.size)) {
+                if (now - lastProgressUpdateAt >= 100 || sentBytes === file.size) {
                   lastProgressUpdateAt = now
                   updateProgress(setState, progressID, { sentBytes })
                 }
@@ -807,15 +874,9 @@ export function useLiveRoom({ roomID, participantToken, files, initialReceivedFi
               resume_offset: resumeOffset,
               duration_ms: Math.max(1, Date.now() - transferStartedAt),
             })
-            if (isCurrentTransfer()) {
-              activeOutgoingByFile.delete(peerFileKey)
-              updateProgress(setState, progressID, { status: 'verifying' })
-            }
+            updateProgress(setState, progressID, { status: 'verifying' })
           } catch (error) {
-            const stillCurrent = isCurrentTransfer()
-            if (stillCurrent) {
-              activeOutgoingByFile.delete(peerFileKey)
-            }
+            relayAbort.abort()
             reportTransferEvent({
               event: 'failed',
               mode: activeMode,
@@ -828,16 +889,23 @@ export function useLiveRoom({ roomID, participantToken, files, initialReceivedFi
             resumeWaiters.delete(transferID)
             relayReadyWaiters.delete(transferID)
             relayCompleteWaiters.delete(transferID)
-            if (stillCurrent) {
-              sentToPeers.delete(peerFileKey)
-              updateProgress(setState, progressID, { status: 'failed' })
-            }
+            sentToPeers.delete(peerFileKey)
             transferPeerFileKeys.delete(transferID)
+            transferProgressRef.current.delete(transferID)
+            // Keep the row in 'sending' and auto-resume from the receiver's saved offset.
+            if (noteAttemptFailure(peerFileKey, progressID)) resendRequested.add(participantID)
+            // Stop the loop: a dropped link would fail every remaining file the same way.
+            break
+          } finally {
+            inFlightModes.delete(peerFileKey)
+            activeRelayUploads.delete(relayAbort)
           }
         }
       } finally {
-        activePeerSends.delete(participantID)
-        peer.sendLock = false
+        sendingParticipants.delete(participantID)
+        if (resendRequested.delete(participantID) && active) {
+          window.setTimeout(() => void sendFilesToPeer(participantID), RESEND_DELAY_MS)
+        }
       }
     }
 
@@ -880,8 +948,9 @@ export function useLiveRoom({ roomID, participantToken, files, initialReceivedFi
         if (incoming) {
           const pausedTransfer = incoming
           const pausedWriter = pausedTransfer.opfsWriter
+          const pauseKey = pausedTransfer.partialKey
           if (pausedWriter && pausedTransfer.received > 0 && pausedTransfer.received < pausedTransfer.size) {
-            void pausedWriter.pause().then((savedOffset) => {
+            const pausing = pausedWriter.pause().then((savedOffset) => {
               if (savedOffset > 0 && savedOffset < pausedTransfer.size) {
                 reportTransferEvent({
                   event: 'paused',
@@ -892,7 +961,7 @@ export function useLiveRoom({ roomID, participantToken, files, initialReceivedFi
                   bytes: savedOffset,
                   reason: 'channel_closed',
                 })
-                pausedIncoming.set(pausedTransfer.partialKey, {
+                pausedIncoming.set(pauseKey, {
                   transferKey: pausedTransfer.transferKey,
                   name: pausedTransfer.name,
                   size: pausedTransfer.size,
@@ -902,25 +971,30 @@ export function useLiveRoom({ roomID, participantToken, files, initialReceivedFi
                   savedAt: Date.now(),
                 })
               }
+            }).catch(() => undefined)
+            pausePromises.set(pauseKey, pausing)
+            void pausing.finally(() => {
+              if (pausePromises.get(pauseKey) === pausing) pausePromises.delete(pauseKey)
             })
           } else if (pausedWriter) {
             void pausedWriter.abort()
           }
-          removeIncomingProgress(setState, pausedTransfer.id)
+          // Keep the row (with its progress) while the sender reconnects and resumes.
+          if (!pausedTransfer.discard) scheduleIncomingRemoval(pauseKey)
         }
         incoming = null
         for (const [transferID, peerFileKey] of transferPeerFileKeys) {
           if (!peerFileKey.startsWith(`${participantID}:`) || completedFileKeys.has(peerFileKey)) continue
-          // Do not interrupt or reset an active HTTP/2 server relay transfer when WebRTC flaps.
-          const activeOut = activeOutgoingByFile.get(peerFileKey)
-          if (activeOut?.mode === 'http_relay') continue
-          if (activeOut?.transferID === transferID) {
-            activeOutgoingByFile.delete(peerFileKey)
-          }
+          // Active send loops (WebRTC or HTTP relay) handle their own failure and retry.
+          if (inFlightModes.has(peerFileKey)) continue
+          // Fully sent but unacknowledged: resend (the receiver resumes from its saved offset).
           sentToPeers.delete(peerFileKey)
-          const progressID = transferProgressRef.current.get(transferID)
-          if (progressID) updateProgress(setState, progressID, { status: 'failed' })
           transferPeerFileKeys.delete(transferID)
+          const progressID = transferProgressRef.current.get(transferID)
+          transferProgressRef.current.delete(transferID)
+          if (progressID && noteAttemptFailure(peerFileKey, progressID)) {
+            updateProgress(setState, progressID, { status: 'sending' })
+          }
         }
         restartPeer(participantID, peer)
       }
@@ -949,11 +1023,11 @@ export function useLiveRoom({ roomID, participantToken, files, initialReceivedFi
               return
             }
             if (message.type === 'file_start') {
-              const duplicate = typeof message.name === 'string' &&
-                typeof message.size === 'number' &&
-                typeof message.sha256 === 'string' &&
-                message.sha256.length > 0 &&
-                receivedFileHashesRef.current.has(`${message.name}:${message.size}:${message.sha256}`)
+              const fileKey =
+                typeof message.name === 'string' && typeof message.size === 'number' && typeof message.sha256 === 'string'
+                  ? makeFileKey(message.name, message.size, message.sha256)
+                  : ''
+              const duplicate = fileKey !== '' && receivedFileKeysRef.current.has(fileKey)
               if (
                 incoming ||
                 typeof message.transfer_id !== 'string' ||
@@ -969,8 +1043,11 @@ export function useLiveRoom({ roomID, participantToken, files, initialReceivedFi
               }
               const contentType =
                 typeof message.content_type === 'string' ? message.content_type : 'application/octet-stream'
-              const partialKey = makePartialKey(participantID, message.name, message.size)
-              const transferKey = makeOpfsKey(roomID, participantID, message.name, message.size)
+              const partialKey = fileKey
+              const transferKey = makeOpfsKey(roomID, message.name, message.size, message.sha256)
+              // A retry of this file may still be finishing on another path; let it pause first.
+              await supersedeIncoming(partialKey)
+              cancelIncomingRemoval(partialKey)
               let opfsWriter: OpfsTransferWriter | null = null
               let resumeOffset = 0
               if (!duplicate && message.size >= OPFS_STREAM_THRESHOLD_BYTES) {
@@ -1001,6 +1078,8 @@ export function useLiveRoom({ roomID, participantToken, files, initialReceivedFi
                   throw new Error('This browser cannot stream files over 512 MB directly. Try Chrome, Edge, Firefox, or a link upload.')
                 }
               }
+              // The receiver already has this file: confirm its full size so the sender sends no bytes.
+              if (duplicate) resumeOffset = message.size
               if (message.supports_resume) {
                 try {
                   channel.send(JSON.stringify({
@@ -1034,23 +1113,15 @@ export function useLiveRoom({ roomID, participantToken, files, initialReceivedFi
               }
               incoming = transfer
               if (!duplicate) {
-                setState((current) => ({
-                  ...current,
-                  incomingFiles: [
-                    ...current.incomingFiles.filter(
-                      (f) => f.id !== transfer.id && !(f.fromID === participantID && f.name === transfer.name && f.size === transfer.size),
-                    ),
-                    {
-                      id: transfer.id,
-                      name: transfer.name,
-                      fromID: participantID,
-                      size: transfer.size,
-                      receivedBytes: resumeOffset,
-                      status: 'receiving',
-                      startedAt: transfer.startedAt,
-                    },
-                  ],
-                }))
+                upsertIncomingProgress(setState, {
+                  id: partialKey,
+                  name: transfer.name,
+                  fromID: participantID,
+                  size: transfer.size,
+                  receivedBytes: resumeOffset,
+                  status: 'receiving',
+                  startedAt: transfer.startedAt,
+                })
               }
               return
             }
@@ -1068,18 +1139,21 @@ export function useLiveRoom({ roomID, participantToken, files, initialReceivedFi
               }
               const transfer = incoming
               if (!transfer.discard) {
-                updateIncomingProgress(setState, transfer.id, { status: 'verifying', receivedBytes: transfer.received })
+                updateIncomingProgress(setState, transfer.partialKey, { status: 'verifying', receivedBytes: transfer.received })
               }
               const blob: Blob = transfer.opfsWriter
                 ? await transfer.opfsWriter.finish()
                 : new Blob(transfer.chunks, { type: transfer.contentType })
-              const valid = transfer.sha256 && globalThis.crypto?.subtle ? (await digest(blob)) === transfer.sha256 : true
+              const valid = transfer.discard || !transfer.sha256 || !globalThis.crypto?.subtle
+                ? true
+                : (await digest(blob)) === transfer.sha256
               if (!valid) {
                 if (!transfer.discard) {
                   receivedBytesRef.current -= transfer.size
                   receivedCountRef.current--
                 }
-                if (!transfer.discard) removeIncomingProgress(setState, transfer.id)
+                if (!transfer.discard) finishIncoming(transfer.partialKey)
+                pausedIncoming.delete(transfer.partialKey)
                 incoming = null
                 channel.send(JSON.stringify({ type: 'file_error', transfer_id: transfer.id }))
                 return
@@ -1098,12 +1172,12 @@ export function useLiveRoom({ roomID, participantToken, files, initialReceivedFi
                 sha256: transfer.sha256,
                 receivedAt: transfer.startedAt,
               }
-              if (transfer.sha256) {
-                receivedFileHashesRef.current.add(`${transfer.name}:${transfer.size}:${transfer.sha256}`)
-              }
+              // Track the identity even without a hash; a late resend must not add a second receipt.
+              receivedFileKeysRef.current.add(makeFileKey(transfer.name, transfer.size, transfer.sha256))
+              cancelIncomingRemoval(transfer.partialKey)
               setState((current) => ({
                 ...current,
-                incomingFiles: current.incomingFiles.filter((file) => file.id !== transfer.id),
+                incomingFiles: current.incomingFiles.filter((file) => file.id !== transfer.partialKey),
                 receivedFiles: [...current.receivedFiles, receivedFile],
               }))
               incoming = null
@@ -1119,14 +1193,21 @@ export function useLiveRoom({ roomID, participantToken, files, initialReceivedFi
               const progressID = typeof message.transfer_id === 'string'
                 ? transferProgressRef.current.get(message.transfer_id)
                 : undefined
-              if (progressID) {
-                updateProgress(setState, progressID, { status: message.type === 'file_complete' ? 'sent' : 'failed' })
-              }
               if (typeof message.transfer_id === 'string') {
                 const peerFileKey = transferPeerFileKeys.get(message.transfer_id)
                 if (peerFileKey) {
-                  if (message.type === 'file_complete') completedFileKeys.add(peerFileKey)
-                  else sentToPeers.delete(peerFileKey)
+                  if (message.type === 'file_complete') {
+                    completedFileKeys.add(peerFileKey)
+                    autoRetries.delete(peerFileKey)
+                    if (progressID) updateProgress(setState, progressID, { status: 'sent' })
+                  } else {
+                    // Checksum mismatch on the receiver: retry from scratch within the auto-retry budget.
+                    sentToPeers.delete(peerFileKey)
+                    if (progressID && noteAttemptFailure(peerFileKey, progressID)) {
+                      updateProgress(setState, progressID, { status: 'sending' })
+                      requestResend(participantID)
+                    }
+                  }
                   transferPeerFileKeys.delete(message.transfer_id)
                 }
                 transferProgressRef.current.delete(message.transfer_id)
@@ -1153,15 +1234,16 @@ export function useLiveRoom({ roomID, participantToken, files, initialReceivedFi
           const now = Date.now()
           if (!incoming.discard && now - lastIncomingProgressAt >= 100) {
             lastIncomingProgressAt = now
-            updateIncomingProgress(setState, incoming.id, { receivedBytes: incoming.received })
+            updateIncomingProgress(setState, incoming.partialKey, { receivedBytes: incoming.received })
           }
         }).catch((error: unknown) => {
           if (incoming) {
             if (incoming.opfsWriter) void incoming.opfsWriter.abort()
+            pausedIncoming.delete(incoming.partialKey)
             if (!incoming.discard) {
               receivedBytesRef.current -= incoming.size
               receivedCountRef.current--
-              removeIncomingProgress(setState, incoming.id)
+              scheduleIncomingRemoval(incoming.partialKey)
             }
           }
           incoming = null
@@ -1186,32 +1268,31 @@ export function useLiveRoom({ roomID, participantToken, files, initialReceivedFi
       ) {
         return
       }
-      const duplicate = sha256.length > 0 && receivedFileHashesRef.current.has(`${name}:${size}:${sha256}`)
+      const fileKey = makeFileKey(name, size, sha256)
+      const duplicate = receivedFileKeysRef.current.has(fileKey)
       if (!duplicate && (receivedCountRef.current >= MAX_DIRECT_FILES || receivedBytesRef.current + size > MAX_DIRECT_BYTES)) {
         sendSignal({ type: 'relay_ack', to: fromID, relay: { transfer_id: transferID, status: 'error' } })
         return
       }
       activeRelayDownloads.add(transferID)
-      const partialKey = makePartialKey(fromID, name, size)
-      const transferKey = makeOpfsKey(roomID, fromID, name, size)
-      const previousIncoming = activeIncomingByPartialKey.get(partialKey)
-      if (previousIncoming && previousIncoming.transferID !== transferID) {
-        previousIncoming.abort()
-      }
-      const abortController = new AbortController()
-      activeIncomingByPartialKey.set(partialKey, {
-        transferID,
-        abort: () => abortController.abort(),
-      })
-      const isCurrentIncoming = () => activeIncomingByPartialKey.get(partialKey)?.transferID === transferID
+      const partialKey = fileKey
+      const transferKey = makeOpfsKey(roomID, name, size, sha256)
+      let finishRelay: () => void = () => undefined
+      const relayDone = new Promise<void>((resolve) => { finishRelay = resolve })
       let opfsWriter: OpfsTransferWriter | null = null
       let resumeOffset = 0
       const chunks: ArrayBuffer[] = []
       const startedAt = Date.now()
       let received = 0
       let counted = false
+      const downloadAbort = new AbortController()
 
       try {
+        // Stop any older attempt of this same file (other path or earlier offer) before resuming.
+        await supersedeIncoming(partialKey)
+        relayAbortByKey.set(partialKey, downloadAbort)
+        relayDoneByKey.set(partialKey, relayDone)
+        cancelIncomingRemoval(partialKey)
         if (!duplicate && size >= OPFS_STREAM_THRESHOLD_BYTES && isOpfsWritableSupported()) {
           const paused = pausedIncoming.get(partialKey)
           if (paused && paused.offset > 0 && paused.offset < size) {
@@ -1230,28 +1311,22 @@ export function useLiveRoom({ roomID, participantToken, files, initialReceivedFi
             }
           }
         }
+        // The receiver already has this file: confirm its full size so the sender uploads no bytes.
+        if (duplicate) resumeOffset = size
         received = resumeOffset
         if (!duplicate) {
           receivedBytesRef.current += size
           receivedCountRef.current++
           counted = true
-          setState((current) => ({
-            ...current,
-            incomingFiles: [
-              ...current.incomingFiles.filter(
-                (f) => f.id !== transferID && !(f.fromID === fromID && f.name === name && f.size === size),
-              ),
-              {
-                id: transferID,
-                name,
-                fromID,
-                size,
-                receivedBytes: resumeOffset,
-                status: 'receiving',
-                startedAt,
-              },
-            ],
-          }))
+          upsertIncomingProgress(setState, {
+            id: partialKey,
+            name,
+            fromID,
+            size,
+            receivedBytes: resumeOffset,
+            status: 'receiving',
+            startedAt,
+          })
         }
 
         sendSignal({
@@ -1263,7 +1338,7 @@ export function useLiveRoom({ roomID, participantToken, files, initialReceivedFi
         const response = await fetch(api.roomRelayUrl(roomID, transferID), {
           headers: { Authorization: `Bearer ${participantToken}` },
           cache: 'no-store',
-          signal: abortController.signal,
+          signal: downloadAbort.signal,
         })
         if (!response.ok || !response.body) {
           throw new Error(`Relay download failed (${response.status})`)
@@ -1273,9 +1348,6 @@ export function useLiveRoom({ roomID, participantToken, files, initialReceivedFi
         while (true) {
           const { done, value } = await reader.read()
           if (done) break
-          if (abortController.signal.aborted || !isCurrentIncoming()) {
-            throw new Error('Relay download superseded.')
-          }
           if (!value || value.byteLength === 0) continue
           const buf = new Uint8Array(value).buffer
           if (opfsWriter) {
@@ -1285,22 +1357,24 @@ export function useLiveRoom({ roomID, participantToken, files, initialReceivedFi
           }
           received += buf.byteLength
           const now = Date.now()
-          if (!duplicate && isCurrentIncoming() && (now - lastProgressAt >= 100 || received >= size)) {
+          if (!duplicate && (now - lastProgressAt >= 100 || received >= size)) {
             lastProgressAt = now
-            updateIncomingProgress(setState, transferID, { receivedBytes: Math.min(received, size) })
+            updateIncomingProgress(setState, partialKey, { receivedBytes: Math.min(received, size) })
           }
         }
 
         if (received !== size) {
           throw new Error('Relayed file stream was incomplete.')
         }
-        if (!duplicate && isCurrentIncoming()) {
-          updateIncomingProgress(setState, transferID, { status: 'verifying', receivedBytes: received })
+        if (!duplicate) {
+          updateIncomingProgress(setState, partialKey, { status: 'verifying', receivedBytes: received })
         }
         const blob: Blob = opfsWriter
           ? await opfsWriter.finish()
           : new Blob(chunks, { type: contentType })
-        const valid = sha256 && globalThis.crypto?.subtle ? (await digest(blob)) === sha256 : true
+        const valid = duplicate || !sha256 || !globalThis.crypto?.subtle
+          ? true
+          : (await digest(blob)) === sha256
         if (!valid) {
           throw new Error('Relayed file checksum mismatch.')
         }
@@ -1314,14 +1388,12 @@ export function useLiveRoom({ roomID, participantToken, files, initialReceivedFi
             sha256,
             receivedAt: startedAt,
           }
-          if (sha256) {
-            receivedFileHashesRef.current.add(`${name}:${size}:${sha256}`)
-          }
+          // Track the identity even without a hash; a late resend must not add a second receipt.
+          receivedFileKeysRef.current.add(fileKey)
+          cancelIncomingRemoval(partialKey)
           setState((current) => ({
             ...current,
-            incomingFiles: current.incomingFiles.filter(
-              (file) => file.id !== transferID && !(file.fromID === fromID && file.name === name && file.size === size),
-            ),
+            incomingFiles: current.incomingFiles.filter((file) => file.id !== partialKey),
             receivedFiles: [...current.receivedFiles, receivedFile],
           }))
           if (size <= MAX_IN_MEMORY_DIRECT_BYTES) {
@@ -1329,21 +1401,12 @@ export function useLiveRoom({ roomID, participantToken, files, initialReceivedFi
           }
         }
         sendSignal({ type: 'relay_ack', to: fromID, relay: { transfer_id: transferID, status: 'complete' } })
-      } catch {
-        const stillCurrent = isCurrentIncoming()
+      } catch (error) {
+        const checksumFailed = error instanceof Error && error.message.includes('checksum')
         if (opfsWriter) {
-          if (stillCurrent && received > 0 && received < size) {
+          if (!checksumFailed && received > 0 && received < size) {
             const savedOffset = await opfsWriter.pause()
             if (savedOffset > 0 && savedOffset < size) {
-              reportTransferEvent({
-                event: 'paused',
-                mode: 'http_relay',
-                transfer_id: transferID,
-                peer_id: fromID,
-                size,
-                bytes: savedOffset,
-                reason: 'stream_interrupted',
-              })
               pausedIncoming.set(partialKey, {
                 transferKey,
                 name,
@@ -1355,24 +1418,22 @@ export function useLiveRoom({ roomID, participantToken, files, initialReceivedFi
               })
             }
           } else {
-            await opfsWriter.abort()
+            await opfsWriter.abort().catch(() => undefined)
+            pausedIncoming.delete(partialKey)
           }
         }
         if (counted) {
           receivedBytesRef.current -= size
           receivedCountRef.current--
-          if (stillCurrent) {
-            removeIncomingProgress(setState, transferID)
-          }
+          // Keep the row visible while the sender retries; a superseding attempt reuses it.
+          scheduleIncomingRemoval(partialKey)
         }
-        if (stillCurrent) {
-          sendSignal({ type: 'relay_ack', to: fromID, relay: { transfer_id: transferID, status: 'error' } })
-        }
+        sendSignal({ type: 'relay_ack', to: fromID, relay: { transfer_id: transferID, status: 'error' } })
       } finally {
-        if (isCurrentIncoming()) {
-          activeIncomingByPartialKey.delete(partialKey)
-        }
         activeRelayDownloads.delete(transferID)
+        if (relayAbortByKey.get(partialKey) === downloadAbort) relayAbortByKey.delete(partialKey)
+        if (relayDoneByKey.get(partialKey) === relayDone) relayDoneByKey.delete(partialKey)
+        finishRelay()
       }
     }
 
@@ -1385,20 +1446,15 @@ export function useLiveRoom({ roomID, participantToken, files, initialReceivedFi
         connection,
         candidates: [],
         sendLock: false,
-        httpRelayFallback: relayFallbackPeers.has(participantID),
+        httpRelayFallback: false,
         transportPath: 'unknown',
       }
       peers.set(participantID, peer)
-      if (peer.httpRelayFallback && socket?.readyState === WebSocket.OPEN) {
-        updateDataPeer(participantID, true)
-        void sendFilesToPeer(participantID, peer)
-      }
       peer.relayFallbackTimer = window.setTimeout(() => {
         peer.relayFallbackTimer = undefined
         if (!active || peers.get(participantID) !== peer) return
         if (peer.channel?.readyState !== 'open' && socket?.readyState === WebSocket.OPEN) {
           peer.httpRelayFallback = true
-          relayFallbackPeers.add(participantID)
           reportTransferEvent({
             event: 'fallback',
             mode: 'http_relay',
@@ -1427,7 +1483,6 @@ export function useLiveRoom({ roomID, participantToken, files, initialReceivedFi
         if (connection.connectionState === 'failed') {
           if (socket?.readyState === WebSocket.OPEN) {
             peer.httpRelayFallback = true
-            relayFallbackPeers.add(participantID)
             reportTransferEvent({
               event: 'fallback',
               mode: 'http_relay',
@@ -1623,7 +1678,7 @@ export function useLiveRoom({ roomID, participantToken, files, initialReceivedFi
       }
 
       let rejoin: { request: RoomJoinRequest; status_token: string } | null = null
-      for (let attempt = 0; active && attempt < 20; attempt++) {
+      for (let attempt = 0; active && attempt < ROOM_REJOIN_ATTEMPTS; attempt++) {
         try {
           rejoin = await api.requestRoomRejoin(roomID, participantToken)
           break
@@ -1718,15 +1773,18 @@ export function useLiveRoom({ roomID, participantToken, files, initialReceivedFi
       }
     }
 
+    function abortActiveTransfers() {
+      for (const controller of activeRelayUploads) controller.abort()
+      activeRelayUploads.clear()
+      for (const controller of relayAbortByKey.values()) controller.abort()
+    }
+
     function disconnect() {
       intentionalClose = true
       if (reconnectTimer) window.clearTimeout(reconnectTimer)
       clearSoloDeviceTimer()
       if (pendingTimer) window.clearInterval(pendingTimer)
-      for (const activeOut of activeOutgoingByFile.values()) activeOut.abort()
-      activeOutgoingByFile.clear()
-      for (const activeIn of activeIncomingByPartialKey.values()) activeIn.abort()
-      activeIncomingByPartialKey.clear()
+      abortActiveTransfers()
       socket?.close()
       for (const participantID of peers.keys()) closePeer(participantID)
       setConnection('disconnected')
@@ -1736,19 +1794,10 @@ export function useLiveRoom({ roomID, participantToken, files, initialReceivedFi
       for (const [participantID, peer] of peers) void sendFilesToPeer(participantID, peer)
     }
     retryFileRef.current = (fileID, participantID) => {
-      const existing = activeOutgoingByFile.get(fileID)
-      if (existing) {
-        existing.abort()
-        activeOutgoingByFile.delete(fileID)
-      }
       sentToPeers.delete(fileID)
       const peer = peers.get(participantID)
-      const canSend =
-        peer &&
-        (peer.channel?.readyState === 'open' ||
-          ((peer.httpRelayFallback || relayFallbackPeers.has(participantID)) && socket?.readyState === WebSocket.OPEN))
-      if (canSend) {
-        updateProgress(setState, fileID, { status: 'sending', sentBytes: 0, startedAt: Date.now() })
+      if (peer && (peer.channel?.readyState === 'open' || (peer.httpRelayFallback && socket?.readyState === WebSocket.OPEN))) {
+        updateProgress(setState, fileID, { status: 'sending' })
         void sendFilesToPeer(participantID, peer)
       }
     }
@@ -1771,11 +1820,8 @@ export function useLiveRoom({ roomID, participantToken, files, initialReceivedFi
       window.clearTimeout(reconnectTimer)
       window.clearInterval(pendingTimer)
       clearSoloDeviceTimer()
+      abortActiveTransfers()
       socket?.close()
-      for (const activeOut of activeOutgoingByFile.values()) activeOut.abort()
-      activeOutgoingByFile.clear()
-      for (const activeIn of activeIncomingByPartialKey.values()) activeIn.abort()
-      activeIncomingByPartialKey.clear()
       for (const participantID of peers.keys()) closePeer(participantID)
       for (const paused of pausedIncoming.values()) {
         void removeOpfsTransfer(paused.transferKey)
