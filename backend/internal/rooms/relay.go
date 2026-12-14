@@ -2,6 +2,7 @@ package rooms
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"math"
@@ -17,7 +18,7 @@ const (
 	maxRelayFileBytes = 10 << 30 // 10 GiB
 	relayJoinWait     = 35 * time.Second
 	relayAppearWait   = 15 * time.Second
-	relayCopyBufBytes = 64 << 10 // 64 KiB
+	relayCopyBufBytes = 256 << 10 // 256 KiB between the upload and the download
 )
 
 type RelayMeta struct {
@@ -117,11 +118,13 @@ func (h *Hub) logTransferTelemetry(p *peer, t *TransferTelemetry) {
 }
 
 type relayStream struct {
-	key           string
-	roomID        string
-	transferID    string
-	senderID      string
-	targetID      string
+	key        string
+	roomID     string
+	transferID string
+	senderID   string
+	targetID   string
+	// offset is the sender's resume point. The stream carries only bytes after it.
+	offset        int64
 	size          int64
 	pr            *io.PipeReader
 	pw            *io.PipeWriter
@@ -205,6 +208,16 @@ func (h *Hub) ServeRelayUpload(w http.ResponseWriter, r *http.Request, roomID, t
 		http.Error(w, "missing target participant", http.StatusBadRequest)
 		return
 	}
+	// offset is the resume point: the body holds only bytes after it.
+	offset := int64(0)
+	if rawOffset := strings.TrimSpace(r.URL.Query().Get("offset")); rawOffset != "" {
+		parsed, err := strconv.ParseInt(rawOffset, 10, 64)
+		if err != nil || parsed < 0 {
+			http.Error(w, "invalid offset", http.StatusBadRequest)
+			return
+		}
+		offset = parsed
+	}
 
 	declaredSize := r.ContentLength
 	if rawSize := strings.TrimSpace(r.URL.Query().Get("size")); rawSize != "" {
@@ -212,7 +225,7 @@ func (h *Hub) ServeRelayUpload(w http.ResponseWriter, r *http.Request, roomID, t
 			declaredSize = parsed
 		}
 	}
-	if declaredSize > maxRelayFileBytes {
+	if declaredSize > maxRelayFileBytes || offset+declaredSize > maxRelayFileBytes {
 		http.Error(w, "file exceeds relay size limit", http.StatusRequestEntityTooLarge)
 		return
 	}
@@ -269,6 +282,7 @@ func (h *Hub) ServeRelayUpload(w http.ResponseWriter, r *http.Request, roomID, t
 		transferID:   transferID,
 		senderID:     sender.id,
 		targetID:     target.id,
+		offset:       offset,
 		size:         declaredSize,
 		pr:           pr,
 		pw:           pw,
@@ -344,6 +358,7 @@ func (h *Hub) ServeRelayUpload(w http.ResponseWriter, r *http.Request, roomID, t
 		"from", sender.id,
 		"to", target.id,
 		"size", declaredSize,
+		"offset", offset,
 	)
 
 	// Cancel the pipe if the upload context drops.
@@ -424,6 +439,16 @@ func (h *Hub) ServeRelayDownload(w http.ResponseWriter, r *http.Request, roomID,
 		http.Error(w, "invalid transfer id", http.StatusBadRequest)
 		return
 	}
+	// The receiver asks to resume at an offset. It must match the sender's resume point.
+	requestedOffset := int64(0)
+	if rawOffset := strings.TrimSpace(r.URL.Query().Get("offset")); rawOffset != "" {
+		parsed, err := strconv.ParseInt(rawOffset, 10, 64)
+		if err != nil || parsed < 0 {
+			http.Error(w, "invalid offset", http.StatusBadRequest)
+			return
+		}
+		requestedOffset = parsed
+	}
 
 	now := h.now().UTC()
 	h.mu.Lock()
@@ -487,6 +512,11 @@ func (h *Hub) ServeRelayDownload(w http.ResponseWriter, r *http.Request, roomID,
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
+	if requestedOffset != stream.offset {
+		h.mu.Unlock()
+		http.Error(w, "relay offset mismatch", http.StatusConflict)
+		return
+	}
 	if stream.readerClaimed {
 		h.mu.Unlock()
 		http.Error(w, "relay already claimed", http.StatusConflict)
@@ -505,10 +535,16 @@ func (h *Hub) ServeRelayDownload(w http.ResponseWriter, r *http.Request, roomID,
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Accel-Buffering", "no")
+	status := http.StatusOK
 	if stream.size > 0 {
 		w.Header().Set("Content-Length", strconv.FormatInt(stream.size, 10))
 	}
-	w.WriteHeader(http.StatusOK)
+	if stream.offset > 0 && stream.size > 0 {
+		// The total file size is the sender's offset plus the remaining bytes.
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/*", stream.offset, stream.offset+stream.size-1))
+		status = http.StatusPartialContent
+	}
+	w.WriteHeader(status)
 
 	flusher, canFlush := w.(http.Flusher)
 	if canFlush {

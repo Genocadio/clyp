@@ -5,12 +5,22 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
 )
 
-func TestRoomRelayStreamsBetweenApprovedParticipants(t *testing.T) {
+type relayTestRoom struct {
+	hub        *Hub
+	roomID     string
+	hostToken  string
+	guestID    string
+	guestToken string
+}
+
+func newRelayTestRoom(t *testing.T) relayTestRoom {
+	t.Helper()
 	now := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
 	hub := NewHub(func() time.Time { return now })
 	created, err := hub.Create(context.Background())
@@ -42,8 +52,13 @@ func TestRoomRelayStreamsBetweenApprovedParticipants(t *testing.T) {
 	if err != nil {
 		t.Fatalf("join(guest) error = %v", err)
 	}
-	guestID := guestPeer.participantID
+	return relayTestRoom{hub: hub, roomID: created.Room.ID, hostToken: created.ParticipantToken, guestID: guestPeer.participantID, guestToken: guestToken}
+}
 
+func TestRoomRelayStreamsBetweenApprovedParticipants(t *testing.T) {
+	setup := newRelayTestRoom(t)
+	hub, roomID := setup.hub, setup.roomID
+	hostToken, guestID, guestToken := setup.hostToken, setup.guestID, setup.guestToken
 	payload := bytes.Repeat([]byte("clyp-relay-stream-test-0123456789"), 4096) // ~135 KiB
 
 	var wg sync.WaitGroup
@@ -54,15 +69,15 @@ func TestRoomRelayStreamsBetweenApprovedParticipants(t *testing.T) {
 
 	go func() {
 		defer wg.Done()
-		upReq := httptest.NewRequest(http.MethodPut, "/v1/rooms/"+created.Room.ID+"/relay/tr_1?to="+guestID, bytes.NewReader(payload))
+		upReq := httptest.NewRequest(http.MethodPut, "/v1/rooms/"+roomID+"/relay/tr_1?to="+guestID, bytes.NewReader(payload))
 		upReq.ContentLength = int64(len(payload))
-		hub.ServeRelayUpload(upRec, upReq, created.Room.ID, "tr_1", created.ParticipantToken)
+		hub.ServeRelayUpload(upRec, upReq, roomID, "tr_1", hostToken)
 	}()
 
 	go func() {
 		defer wg.Done()
-		downReq := httptest.NewRequest(http.MethodGet, "/v1/rooms/"+created.Room.ID+"/relay/tr_1", nil)
-		hub.ServeRelayDownload(downRec, downReq, created.Room.ID, "tr_1", guestToken)
+		downReq := httptest.NewRequest(http.MethodGet, "/v1/rooms/"+roomID+"/relay/tr_1", nil)
+		hub.ServeRelayDownload(downRec, downReq, roomID, "tr_1", guestToken)
 	}()
 
 	wg.Wait()
@@ -76,4 +91,73 @@ func TestRoomRelayStreamsBetweenApprovedParticipants(t *testing.T) {
 	if !bytes.Equal(downRec.Body.Bytes(), payload) {
 		t.Fatalf("relayed payload mismatch: got %d bytes, want %d bytes", downRec.Body.Len(), len(payload))
 	}
+}
+
+func TestRoomRelayResumesAtMatchingOffset(t *testing.T) {
+	setup := newRelayTestRoom(t)
+	payload := bytes.Repeat([]byte("clyp-relay-resume-test-0123456789"), 4096)
+	const offset = 1024
+	remaining := payload[offset:]
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	upRec := httptest.NewRecorder()
+	downRec := httptest.NewRecorder()
+
+	go func() {
+		defer wg.Done()
+		url := "/v1/rooms/" + setup.roomID + "/relay/tr_resume?to=" + setup.guestID +
+			"&offset=" + strconv.Itoa(offset) + "&size=" + strconv.Itoa(len(remaining))
+		upReq := httptest.NewRequest(http.MethodPut, url, bytes.NewReader(remaining))
+		upReq.ContentLength = int64(len(remaining))
+		setup.hub.ServeRelayUpload(upRec, upReq, setup.roomID, "tr_resume", setup.hostToken)
+	}()
+
+	go func() {
+		defer wg.Done()
+		downReq := httptest.NewRequest(http.MethodGet, "/v1/rooms/"+setup.roomID+"/relay/tr_resume?offset="+strconv.Itoa(offset), nil)
+		setup.hub.ServeRelayDownload(downRec, downReq, setup.roomID, "tr_resume", setup.guestToken)
+	}()
+
+	wg.Wait()
+
+	if upRec.Code != http.StatusNoContent {
+		t.Fatalf("upload status = %d, want 204 (body=%q)", upRec.Code, upRec.Body.String())
+	}
+	if downRec.Code != http.StatusPartialContent {
+		t.Fatalf("download status = %d, want 206 (body=%q)", downRec.Code, downRec.Body.String())
+	}
+	if !bytes.Equal(downRec.Body.Bytes(), remaining) {
+		t.Fatalf("resumed payload mismatch: got %d bytes, want %d bytes", downRec.Body.Len(), len(remaining))
+	}
+	wantRange := "bytes " + strconv.Itoa(offset) + "-" + strconv.Itoa(len(payload)-1) + "/*"
+	if got := downRec.Header().Get("Content-Range"); got != wantRange {
+		t.Fatalf("Content-Range = %q, want %q", got, wantRange)
+	}
+}
+
+func TestRoomRelayRejectsMismatchedOffset(t *testing.T) {
+	setup := newRelayTestRoom(t)
+	payload := bytes.Repeat([]byte("clyp-relay-offset-test-0123456789"), 1024)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		url := "/v1/rooms/" + setup.roomID + "/relay/tr_mismatch?to=" + setup.guestID
+		upReq := httptest.NewRequest(http.MethodPut, url, bytes.NewReader(payload)).WithContext(ctx)
+		upReq.ContentLength = int64(len(payload))
+		setup.hub.ServeRelayUpload(httptest.NewRecorder(), upReq, setup.roomID, "tr_mismatch", setup.hostToken)
+	}()
+
+	downRec := httptest.NewRecorder()
+	downReq := httptest.NewRequest(http.MethodGet, "/v1/rooms/"+setup.roomID+"/relay/tr_mismatch?offset=512", nil)
+	setup.hub.ServeRelayDownload(downRec, downReq, setup.roomID, "tr_mismatch", setup.guestToken)
+	if downRec.Code != http.StatusConflict {
+		t.Fatalf("download status = %d, want 409 (body=%q)", downRec.Code, downRec.Body.String())
+	}
+	cancel()
+	wg.Wait()
 }

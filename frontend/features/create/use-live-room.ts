@@ -11,6 +11,7 @@ import {
   resumeOpfsTransferWriter,
   type OpfsTransferWriter,
 } from '@/lib/session/opfs-stream'
+import { Sha256 } from '@/lib/session/sha256'
 import {
   MAX_DIRECT_BYTES,
   MAX_DIRECT_FILES,
@@ -18,9 +19,13 @@ import {
   MAX_IN_MEMORY_DIRECT_BYTES,
 } from '@/lib/validation'
 
-const CHUNK_BYTES = 32 * 1024
+const CHUNK_BYTES = 64 * 1024 // Starting DataChannel message size; grows on a fast link
 const MIN_CHUNK_BYTES = 16 * 1024
+const MAX_CHUNK_BYTES = 256 * 1024 // Must stay at or below MAX_INCOMING_CHUNK_BYTES
 const MAX_INCOMING_CHUNK_BYTES = 256 * 1024
+const CHUNK_GROWTH_BYTES = 2 * 1024 * 1024 // Clean send bytes needed before the chunk size doubles
+const HASH_SLICE_BYTES = 8 * 1024 * 1024 // File hashing reads slices, never the whole file at once
+const STALL_TIMEOUT_MS = 20_000 // No buffer drain for this long means the link is dead
 const SLAB_BYTES = 2 * 1024 * 1024
 const BUFFER_HIGH = 1024 * 1024
 const BUFFER_LOW = 256 * 1024
@@ -34,42 +39,52 @@ const DC_FAILURES_BEFORE_RELAY = 2 // Switch a file to the HTTP relay after repe
 const RESEND_DELAY_MS = 1000
 const INCOMING_STALE_MS = 5 * 60_000 // Keep a paused incoming row visible while the sender reconnects
 const ROOM_REJOIN_ATTEMPTS = 60 // Covers the server's 60 s read timeout before we leave the room
+const ICE_RESTART_DELAY_MS = 2000 // Try an ICE restart before rebuilding the peer connection
 const POLL_INTERVAL_MS = 1500
 const PEER_DISCONNECT_GRACE_MS = 5000
 const ROOM_RECONNECT_GRACE_MS = 90_000
 
-function waitForBufferLow(channel: RTCDataChannel, limit: number): Promise<void> {
+/**
+ * Waits until the DataChannel buffer drains below the limit.
+ * Returns false when the buffer does not drain in time: the link is stalled.
+ */
+function waitForBufferLow(channel: RTCDataChannel, limit: number, timeoutMs: number): Promise<boolean> {
   if (channel.readyState !== 'open' || channel.bufferedAmount <= limit) {
-    return Promise.resolve()
+    return Promise.resolve(true)
   }
   return new Promise((resolve) => {
     let pollTimer: number | null = null
-    const cleanup = () => {
+    let timeoutTimer: number | null = null
+    let settled = false
+    const onDrained = () => settle(true)
+    // A closed or failed channel is handled by the caller's readyState check.
+    const onInterrupted = () => settle(true)
+    function settle(drained: boolean) {
+      if (settled) return
+      settled = true
       if (pollTimer !== null) {
         window.clearInterval(pollTimer)
         pollTimer = null
       }
-      channel.removeEventListener('bufferedamountlow', onDone)
-      channel.removeEventListener('close', onDone)
-      channel.removeEventListener('error', onDone)
+      if (timeoutTimer !== null) {
+        window.clearTimeout(timeoutTimer)
+        timeoutTimer = null
+      }
+      channel.removeEventListener('bufferedamountlow', onDrained)
+      channel.removeEventListener('close', onInterrupted)
+      channel.removeEventListener('error', onInterrupted)
+      resolve(drained)
     }
-    const onDone = () => {
-      cleanup()
-      resolve()
-    }
-    channel.addEventListener('bufferedamountlow', onDone)
-    channel.addEventListener('close', onDone)
-    channel.addEventListener('error', onDone)
+    channel.addEventListener('bufferedamountlow', onDrained)
+    channel.addEventListener('close', onInterrupted)
+    channel.addEventListener('error', onInterrupted)
+    timeoutTimer = window.setTimeout(() => settle(false), timeoutMs)
     // Fallback poll guards against browsers (notably Firefox) occasionally missing bufferedamountlow.
     pollTimer = window.setInterval(() => {
       if (channel.readyState !== 'open' || channel.bufferedAmount <= limit) {
-        onDone()
+        settle(true)
       }
     }, 50)
-    if (channel.readyState !== 'open' || channel.bufferedAmount <= limit) {
-      cleanup()
-      resolve()
-    }
   })
 }
 
@@ -143,6 +158,7 @@ interface PeerState {
   relayFallbackTimer?: number
   httpRelayFallback: boolean
   transportPath: PeerTransportPath
+  iceRestarted?: boolean
 }
 
 interface PausedIncoming {
@@ -170,6 +186,7 @@ interface IncomingTransfer {
   sequence: number
   expectingBinary: boolean
   discard: boolean
+  hasher: Sha256 | null
 }
 
 interface RelayMeta {
@@ -183,7 +200,7 @@ interface RelayMeta {
 }
 
 interface TransferTelemetry {
-  event: 'path_selected' | 'fallback' | 'started' | 'resumed' | 'completed' | 'paused' | 'failed'
+  event: 'path_selected' | 'fallback' | 'started' | 'resumed' | 'completed' | 'paused' | 'failed' | 'ice_restart'
   mode: 'webrtc_lan' | 'webrtc_p2p' | 'webrtc_turn' | 'webrtc_unknown' | 'http_relay'
   transfer_id?: string
   peer_id?: string
@@ -269,6 +286,12 @@ function makeFileKey(name: string, size: number, sha256: string): string {
   return sha256 ? `${name}:${size}:${sha256}` : `${name}:${size}`
 }
 
+/** Reads the DTLS fingerprint line from an SDP. It stays the same across an ICE restart. */
+function sdpFingerprint(sdp: string): string {
+  const line = sdp.split(/\r\n|\n/).find((entry) => entry.startsWith('a=fingerprint:'))
+  return line ?? ''
+}
+
 function makeOpfsKey(roomID: string, name: string, size: number, sha256: string): string {
   let hash = 2166136261
   const input = `${roomID}:${name}:${size}:${sha256}`
@@ -348,6 +371,16 @@ function randomTransferID(): string {
 async function digest(blob: Blob): Promise<string> {
   if (!globalThis.crypto?.subtle) return ''
   return toHex(await crypto.subtle.digest('SHA-256', await blob.arrayBuffer()))
+}
+
+/** Hashes a file in slices, so a large file never sits in memory as one buffer. */
+async function digestFile(file: Blob): Promise<string> {
+  const hasher = new Sha256()
+  for (let offset = 0; offset < file.size; offset += HASH_SLICE_BYTES) {
+    const end = Math.min(offset + HASH_SLICE_BYTES, file.size)
+    hasher.update(new Uint8Array(await file.slice(offset, end).arrayBuffer()))
+  }
+  return hasher.hex()
 }
 
 function updateProgress(
@@ -610,6 +643,37 @@ export function useLiveRoom({ roomID, participantToken, files, initialReceivedFi
       }
     }
 
+    /**
+     * Starts an ICE restart on the live connection. The DataChannel survives,
+     * so an open transfer continues after a short pause and keeps its offset.
+     */
+    function tryIceRestart(participantID: string, peer: PeerState): boolean {
+      if (!active || !selfID || selfID >= participantID) return false
+      const connection = peer.connection
+      if (connection.connectionState === 'closed' || connection.signalingState === 'closed') return false
+      if (connection.signalingState !== 'stable') return false
+      peer.iceRestarted = true
+      try {
+        connection.restartIce()
+      } catch {
+        return false
+      }
+      reportTransferEvent({
+        event: 'ice_restart',
+        mode: webrtcModeLabel(peer.transportPath),
+        peer_id: participantID,
+      })
+      void connection.createOffer({ iceRestart: true })
+        .then((offer) => connection.setLocalDescription(offer))
+        .then(() => {
+          if (peers.get(participantID) !== peer) return
+          const description = connection.localDescription
+          if (description?.sdp) sendSignal({ type: 'offer', to: participantID, sdp: description.sdp })
+        })
+        .catch(() => restartPeer(participantID, peer))
+      return true
+    }
+
     function waitForResumeOffset(transferID: string): Promise<number | null> {
       return new Promise((resolve) => {
         const timer = window.setTimeout(() => {
@@ -725,7 +789,7 @@ export function useLiveRoom({ roomID, participantToken, files, initialReceivedFi
           let activeMode: TransferTelemetry['mode'] = webrtcModeLabel(peer.transportPath)
           const relayAbort = new AbortController()
           try {
-            const sha256 = file.size <= MAX_IN_MEMORY_DIRECT_BYTES ? await digest(file) : ''
+            const sha256 = file.size <= MAX_IN_MEMORY_DIRECT_BYTES ? await digestFile(file) : ''
             const canUseWebRTC = peer.channel?.readyState === 'open'
             const turnSwitch = canUseWebRTC && peer.transportPath === 'turn' && file.size >= HTTP_RELAY_TURN_THRESHOLD_BYTES
             const unstableWebRTC = canUseWebRTC && (autoRetries.get(peerFileKey) ?? 0) >= DC_FAILURES_BEFORE_RELAY
@@ -780,6 +844,8 @@ export function useLiveRoom({ roomID, participantToken, files, initialReceivedFi
               const relayUrl = api.roomRelayUrl(roomID, transferID, {
                 to: participantID,
                 size: payload.size,
+                // The server checks this offset against the receiver's resume point.
+                offset: clampedOffset,
               })
               await uploadViaHttpRelay(relayUrl, participantToken, payload, (loaded) => {
                 const sentBytes = Math.min(clampedOffset + loaded, file.size)
@@ -841,20 +907,39 @@ export function useLiveRoom({ roomID, participantToken, files, initialReceivedFi
             updateProgress(setState, progressID, { sentBytes: resumeOffset })
             activeChannel.bufferedAmountLowThreshold = BUFFER_LOW
             const negotiatedMax = peer.connection.sctp?.maxMessageSize
-            const chunkBytes =
+            // Grow toward the negotiated message size, but never past the receiver's limit.
+            const maxChunkBytes =
               typeof negotiatedMax === 'number' && Number.isFinite(negotiatedMax) && negotiatedMax >= MIN_CHUNK_BYTES
-                ? Math.min(CHUNK_BYTES, Math.floor(negotiatedMax))
-                : MIN_CHUNK_BYTES
+                ? Math.min(MAX_CHUNK_BYTES, Math.floor(negotiatedMax))
+                : CHUNK_BYTES
+            let chunkBytes = Math.min(CHUNK_BYTES, maxChunkBytes)
+            let unthrottledBytes = 0
+            let throttledWindows = 0
             for (let slabOffset = resumeOffset; slabOffset < file.size; slabOffset += SLAB_BYTES) {
               if (!active || activeChannel.readyState !== 'open') throw new Error('Connection interrupted.')
               const slab = await file.slice(slabOffset, Math.min(slabOffset + SLAB_BYTES, file.size)).arrayBuffer()
               for (let sub = 0; sub < slab.byteLength; sub += chunkBytes) {
                 if (activeChannel.bufferedAmount > BUFFER_HIGH) {
-                  await waitForBufferLow(activeChannel, BUFFER_LOW)
+                  const drained = await waitForBufferLow(activeChannel, BUFFER_LOW, STALL_TIMEOUT_MS)
+                  // The buffer stopped draining: treat the link as stalled and resume later.
+                  if (!drained) throw new Error('Transfer stalled.')
+                  unthrottledBytes = 0
+                  throttledWindows++
+                  // Two throttled windows in a row mean the chunk size is too big for this link.
+                  if (throttledWindows >= 2 && chunkBytes > MIN_CHUNK_BYTES) {
+                    chunkBytes = Math.max(MIN_CHUNK_BYTES, Math.floor(chunkBytes / 2))
+                    throttledWindows = 0
+                  }
                 }
                 if (!active || activeChannel.readyState !== 'open') throw new Error('Connection interrupted.')
                 const end = Math.min(sub + chunkBytes, slab.byteLength)
                 activeChannel.send(new Uint8Array(slab, sub, end - sub))
+                unthrottledBytes += end - sub
+                if (unthrottledBytes >= CHUNK_GROWTH_BYTES) {
+                  unthrottledBytes = 0
+                  throttledWindows = 0
+                  if (chunkBytes < maxChunkBytes) chunkBytes = Math.min(maxChunkBytes, chunkBytes * 2)
+                }
                 const sentBytes = Math.min(slabOffset + end, file.size)
                 const now = Date.now()
                 if (now - lastProgressUpdateAt >= 100 || sentBytes === file.size) {
@@ -1110,6 +1195,8 @@ export function useLiveRoom({ roomID, participantToken, files, initialReceivedFi
                 sequence: 0,
                 expectingBinary: false,
                 discard: duplicate,
+                // A resumed file misses its first bytes here, so it is verified from the blob instead.
+                hasher: !duplicate && message.sha256 !== '' && resumeOffset === 0 ? new Sha256() : null,
               }
               incoming = transfer
               if (!duplicate) {
@@ -1146,7 +1233,9 @@ export function useLiveRoom({ roomID, participantToken, files, initialReceivedFi
                 : new Blob(transfer.chunks, { type: transfer.contentType })
               const valid = transfer.discard || !transfer.sha256 || !globalThis.crypto?.subtle
                 ? true
-                : (await digest(blob)) === transfer.sha256
+                : transfer.hasher
+                  ? transfer.hasher.hex() === transfer.sha256
+                  : (await digest(blob)) === transfer.sha256
               if (!valid) {
                 if (!transfer.discard) {
                   receivedBytesRef.current -= transfer.size
@@ -1225,6 +1314,7 @@ export function useLiveRoom({ roomID, participantToken, files, initialReceivedFi
           ) {
             throw new Error('Incoming file chunk exceeds its declared size.')
           }
+          if (incoming.hasher) incoming.hasher.update(new Uint8Array(chunk))
           if (incoming.opfsWriter) {
             await incoming.opfsWriter.write(chunk)
           } else if (!incoming.discard) {
@@ -1281,6 +1371,7 @@ export function useLiveRoom({ roomID, participantToken, files, initialReceivedFi
       const relayDone = new Promise<void>((resolve) => { finishRelay = resolve })
       let opfsWriter: OpfsTransferWriter | null = null
       let resumeOffset = 0
+      let hasher: Sha256 | null = null
       const chunks: ArrayBuffer[] = []
       const startedAt = Date.now()
       let received = 0
@@ -1314,6 +1405,8 @@ export function useLiveRoom({ roomID, participantToken, files, initialReceivedFi
         // The receiver already has this file: confirm its full size so the sender uploads no bytes.
         if (duplicate) resumeOffset = size
         received = resumeOffset
+        // Hash as the bytes arrive; a resumed stream starts mid-file and is verified from the blob.
+        if (!duplicate && sha256 !== '' && resumeOffset === 0) hasher = new Sha256()
         if (!duplicate) {
           receivedBytesRef.current += size
           receivedCountRef.current++
@@ -1335,7 +1428,7 @@ export function useLiveRoom({ roomID, participantToken, files, initialReceivedFi
           relay: { transfer_id: transferID, offset: resumeOffset, status: 'ready' },
         })
 
-        const response = await fetch(api.roomRelayUrl(roomID, transferID), {
+        const response = await fetch(api.roomRelayUrl(roomID, transferID, { offset: resumeOffset }), {
           headers: { Authorization: `Bearer ${participantToken}` },
           cache: 'no-store',
           signal: downloadAbort.signal,
@@ -1350,6 +1443,7 @@ export function useLiveRoom({ roomID, participantToken, files, initialReceivedFi
           if (done) break
           if (!value || value.byteLength === 0) continue
           const buf = new Uint8Array(value).buffer
+          hasher?.update(new Uint8Array(buf))
           if (opfsWriter) {
             await opfsWriter.write(buf)
           } else if (!duplicate) {
@@ -1374,7 +1468,9 @@ export function useLiveRoom({ roomID, participantToken, files, initialReceivedFi
           : new Blob(chunks, { type: contentType })
         const valid = duplicate || !sha256 || !globalThis.crypto?.subtle
           ? true
-          : (await digest(blob)) === sha256
+          : hasher
+            ? hasher.hex() === sha256
+            : (await digest(blob)) === sha256
         if (!valid) {
           throw new Error('Relayed file checksum mismatch.')
         }
@@ -1478,6 +1574,7 @@ export function useLiveRoom({ roomID, participantToken, files, initialReceivedFi
             window.clearTimeout(peer.disconnectTimer)
             peer.disconnectTimer = undefined
           }
+          peer.iceRestarted = false
           return
         }
         if (connection.connectionState === 'failed') {
@@ -1505,13 +1602,19 @@ export function useLiveRoom({ roomID, participantToken, files, initialReceivedFi
         if (connection.connectionState === 'disconnected' && peer.disconnectTimer === undefined) {
           peer.disconnectTimer = window.setTimeout(() => {
             peer.disconnectTimer = undefined
-            if (
-              peers.get(participantID) === peer &&
-              connection.connectionState === 'disconnected'
-            ) {
-              restartPeer(participantID, peer)
+            if (peers.get(participantID) !== peer || connection.connectionState !== 'disconnected') return
+            // First try an ICE restart on the live connection, then rebuild the peer.
+            if (!peer.iceRestarted && tryIceRestart(participantID, peer)) {
+              peer.disconnectTimer = window.setTimeout(() => {
+                peer.disconnectTimer = undefined
+                if (peers.get(participantID) === peer && connection.connectionState !== 'connected') {
+                  restartPeer(participantID, peer)
+                }
+              }, PEER_DISCONNECT_GRACE_MS)
+              return
             }
-          }, PEER_DISCONNECT_GRACE_MS)
+            restartPeer(participantID, peer)
+          }, ICE_RESTART_DELAY_MS)
         }
       }
       if (selfID < participantID) {
@@ -1630,15 +1733,15 @@ export function useLiveRoom({ roomID, participantToken, files, initialReceivedFi
         return
       }
       const currentPeer = peers.get(message.from)
-      if (
-        message.type === 'offer' &&
-        currentPeer &&
-        (
-          ['failed', 'closed'].includes(currentPeer.connection.connectionState) ||
-          Boolean(currentPeer.connection.remoteDescription && currentPeer.channel?.readyState !== 'open')
-        )
-      ) {
-        closePeer(message.from)
+      if (message.type === 'offer' && message.sdp && currentPeer) {
+        // An ICE restart keeps the same DTLS fingerprint, so answer it on the live
+        // connection. A new fingerprint means a new peer connection: rebuild it.
+        const localFingerprint = sdpFingerprint(currentPeer.connection.localDescription?.sdp ?? '')
+        const offerFingerprint = sdpFingerprint(message.sdp)
+        const sameConnection = !localFingerprint || !offerFingerprint || localFingerprint === offerFingerprint
+        if (['failed', 'closed'].includes(currentPeer.connection.connectionState) || !sameConnection) {
+          closePeer(message.from)
+        }
       }
       const peer = ensurePeer(message.from)
       if (!peer) return

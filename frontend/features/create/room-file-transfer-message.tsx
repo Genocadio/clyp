@@ -3,7 +3,7 @@
 import { useState } from 'react'
 import { FileText, RotateCcw } from 'lucide-react'
 import { Button } from '@/components/ui/button'
-import { formatBytes, shortenFileName } from '@/lib/format'
+import { formatBytes, formatEta, formatSpeed, shortenFileName } from '@/lib/format'
 
 export interface RoomFileTransferMessageData {
   id: string
@@ -32,6 +32,12 @@ export function RoomFileTransferMessage({ transfer }: RoomFileTransferMessagePro
   const progressValue = transfer.status === 'sent' || transfer.status === 'verifying'
     ? transfer.size
     : transfer.bytes
+  const isActive = transfer.status === 'sending' || transfer.status === 'receiving'
+  // Average speed since the start stays steady, unlike a per-tick rate that jumps.
+  const elapsedSeconds = startedAt ? (Date.now() - startedAt) / 1000 : 0
+  const speed = isActive && elapsedSeconds >= 1 && transfer.bytes > 0 ? transfer.bytes / elapsedSeconds : 0
+  const remainingSeconds = speed > 0 ? Math.max(0, transfer.size - transfer.bytes) / speed : 0
+  const rateText = speed > 0 ? ` · ${formatSpeed(speed)} · ${formatEta(remainingSeconds)} left` : ''
   const statusText = transfer.status === 'queued'
     ? 'Waiting to send'
     : transfer.status === 'sent'
@@ -78,7 +84,7 @@ export function RoomFileTransferMessage({ transfer }: RoomFileTransferMessagePro
         </div>
         <div className="mt-1 flex items-center justify-between gap-3 text-[0.65rem] leading-4 text-muted-foreground">
           <span>{statusText}</span>
-          <span>{formatBytes(progressValue)} / {formatBytes(transfer.size)}</span>
+          <span>{formatBytes(progressValue)} / {formatBytes(transfer.size)}{rateText}</span>
         </div>
         <progress
           className="mt-1 block h-1 w-full accent-primary"
