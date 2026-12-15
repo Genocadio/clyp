@@ -271,22 +271,20 @@ func TestWriteChunkAdvancesOffset(t *testing.T) {
 		t.Fatalf("Create() error = %v", err)
 	}
 
-	if _, err := f.uploads.WriteChunk(context.Background(), upload.ID, 1, bytes.NewBufferString("hello"), 5); !errors.Is(err, service.ErrOffsetMismatch) {
-		t.Errorf("WriteChunk(wrong offset) error = %v, want ErrOffsetMismatch", err)
+	// Chunks may arrive out of order. Progress stays at 0 until the first gap
+	// is filled, then it jumps over the stored tail.
+	upload = f.write(t, upload.ID, 5, "world")
+	if upload.Offset != 0 {
+		t.Errorf("Offset after tail chunk = %d, want 0", upload.Offset)
 	}
 
 	upload = f.write(t, upload.ID, 0, "hello")
-	if upload.Offset != 5 {
-		t.Errorf("Offset = %d, want 5", upload.Offset)
-	}
-
-	if _, err := f.uploads.WriteChunk(context.Background(), upload.ID, 5, bytes.NewBufferString("world!!"), 7); !errors.Is(err, service.ErrChunkTooLarge) {
-		t.Errorf("WriteChunk(too large) error = %v, want ErrChunkTooLarge", err)
-	}
-
-	upload = f.write(t, upload.ID, 5, "world")
 	if upload.Offset != 10 {
-		t.Errorf("Offset = %d, want 10", upload.Offset)
+		t.Errorf("Offset after head chunk = %d, want 10", upload.Offset)
+	}
+
+	if _, err := f.uploads.WriteChunk(context.Background(), upload.ID, 6, bytes.NewBufferString("world!!"), 7); !errors.Is(err, service.ErrChunkTooLarge) {
+		t.Errorf("WriteChunk(too large) error = %v, want ErrChunkTooLarge", err)
 	}
 
 	got, err := f.uploads.Get(context.Background(), upload.ID)

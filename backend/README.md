@@ -101,6 +101,7 @@ under `data/`. Cloud mode defaults to S3-compatible storage and requires
 | `CLYP_S3_SECRET_KEY` | — | MinIO/S3 secret key |
 | `CLYP_S3_SESSION_TOKEN` | — | Optional temporary credential token |
 | `CLYP_S3_REGION` | `us-east-1` | Must match the MinIO/S3 deployment region |
+| `CLYP_S3_PRESIGN_DOWNLOADS` | `true` | Redirect downloads to a signed URL served through the app domain at `/s3/`. Set it to `false` to stream every download directly from the API |
 | `CLYP_MAX_FILE_SIZE` | `250MB` | Per-file limit |
 | `CLYP_MAX_FILES_PER_SHARE` | `20` | Files per share |
 | `CLYP_MAX_SHARE_SIZE` | `500MB` | Total share size |
@@ -148,14 +149,27 @@ For S3/MinIO, configure the endpoint with an `http://` or `https://` scheme.
 Create the bucket before starting the API and worker; the application checks
 that it exists but will not create it or change its policy. The credentials
 need bucket listing/location access and object read, write, and delete access;
-large-object writes also use S3 multipart operations. In-progress chunks and
-metadata are stored under the reserved `.__clyp-internal/` prefix and excluded
-from normal object listing. Keep bucket versioning disabled, or configure a
-version-expiration lifecycle policy: deleting an object in a versioned bucket
-can leave older versions stored. Use reasonably sized upload chunks (for
-example, 5 MiB or larger) to avoid excessive temporary objects. The current
-storage adapter serializes writes within one process, so run one API instance
-until cross-instance upload locking is implemented.
+large-object writes also use S3 multipart operations. Upload chunks that line
+up with the 16 MiB part grid become S3 parts directly, so completing an upload
+only commits the part list. Chunks with other boundaries are stored as small
+fragment objects under the reserved `.__clyp-internal/` prefix, joined into
+their part at completion, and excluded from normal object listing. Keep bucket
+versioning disabled, or configure a version-expiration lifecycle policy:
+deleting an object in a versioned bucket can leave older versions stored. Also
+add a lifecycle rule that aborts incomplete multipart uploads after a few days,
+so a crash cannot leave billed parts behind.
+
+The current storage adapter serializes writes within one process, so run one
+API instance until cross-instance upload locking is implemented.
+
+With `CLYP_S3_PRESIGN_DOWNLOADS=true` the download endpoint answers with a
+`302` to `/s3/<bucket>/<key>` on the app domain. The API proxies that request
+to the S3 endpoint, so the browser stays on the app domain and the bucket
+needs no public address, TLS certificate, or CORS rule. The storage server
+still checks the signature, and the proxy allows only `GET` and `HEAD`. This is
+made for MinIO or S3 on the same server or internal network. Set
+`CLYP_S3_PRESIGN_DOWNLOADS=false` to keep every download on the server stream,
+where the API reads the bytes from storage and sends them to the client.
 
 The API and worker expose `/healthz` for liveness and `/readyz` for readiness;
 readiness checks the database and writable object storage. The worker's

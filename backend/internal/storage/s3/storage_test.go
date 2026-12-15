@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"net/http"
 	"net/url"
 	"os"
 	"strconv"
@@ -77,11 +78,12 @@ func TestMinIOLifecycle(t *testing.T) {
 	})
 
 	cfg := Config{
-		Endpoint:  endpoint,
-		Bucket:    bucket,
-		AccessKey: accessKey,
-		SecretKey: secretKey,
-		Region:    region,
+		Endpoint:         endpoint,
+		Bucket:           bucket,
+		AccessKey:        accessKey,
+		SecretKey:        secretKey,
+		Region:           region,
+		PresignDownloads: true,
 	}
 	backend, err := New(ctx, cfg)
 	if err != nil {
@@ -96,8 +98,8 @@ func TestMinIOLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BeginUpload() error = %v", err)
 	}
-	if _, err := backend.WriteChunk(ctx, handle, 1, strings.NewReader("x"), 1); !errors.Is(err, storage.ErrOffsetMismatch) {
-		t.Errorf("WriteChunk(wrong offset) error = %v, want ErrOffsetMismatch", err)
+	if _, err := backend.WriteChunk(ctx, handle, 0, strings.NewReader("x"), 12); !errors.Is(err, storage.ErrSizeExceeded) {
+		t.Errorf("WriteChunk(oversized) error = %v, want ErrSizeExceeded", err)
 	}
 	if _, err := backend.WriteChunk(ctx, handle, 0, strings.NewReader("short"), 6); err == nil {
 		t.Fatal("WriteChunk(short body) error = nil, want an error")
@@ -154,6 +156,54 @@ func TestMinIOLifecycle(t *testing.T) {
 	}
 	if string(content) != "hello world" {
 		t.Errorf("Get() content = %q, want %q", content, "hello world")
+	}
+
+	presigned, err := restarted.PresignGet(ctx, key, time.Minute, "attachment; filename=\"hello.txt\"")
+	if err != nil {
+		t.Fatalf("PresignGet() error = %v", err)
+	}
+	if !strings.Contains(presigned, key) || !strings.Contains(presigned, "X-Amz-Signature") {
+		t.Errorf("PresignGet() = %q, want a signed URL for %q", presigned, key)
+	}
+	presignedResponse, err := http.Get(presigned)
+	if err != nil {
+		t.Fatalf("GET presigned URL: %v", err)
+	}
+	presignedBody, err := io.ReadAll(presignedResponse.Body)
+	if err != nil {
+		t.Fatalf("read presigned body: %v", err)
+	}
+	if err := presignedResponse.Body.Close(); err != nil {
+		t.Fatalf("close presigned body: %v", err)
+	}
+	if presignedResponse.StatusCode != http.StatusOK || string(presignedBody) != "hello world" {
+		t.Errorf("presigned GET = %d %q, want 200 %q", presignedResponse.StatusCode, presignedBody, "hello world")
+	}
+	if disposition := presignedResponse.Header.Get("Content-Disposition"); !strings.Contains(disposition, "hello.txt") {
+		t.Errorf("presigned Content-Disposition = %q, want the requested filename", disposition)
+	}
+
+	// Resume and seek send Range to the same URL. A pre-signed GET signs the
+	// host and query only, so S3 must answer a partial request itself instead
+	// of making the server relay those bytes.
+	rangeRequest, err := http.NewRequestWithContext(ctx, http.MethodGet, presigned, nil)
+	if err != nil {
+		t.Fatalf("new presigned range request: %v", err)
+	}
+	rangeRequest.Header.Set("Range", "bytes=6-10")
+	presignedRange, err := http.DefaultClient.Do(rangeRequest)
+	if err != nil {
+		t.Fatalf("GET presigned URL with Range: %v", err)
+	}
+	presignedRangeBody, err := io.ReadAll(presignedRange.Body)
+	if err != nil {
+		t.Fatalf("read presigned range body: %v", err)
+	}
+	if err := presignedRange.Body.Close(); err != nil {
+		t.Fatalf("close presigned range body: %v", err)
+	}
+	if presignedRange.StatusCode != http.StatusPartialContent || string(presignedRangeBody) != "world" {
+		t.Errorf("presigned range GET = %d %q, want 206 %q", presignedRange.StatusCode, presignedRangeBody, "world")
 	}
 
 	rangeReader, err := restarted.GetRange(ctx, key, 6, 5)
@@ -240,5 +290,52 @@ func TestMinIOLifecycle(t *testing.T) {
 	}
 	if largeInfo.Size != largeSize {
 		t.Errorf("large object size = %d, want %d", largeInfo.Size, largeSize)
+	}
+
+	// Aligned chunks become S3 parts directly, and they may arrive in any
+	// order. Completion then only commits the part list.
+	const multipartSize = 40 << 20
+	multipart, err := restarted.BeginUpload(ctx, "shares/shr_minio/items/itm_multipart", storage.UploadOptions{Size: multipartSize})
+	if err != nil {
+		t.Fatalf("BeginUpload(multipart) error = %v", err)
+	}
+	const partSize = 16 << 20
+	body := make([]byte, multipartSize)
+	for index := range body {
+		body[index] = byte(index % 251)
+	}
+	for _, offset := range []int64{partSize, 0, 2 * partSize} {
+		length := int64(partSize)
+		if offset+length > multipartSize {
+			length = multipartSize - offset
+		}
+		multipart, err = restarted.WriteChunk(ctx, multipart, offset, bytes.NewReader(body[offset:offset+length]), length)
+		if err != nil {
+			t.Fatalf("WriteChunk(multipart, offset %d) error = %v", offset, err)
+		}
+	}
+	if multipart.Offset != multipartSize {
+		t.Fatalf("multipart offset = %d, want %d", multipart.Offset, multipartSize)
+	}
+	multipartInfo, err := restarted.CompleteUpload(ctx, multipart)
+	if err != nil {
+		t.Fatalf("CompleteUpload(multipart) error = %v", err)
+	}
+	if multipartInfo.Size != multipartSize {
+		t.Errorf("multipart object size = %d, want %d", multipartInfo.Size, multipartSize)
+	}
+	multipartReader, err := restarted.Get(ctx, "shares/shr_minio/items/itm_multipart")
+	if err != nil {
+		t.Fatalf("Get(multipart) error = %v", err)
+	}
+	multipartContent, err := io.ReadAll(multipartReader)
+	if err != nil {
+		t.Fatalf("ReadAll(multipart) error = %v", err)
+	}
+	if err := multipartReader.Close(); err != nil {
+		t.Fatalf("Close(multipart) error = %v", err)
+	}
+	if !bytes.Equal(multipartContent, body) {
+		t.Errorf("multipart content does not match the uploaded bytes")
 	}
 }

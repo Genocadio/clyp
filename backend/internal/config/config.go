@@ -162,6 +162,9 @@ type ObjectStorage struct {
 	S3SecretKey    string
 	S3SessionToken string
 	S3Region       string
+	// S3PresignDownloads lets downloads redirect to a signed bucket URL. Turn
+	// it off when the bucket endpoint is not reachable from a browser.
+	S3PresignDownloads bool
 }
 
 // Worker contains background worker settings.
@@ -349,6 +352,8 @@ func (l *loader) objectStorage(mode Mode) ObjectStorage {
 		S3SecretKey:    strings.TrimSpace(envString("CLYP_S3_SECRET_KEY", "")),
 		S3SessionToken: strings.TrimSpace(envString("CLYP_S3_SESSION_TOKEN", "")),
 		S3Region:       strings.TrimSpace(envString("CLYP_S3_REGION", "us-east-1")),
+
+		S3PresignDownloads: l.boolValue("CLYP_S3_PRESIGN_DOWNLOADS", true),
 	}
 
 	switch cfg.Driver {

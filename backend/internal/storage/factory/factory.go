@@ -17,12 +17,13 @@ func Open(ctx context.Context, cfg config.ObjectStorage, dataDir string) (storag
 		return filesystem.New(dataDir)
 	case "s3":
 		return s3.New(ctx, s3.Config{
-			Endpoint:     cfg.S3Endpoint,
-			Bucket:       cfg.S3Bucket,
-			AccessKey:    cfg.S3AccessKey,
-			SecretKey:    cfg.S3SecretKey,
-			SessionToken: cfg.S3SessionToken,
-			Region:       cfg.S3Region,
+			Endpoint:         cfg.S3Endpoint,
+			Bucket:           cfg.S3Bucket,
+			AccessKey:        cfg.S3AccessKey,
+			SecretKey:        cfg.S3SecretKey,
+			SessionToken:     cfg.S3SessionToken,
+			Region:           cfg.S3Region,
+			PresignDownloads: cfg.S3PresignDownloads,
 		})
 	default:
 		return nil, fmt.Errorf("storage: unsupported driver %q", cfg.Driver)

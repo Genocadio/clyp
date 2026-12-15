@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"clyp.app/backend/internal/storage"
@@ -237,8 +238,11 @@ func TestOffsetAndSizeValidation(t *testing.T) {
 		t.Fatalf("WriteChunk() error = %v", err)
 	}
 
-	if _, err := s.WriteChunk(ctx, handle, 5, strings.NewReader("x"), 1); !errors.Is(err, storage.ErrOffsetMismatch) {
-		t.Errorf("WriteChunk(wrong offset) error = %v, want ErrOffsetMismatch", err)
+	// A chunk past the gap is stored, but progress stops at the gap.
+	if updated, err := s.WriteChunk(ctx, handle, 5, strings.NewReader("x"), 1); err != nil {
+		t.Errorf("WriteChunk(gap offset) error = %v", err)
+	} else if updated.Offset != 3 {
+		t.Errorf("Offset after gap chunk = %d, want 3", updated.Offset)
 	}
 	if _, err := s.WriteChunk(ctx, handle, 3, strings.NewReader("12345678"), 8); !errors.Is(err, storage.ErrSizeExceeded) {
 		t.Errorf("WriteChunk(too large) error = %v, want ErrSizeExceeded", err)
@@ -372,5 +376,58 @@ func TestCanceledContext(t *testing.T) {
 
 	if _, err := s.BeginUpload(ctx, "shares/shr_cancel/items/itm_cancel", storage.UploadOptions{Size: 1}); !errors.Is(err, context.Canceled) {
 		t.Errorf("BeginUpload() error = %v, want context.Canceled", err)
+	}
+}
+
+// TestOutOfOrderChunksFinalize checks that chunks written in reverse order and
+// in parallel produce the same object as an in-order upload.
+func TestOutOfOrderChunksFinalize(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStorage(t)
+	key := "shares/shr_ooo/items/itm_ooo"
+	content := []byte("hello world")
+
+	handle, err := s.BeginUpload(ctx, key, storage.UploadOptions{Size: int64(len(content))})
+	if err != nil {
+		t.Fatalf("BeginUpload() error = %v", err)
+	}
+
+	var wg sync.WaitGroup
+	for _, part := range []struct {
+		offset int64
+		body   string
+	}{{6, "world"}, {0, "hello "}} {
+		wg.Add(1)
+		go func(offset int64, body string) {
+			defer wg.Done()
+			if _, err := s.WriteChunk(ctx, handle, offset, strings.NewReader(body), int64(len(body))); err != nil {
+				t.Errorf("WriteChunk(%d) error = %v", offset, err)
+			}
+		}(part.offset, part.body)
+	}
+	wg.Wait()
+
+	handle, err = s.ResumeUpload(ctx, handle.ID)
+	if err != nil {
+		t.Fatalf("ResumeUpload() error = %v", err)
+	}
+	if handle.Offset != int64(len(content)) {
+		t.Fatalf("Offset = %d, want %d", handle.Offset, len(content))
+	}
+	if _, err := s.CompleteUpload(ctx, handle); err != nil {
+		t.Fatalf("CompleteUpload() error = %v", err)
+	}
+
+	reader, err := s.Get(ctx, key)
+	if err != nil {
+		t.Fatalf("Get() error = %v", err)
+	}
+	defer reader.Close()
+	got, err := io.ReadAll(reader)
+	if err != nil {
+		t.Fatalf("ReadAll() error = %v", err)
+	}
+	if string(got) != string(content) {
+		t.Fatalf("object = %q, want %q", got, content)
 	}
 }

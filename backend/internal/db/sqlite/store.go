@@ -50,7 +50,11 @@ func Open(path string) (*Store, error) {
 	if strings.Contains(dsn, "?") {
 		separator = "&"
 	}
-	dsn += separator + "_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)"
+	// synchronous=NORMAL is safe with WAL: a power loss can drop the last
+	// transactions but cannot corrupt the file, and it removes an fsync per
+	// commit. The cache and memory map keep hot pages out of the read path.
+	dsn += separator + "_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)" +
+		"&_pragma=synchronous(NORMAL)&_pragma=cache_size(-16000)&_pragma=mmap_size(268435456)"
 
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {

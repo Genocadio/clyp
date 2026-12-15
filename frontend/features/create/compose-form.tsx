@@ -1,7 +1,7 @@
 'use client'
 
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
-import { Check, FileUp, Files, Link2, Send, Settings2, StickyNote, UserRound, X } from 'lucide-react'
+import { Check, FileUp, Files, Link2, Send, SlidersHorizontal, StickyNote, UserRound, X } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { NoteEditor } from '@/components/ui/note-editor'
 import { SegmentedTabs } from '@/components/ui/segmented-tabs'
@@ -317,21 +317,6 @@ export function ComposeForm({
       className="flex min-h-0 flex-1 flex-col gap-6 md:grid md:grid-cols-2 md:items-center md:gap-12"
     >
       <section className="relative flex flex-col items-center gap-6">
-        {mode === 'files' ? (
-          <button
-            type="button"
-            onClick={() => {
-              setPinError(null)
-              setOptionsOpen(true)
-            }}
-            aria-label="Options"
-            title="Room options"
-            className="absolute top-0 right-0 z-10 inline-flex size-11 items-center justify-center rounded-full bg-background text-muted-foreground neu-raised transition-colors hover:text-foreground active:neu-pressed"
-          >
-            <Settings2 className="size-5" aria-hidden />
-          </button>
-        ) : null}
-
         {pendingRoomRequests.length > 0 ? (
           <>
             <p role="status" className="sr-only">
@@ -492,7 +477,21 @@ export function ComposeForm({
         ) : null}
         {error}
 
-        <div className="flex items-center justify-center self-center rounded-full bg-background p-2 neu-raised">
+        <div className="flex items-center gap-2 self-center rounded-full bg-background p-2 neu-raised">
+          {mode === 'files' ? (
+            <button
+              type="button"
+              onClick={() => {
+                setPinError(null)
+                setOptionsOpen(true)
+              }}
+              aria-label="Options"
+              title="Room options"
+              className="grid size-14 place-items-center rounded-full bg-background text-foreground neu-raised transition-colors active:neu-pressed hover:text-primary"
+            >
+              <SlidersHorizontal className="size-5" aria-hidden />
+            </button>
+          ) : null}
           <Button
             type="submit"
             size="icon-lg"
@@ -546,7 +545,7 @@ export function ComposeForm({
       <Sheet open={optionsOpen} onClose={() => void closeOptions()} title="Options">
         <Switch
           label="PIN"
-          hint="Ask receivers for a PIN before they can join this room."
+          hint="Ask receivers for a PIN before they can join this room. A correct PIN approves them without your action."
           checked={pinEnabled}
           onChange={togglePIN}
         />
@@ -559,7 +558,7 @@ export function ComposeForm({
             autoComplete="off"
             maxLength={8}
             placeholder="4 to 8 digits"
-            hint="4 to 8 digits. Receivers must type it before they join."
+            hint="4 to 8 digits. Receivers who type it join without waiting for approval."
             value={pinValue}
             disabled={pinSaving}
             error={pinError}

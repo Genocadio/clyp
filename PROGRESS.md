@@ -150,8 +150,8 @@ after the latest changes.
 - Cloud mode defaults to S3-compatible storage. Set `CLYP_S3_ENDPOINT`,
   `CLYP_S3_BUCKET`, `CLYP_S3_ACCESS_KEY`, and `CLYP_S3_SECRET_KEY`; buckets are
   provisioned externally and must permit bucket listing/location, object
-  read/write/delete, and multipart writes. The MinIO adapter stores resumable
-  upload manifests and chunks under `.__clyp-internal/`.
+  read/write/delete, and multipart writes. The MinIO adapter keeps the
+  multipart upload and its manifests under `.__clyp-internal/`.
 - A combined `backend/internal/db.Repository` composes domain repositories so share
   creation and capability issuance commit in one transaction.
 - Capabilities persist only a SHA-256 token hash. Plaintext management tokens
@@ -264,6 +264,26 @@ authenticating.
 
 ## Change log
 
+- 2026-12-15 — Signed S3 downloads now go through the app domain at `/s3/`.
+  The API proxies `GET` and `HEAD` to the S3 endpoint and restores the storage
+  `Host` header, so the signature still checks. Path-style bucket addressing is
+  enabled. MinIO can stay internal with no public address, TLS certificate, or
+  CORS rule.
+- 2026-12-15 — A correct PIN on an active room now approves the guest without
+  sender action. Inactive rooms still wait for sender approval.
+- 2026-12-15 — The options button moved back into the send pill, left of Send.
+- 2026-12-14 — S3 uploads now stream straight into a multipart upload. A chunk
+  that starts on a part boundary and fills whole 16 MiB parts becomes one S3
+  part, so completing an upload only commits the part list and moves no data.
+  Chunks with other boundaries are kept as small fragment objects and joined
+  into their part at completion. Completion lists and checks the parts before
+  it commits. Added a benchmark for upload, finalize, and download on both the
+  filesystem and S3 backends.
+- 2026-12-14 — S3 downloads can redirect to a signed bucket URL, so file bytes
+  do not pass through the API twice. `GET /v1/downloads/{id}` answers `302`
+  when the backend signs URLs, and the filesystem backend keeps streaming the
+  bytes itself. `CLYP_S3_PRESIGN_DOWNLOADS` turns it off for buckets a browser
+  cannot reach.
 - 2026-12-08 — Added the S3-compatible storage adapter for MinIO. Cloud mode now
   selects it by default and requires explicit bucket credentials; local mode
   keeps filesystem storage. Resumable chunks and manifests persist in the

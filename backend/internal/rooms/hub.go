@@ -706,6 +706,7 @@ func (h *Hub) RequestJoinWithName(code, pin, requesterName string) (JoinRequest,
 	pinHash := state.pinHash
 	h.mu.Unlock()
 
+	pinVerified := false
 	if pinHash != "" {
 		if pin == "" {
 			return JoinRequest{}, "", "", ErrPINRequired
@@ -717,6 +718,7 @@ func (h *Hub) RequestJoinWithName(code, pin, requesterName string) (JoinRequest,
 		if !matches {
 			return JoinRequest{}, "", "", ErrInvalidPIN
 		}
+		pinVerified = true
 	}
 
 	now = h.now().UTC()
@@ -730,7 +732,7 @@ func (h *Hub) RequestJoinWithName(code, pin, requesterName string) (JoinRequest,
 	if state.pinHash != pinHash {
 		return JoinRequest{}, "", "", ErrPINChanged
 	}
-	return h.newJoinLocked(state, now, nil, requesterName)
+	return h.newJoinLocked(state, now, nil, requesterName, pinVerified)
 }
 
 func (h *Hub) RequestRejoin(roomID, participantToken string) (JoinRequest, string, error) {
@@ -748,7 +750,7 @@ func (h *Hub) RequestRejoin(roomID, participantToken string) (JoinRequest, strin
 	}
 	// Returning members who were already approved in this room rejoin without re-approval.
 	member.rejoinApproved = true
-	request, statusToken, _, err := h.newJoinLocked(state, now, member, "")
+	request, statusToken, _, err := h.newJoinLocked(state, now, member, "", false)
 	if err != nil {
 		return JoinRequest{}, "", err
 	}
@@ -758,7 +760,7 @@ func (h *Hub) RequestRejoin(roomID, participantToken string) (JoinRequest, strin
 	return record.request, statusToken, nil
 }
 
-func (h *Hub) newJoinLocked(state *roomState, now time.Time, existing *participant, requesterName string) (JoinRequest, string, string, error) {
+func (h *Hub) newJoinLocked(state *roomState, now time.Time, existing *participant, requesterName string, pinVerified bool) (JoinRequest, string, string, error) {
 	pending := 0
 	for _, record := range state.requests {
 		if record.request.Status == "pending" && now.Before(record.request.ExpiresAt) {
@@ -810,7 +812,11 @@ func (h *Hub) newJoinLocked(state *roomState, now time.Time, existing *participa
 	}
 	if existing == nil {
 		autoApprove := false
-		if state.active && state.mode == "quick_send" {
+		if state.active && pinVerified {
+			// A correct room PIN replaces sender approval.
+			autoApprove = true
+			request.Status = "approved"
+		} else if state.active && state.mode == "quick_send" {
 			connectedGuests := 0
 			for _, member := range state.participants {
 				if member.id != state.hostID && member.connected {

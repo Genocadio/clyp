@@ -7,6 +7,8 @@ import (
 	"io"
 	"mime"
 	"net/http"
+	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -30,6 +32,20 @@ type DownloadReader interface {
 	ItemForLease(ctx context.Context, leaseID, shareID string) (sessions.Item, error)
 	Open(ctx context.Context, item sessions.Item, offset, length int64) (io.ReadCloser, int64, error)
 }
+
+// DownloadPresigner can hand out a direct storage URL. It is optional: a
+// backend without it keeps streaming through this server.
+type DownloadPresigner interface {
+	Presign(ctx context.Context, item sessions.Item, ttl time.Duration, disposition string) (string, bool, error)
+}
+
+// presignTTL bounds how long a direct download link stays valid. A download
+// that starts inside the window may run past it.
+const presignTTL = 15 * time.Minute
+
+// StorageProxyPrefix is the same-origin path the API mounts in front of the
+// object storage, so signed download links work on the app domain.
+const StorageProxyPrefix = "/s3"
 
 // DownloadCompleter commits a lease and records the download.
 type DownloadCompleter interface {
@@ -127,7 +143,28 @@ func GetDownload(svc DownloadReader) http.HandlerFunc {
 			return
 		}
 
-		offset, length, partial, err := parseRangeHeader(r.Header.Get("Range"), item.Size)
+		// A backend that can sign a direct link serves the bytes itself, so the
+		// file does not pass through this server twice. The client follows the
+		// redirect and keeps its lease for the completion call.
+		if presigner, ok := svc.(DownloadPresigner); ok {
+			if target, signed, err := presigner.Presign(r.Context(), item, presignTTL, contentDisposition(item.Name)); err == nil && signed {
+				w.Header().Set("Cache-Control", "no-store")
+				http.Redirect(w, r, storageProxyURL(r, target), http.StatusFound)
+				return
+			}
+		}
+
+		// A stable tag lets a resuming client send If-Range, so a changed file
+		// is never resumed into a wrong half.
+		etag := fmt.Sprintf(`"%s-%d"`, item.ID, item.Size)
+		w.Header().Set("ETag", etag)
+		rangeHeader := r.Header.Get("Range")
+		if ifRange := strings.TrimSpace(r.Header.Get("If-Range")); ifRange != "" && ifRange != etag {
+			// The client's copy is stale: send the whole file instead of a range.
+			rangeHeader = ""
+		}
+
+		offset, length, partial, err := parseRangeHeader(rangeHeader, item.Size)
 		if err != nil {
 			w.Header().Set("Content-Range", "bytes */"+strconv.FormatInt(item.Size, 10))
 			writeError(w, http.StatusRequestedRangeNotSatisfiable, "invalid_range", "the requested range is not satisfiable")
@@ -164,6 +201,14 @@ func GetDownload(svc DownloadReader) http.HandlerFunc {
 
 		// The response is already committed; a failed copy means the client saw
 		// a truncated transfer and can retry with the same lease.
+		//
+		// A plain file over a whole-object response goes through io.Copy so the
+		// HTTP server can use sendfile. CopyN would hide the *os.File behind a
+		// limit reader and force a user-space copy of every byte.
+		if file, ok := reader.(*os.File); ok && served == item.Size && offset == 0 {
+			_, _ = io.Copy(w, file)
+			return
+		}
 		_, _ = io.CopyN(w, reader, served)
 	}
 }
@@ -265,6 +310,28 @@ func parseRangeHeader(header string, size int64) (offset, length int64, partial 
 		to = size - 1
 	}
 	return from, to - from + 1, true, nil
+}
+
+// storageProxyURL moves a signed storage URL onto the app origin and under the
+// storage proxy path. The signature, path suffix, and query stay the same, and
+// the proxy restores the storage host, so the storage server still accepts it.
+func storageProxyURL(r *http.Request, target string) string {
+	parsed, err := url.Parse(target)
+	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
+		return target
+	}
+	scheme := "http"
+	if r.TLS != nil {
+		scheme = "https"
+	}
+	if proto := strings.TrimSpace(strings.Split(r.Header.Get("X-Forwarded-Proto"), ",")[0]); proto == "http" || proto == "https" {
+		scheme = proto
+	}
+	proxied := scheme + "://" + r.Host + StorageProxyPrefix + parsed.EscapedPath()
+	if parsed.RawQuery != "" {
+		proxied += "?" + parsed.RawQuery
+	}
+	return proxied
 }
 
 func contentDisposition(name string) string {

@@ -345,6 +345,25 @@ func (s *Service) Open(ctx context.Context, item sessions.Item, offset, length i
 	return reader, length, err
 }
 
+// Presign returns a direct storage URL for an item when the backend can sign
+// one. The bool is false when the backend must stream the bytes itself, so the
+// caller keeps the server relay. Inline text and direct-delivery items are
+// never presigned.
+func (s *Service) Presign(ctx context.Context, item sessions.Item, ttl time.Duration, disposition string) (string, bool, error) {
+	presigner, ok := s.storage.(storage.Presigner)
+	if !ok {
+		return "", false, nil
+	}
+	if item.Delivery == sessions.DeliveryDirect || item.Kind == sessions.ItemKindText || item.StorageKey == "" {
+		return "", false, nil
+	}
+	target, err := presigner.PresignGet(ctx, item.StorageKey, ttl, disposition)
+	if err != nil {
+		return "", false, err
+	}
+	return target, true, nil
+}
+
 // Complete commits the lease and counts the logical download against the
 // share's limit in one transaction.
 func (s *Service) Complete(ctx context.Context, leaseID, shareID string) (downloads.Lease, sessions.Share, error) {

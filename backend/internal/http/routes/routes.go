@@ -25,14 +25,18 @@ type Deps struct {
 	Instrument func(http.Handler) http.Handler
 	// Web serves the static frontend export for non-API paths. Optional in tests.
 	Web http.Handler
+	// StorageProxy forwards signed storage paths on the app origin to the
+	// object storage endpoint. Optional; without it storage must be reachable
+	// by the browser.
+	StorageProxy http.Handler
 
 	CreateShare http.HandlerFunc
 
 	// ManagementAuth returns middleware enforcing a management permission.
 	ManagementAuth func(capabilities.Permission) func(http.Handler) http.Handler
 
-	GetShare    http.HandlerFunc
-	CloseShare  http.HandlerFunc
+	GetShare           http.HandlerFunc
+	CloseShare         http.HandlerFunc
 	RevokeShare        http.HandlerFunc
 	ExtendShare        http.HandlerFunc
 	UpdateShare        http.HandlerFunc
@@ -119,6 +123,7 @@ type Deps struct {
 	SignalRoom              http.HandlerFunc
 	RelayRoomUpload         http.HandlerFunc
 	RelayRoomDownload       http.HandlerFunc
+	RelayRoomStatus         http.HandlerFunc
 	NearbyWS                http.HandlerFunc
 }
 
@@ -375,6 +380,9 @@ func New(d Deps) http.Handler {
 		if d.RelayRoomDownload != nil {
 			r.Get("/rooms/{roomID}/relay/{transferID}", d.RelayRoomDownload)
 		}
+		if d.RelayRoomStatus != nil {
+			r.Get("/rooms/{roomID}/relay/{transferID}/status", d.RelayRoomStatus)
+		}
 		if d.NearbyWS != nil {
 			r.Get("/nearby/ws", d.NearbyWS)
 		}
@@ -401,6 +409,12 @@ func New(d Deps) http.Handler {
 			}
 		})
 	})
+
+	if d.StorageProxy != nil {
+		// Signed URLs use the storage path without the bucket fixed in the
+		// route, so strip only the proxy prefix before forwarding.
+		r.Handle("/s3/*", http.StripPrefix("/s3", d.StorageProxy))
+	}
 
 	if d.Web != nil {
 		r.NotFound(d.Web.ServeHTTP)

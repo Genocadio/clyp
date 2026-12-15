@@ -37,9 +37,26 @@ type Storage struct {
 	objectsDir string
 	uploadsDir string
 
-	// mu serializes upload mutations. Per-upload locking is a follow-up before
-	// concurrent transfer load testing.
-	mu sync.Mutex
+	// mu guards uploadLocks. Each upload has its own lock, so chunks of one
+	// file can land in parallel while a second file uploads at the same time.
+	mu          sync.Mutex
+	uploadLocks map[string]*sync.Mutex
+}
+
+// uploadLock returns the lock for one upload. It is held while the chunk and
+// its recorded byte range change together.
+func (s *Storage) uploadLock(uploadID string) *sync.Mutex {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.uploadLocks == nil {
+		s.uploadLocks = make(map[string]*sync.Mutex)
+	}
+	lock, ok := s.uploadLocks[uploadID]
+	if !ok {
+		lock = &sync.Mutex{}
+		s.uploadLocks[uploadID] = lock
+	}
+	return lock
 }
 
 // New creates the storage directories under root if they do not exist.
@@ -158,8 +175,8 @@ func (s *Storage) BeginUpload(ctx context.Context, key string, opts storage.Uplo
 	return handleFromMeta(meta, 0), nil
 }
 
-// WriteChunk appends exactly size bytes at offset. The offset must equal the
-// current persisted upload size.
+// WriteChunk writes exactly size bytes at offset. Chunks may arrive in any
+// order and may repeat; the recorded ranges decide the contiguous progress.
 func (s *Storage) WriteChunk(ctx context.Context, upload storage.UploadHandle, offset int64, reader io.Reader, size int64) (storage.UploadHandle, error) {
 	if err := ctx.Err(); err != nil {
 		return upload, err
@@ -171,8 +188,9 @@ func (s *Storage) WriteChunk(ctx context.Context, upload storage.UploadHandle, o
 		return upload, storage.ErrInvalidSize
 	}
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	lock := s.uploadLock(upload.ID)
+	lock.Lock()
+	defer lock.Unlock()
 
 	meta, err := s.readUpload(upload.ID)
 	if err != nil {
@@ -183,6 +201,9 @@ func (s *Storage) WriteChunk(ctx context.Context, upload storage.UploadHandle, o
 	}
 	if offset > meta.Size || size > meta.Size-offset {
 		return upload, storage.ErrSizeExceeded
+	}
+	if size == 0 {
+		return handleFromMeta(meta, contiguousEnd(meta.Ranges)), nil
 	}
 
 	path := filepath.Join(s.uploadsDir, meta.ID, uploadDataName)
@@ -195,41 +216,25 @@ func (s *Storage) WriteChunk(ctx context.Context, upload storage.UploadHandle, o
 	}
 	defer file.Close()
 
-	info, err := file.Stat()
+	writer := io.NewOffsetWriter(file, offset)
+	written, err := io.CopyN(writer, &contextReader{ctx: ctx, reader: reader}, size)
 	if err != nil {
-		return upload, fmt.Errorf("filesystem storage: stat upload data: %w", err)
-	}
-	if info.Size() != offset {
-		return upload, storage.ErrOffsetMismatch
-	}
-	if _, err := file.Seek(offset, io.SeekStart); err != nil {
-		return upload, fmt.Errorf("filesystem storage: seek upload data: %w", err)
-	}
-
-	written, err := io.CopyN(file, &contextReader{ctx: ctx, reader: reader}, size)
-	if err != nil {
-		// A failed or interrupted chunk may leave bytes beyond the persisted
-		// offset. Roll the data file back so a resume can rewrite this chunk
-		// instead of failing the offset check permanently.
-		if truncErr := file.Truncate(offset); truncErr != nil {
-			return upload, errors.Join(
-				fmt.Errorf("filesystem storage: write chunk: %w", err),
-				fmt.Errorf("filesystem storage: roll back partial chunk: %w", truncErr),
-			)
-		}
 		if errors.Is(err, io.EOF) {
 			return upload, io.ErrUnexpectedEOF
 		}
 		return upload, fmt.Errorf("filesystem storage: write chunk: %w", err)
 	}
 	if written != size {
-		if truncErr := file.Truncate(offset); truncErr != nil {
-			return upload, errors.Join(io.ErrUnexpectedEOF, fmt.Errorf("filesystem storage: roll back partial chunk: %w", truncErr))
-		}
 		return upload, io.ErrUnexpectedEOF
 	}
 
-	return handleFromMeta(meta, offset+written), nil
+	// Record the range only after the bytes are in the file. A retried chunk
+	// overwrites the same bytes and replaces the same range.
+	meta.Ranges = addRange(meta.Ranges, byteRange{Start: offset, End: offset + size})
+	if err := writeMeta(filepath.Join(s.uploadsDir, meta.ID), meta); err != nil {
+		return upload, err
+	}
+	return handleFromMeta(meta, contiguousEnd(meta.Ranges)), nil
 }
 
 // CompleteUpload verifies the declared size and atomically moves the temporary
@@ -265,9 +270,18 @@ func (s *Storage) CompleteUpload(ctx context.Context, upload storage.UploadHandl
 		_ = file.Close()
 		return storage.ObjectInfo{}, fmt.Errorf("filesystem storage: stat completed upload: %w", err)
 	}
-	if info.Size() != meta.Size {
+	complete := contiguousEnd(meta.Ranges)
+	if len(meta.Ranges) == 0 {
+		// Uploads written before byte ranges existed are always contiguous.
+		complete = info.Size()
+	}
+	if complete != meta.Size {
 		_ = file.Close()
 		return storage.ObjectInfo{}, storage.ErrIncomplete
+	}
+	if err := file.Truncate(meta.Size); err != nil {
+		_ = file.Close()
+		return storage.ObjectInfo{}, fmt.Errorf("filesystem storage: trim completed upload: %w", err)
 	}
 	if err := file.Sync(); err != nil {
 		_ = file.Close()
@@ -339,7 +353,11 @@ func (s *Storage) ResumeUpload(ctx context.Context, uploadID string) (storage.Up
 		return storage.UploadHandle{}, fmt.Errorf("filesystem storage: stat resumed upload: %w", err)
 	}
 
-	return handleFromMeta(meta, info.Size()), nil
+	// Uploads written before byte ranges existed are always contiguous.
+	if len(meta.Ranges) == 0 {
+		return handleFromMeta(meta, info.Size()), nil
+	}
+	return handleFromMeta(meta, contiguousEnd(meta.Ranges)), nil
 }
 
 // Get opens a finalized object for reading.
@@ -516,11 +534,62 @@ func (s *Storage) pruneEmptyParents(dir string) {
 }
 
 type uploadMeta struct {
-	ID          string    `json:"id"`
-	Key         string    `json:"key"`
-	Size        int64     `json:"size"`
-	ContentType string    `json:"content_type,omitempty"`
-	CreatedAt   time.Time `json:"created_at"`
+	ID          string      `json:"id"`
+	Key         string      `json:"key"`
+	Size        int64       `json:"size"`
+	ContentType string      `json:"content_type,omitempty"`
+	CreatedAt   time.Time   `json:"created_at"`
+	Ranges      []byteRange `json:"ranges,omitempty"`
+}
+
+// byteRange is a half-open byte span already written to the data file.
+type byteRange struct {
+	Start int64 `json:"start"`
+	End   int64 `json:"end"`
+}
+
+// addRange inserts a span and merges spans that touch or overlap, so the list
+// stays sorted and small.
+func addRange(ranges []byteRange, add byteRange) []byteRange {
+	merged := make([]byteRange, 0, len(ranges)+1)
+	inserted := false
+	for _, current := range ranges {
+		switch {
+		case current.End < add.Start:
+			merged = append(merged, current)
+		case current.Start > add.End:
+			if !inserted {
+				merged = append(merged, add)
+				inserted = true
+			}
+			merged = append(merged, current)
+		default:
+			if current.Start < add.Start {
+				add.Start = current.Start
+			}
+			if current.End > add.End {
+				add.End = current.End
+			}
+		}
+	}
+	if !inserted {
+		merged = append(merged, add)
+	}
+	return merged
+}
+
+// contiguousEnd reports how many bytes from 0 are present without a gap.
+func contiguousEnd(ranges []byteRange) int64 {
+	var end int64
+	for _, current := range ranges {
+		if current.Start > end {
+			break
+		}
+		if current.End > end {
+			end = current.End
+		}
+	}
+	return end
 }
 
 func writeMeta(uploadDir string, meta uploadMeta) error {

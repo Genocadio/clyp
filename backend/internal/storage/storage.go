@@ -58,6 +58,14 @@ type HealthChecker interface {
 	Ping(ctx context.Context) error
 }
 
+// Presigner returns a time-limited URL that reads an object straight from the
+// backend, so a download does not pass through the application server. A
+// backend that cannot do this does not implement the interface, and downloads
+// keep streaming through the server.
+type Presigner interface {
+	PresignGet(ctx context.Context, key string, ttl time.Duration, disposition string) (string, error)
+}
+
 // CheckHealth probes a storage backend when it supports health checks.
 func CheckHealth(ctx context.Context, objectStorage ObjectStorage) error {
 	checker, ok := objectStorage.(HealthChecker)

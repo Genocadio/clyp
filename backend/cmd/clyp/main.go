@@ -194,9 +194,17 @@ func run() error {
 	nearbyHub := nearby.NewHub(cfg.RateLimits.TrustProxy)
 
 	metricRegistry := metrics.New()
+	var storageProxy http.Handler
+	if cfg.Storage.Driver == "s3" {
+		storageProxy, err = handlers.NewStorageProxy(cfg.Storage.S3Endpoint)
+		if err != nil {
+			return err
+		}
+	}
 	handler := routes.New(routes.Deps{
-		Logger: logger,
-		Web:    webHandler,
+		Logger:       logger,
+		Web:          webHandler,
+		StorageProxy: storageProxy,
 		Health: handlers.Health(),
 		Ready: handlers.Ready(logger, 0,
 			handlers.Check{Name: "database", Probe: store.Ping},
@@ -210,9 +218,9 @@ func run() error {
 		ManagementAuth: func(permission capabilities.Permission) func(http.Handler) http.Handler {
 			return middleware.RequireManagement(shareService, permission)
 		},
-		GetShare:    handlers.GetShare(shareService),
-		CloseShare:  handlers.CloseShare(shareService),
-		RevokeShare: handlers.RevokeShare(shareService),
+		GetShare:           handlers.GetShare(shareService),
+		CloseShare:         handlers.CloseShare(shareService),
+		RevokeShare:        handlers.RevokeShare(shareService),
 		ExtendShare:        handlers.ExtendShare(shareService),
 		UpdateShare:        handlers.UpdateShare(shareService),
 		DeleteShare:        handlers.DeleteShare(shareService),
@@ -293,6 +301,7 @@ func run() error {
 		SignalRoom:              roomHandlers.Signal,
 		RelayRoomUpload:         roomHandlers.RelayUpload,
 		RelayRoomDownload:       roomHandlers.RelayDownload,
+		RelayRoomStatus:         roomHandlers.RelayStatus,
 		NearbyWS:                nearbyHub.ServeWS,
 	})
 

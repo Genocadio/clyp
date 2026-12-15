@@ -40,6 +40,7 @@ const RESEND_DELAY_MS = 1000
 const INCOMING_STALE_MS = 5 * 60_000 // Keep a paused incoming row visible while the sender reconnects
 const ROOM_REJOIN_ATTEMPTS = 60 // Covers the server's 60 s read timeout before we leave the room
 const ICE_RESTART_DELAY_MS = 2000 // Try an ICE restart before rebuilding the peer connection
+const RELAY_READER_RETRY_DELAY_MS = 400 // Wait for a dropped relay reader to release the stream
 const POLL_INTERVAL_MS = 1500
 const PEER_DISCONNECT_GRACE_MS = 5000
 const ROOM_RECONNECT_GRACE_MS = 90_000
@@ -1428,13 +1429,27 @@ export function useLiveRoom({ roomID, participantToken, files, initialReceivedFi
           relay: { transfer_id: transferID, offset: resumeOffset, status: 'ready' },
         })
 
-        const response = await fetch(api.roomRelayUrl(roomID, transferID, { offset: resumeOffset }), {
-          headers: { Authorization: `Bearer ${participantToken}` },
-          cache: 'no-store',
-          signal: downloadAbort.signal,
-        })
-        if (!response.ok || !response.body) {
-          throw new Error(`Relay download failed (${response.status})`)
+        // A previous reader may still hold the stream for a moment after a drop.
+        // The server then answers 409 with the offset it serves from; retry only
+        // when that offset is the one we asked for, so no bytes are skipped.
+        let response: Response | null = null
+        for (let attempt = 0; attempt < 4; attempt++) {
+          const next = await fetch(api.roomRelayUrl(roomID, transferID, { offset: resumeOffset }), {
+            headers: { Authorization: `Bearer ${participantToken}` },
+            cache: 'no-store',
+            signal: downloadAbort.signal,
+          })
+          const busyAtSameOffset =
+            next.status === 409 && next.headers.get('X-Relay-Offset') === String(resumeOffset)
+          if (!busyAtSameOffset || attempt === 3) {
+            response = next
+            break
+          }
+          await next.body?.cancel().catch(() => undefined)
+          await wait(RELAY_READER_RETRY_DELAY_MS)
+        }
+        if (!response || !response.ok || !response.body) {
+          throw new Error(`Relay download failed (${response?.status ?? 0})`)
         }
         const reader = response.body.getReader()
         let lastProgressAt = 0

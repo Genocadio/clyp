@@ -218,6 +218,47 @@ func TestRoomPINIsRequiredVerifiedAndInvalidatesPendingJoinsWhenChanged(t *testi
 	}
 }
 
+func TestRoomPINCorrectlyEnteredApprovesJoinWithoutSenderAction(t *testing.T) {
+	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	hub := NewHub(func() time.Time { return now })
+	created, err := hub.Create(context.Background())
+	if err != nil {
+		t.Fatalf("Create() error = %v", err)
+	}
+	if err := hub.SetPINHash(created.Room.ID, created.ParticipantToken, testRoomPINHash(t, "4821")); err != nil {
+		t.Fatalf("SetPINHash() error = %v", err)
+	}
+	// A room that is not active yet still waits for the sender to start it.
+	pendingRequest, _, _, err := hub.RequestJoin(created.Room.Code, "4821")
+	if err != nil {
+		t.Fatalf("RequestJoin(inactive room) error = %v", err)
+	}
+	if pendingRequest.Status != "pending" {
+		t.Fatalf("RequestJoin(inactive room) status = %q, want pending", pendingRequest.Status)
+	}
+	if _, err := hub.Activate(created.Room.ID, created.ParticipantToken); err != nil {
+		t.Fatalf("Activate() error = %v", err)
+	}
+
+	request, statusToken, participantToken, err := hub.RequestJoin(created.Room.Code, "4821")
+	if err != nil {
+		t.Fatalf("RequestJoin(with correct PIN) error = %v", err)
+	}
+	if request.Status != "approved" {
+		t.Fatalf("RequestJoin(with correct PIN) status = %q, want approved", request.Status)
+	}
+	status, err := hub.GetJoinStatus(request.ID, statusToken)
+	if err != nil || status.Status != "approved" {
+		t.Fatalf("GetJoinStatus(PIN-approved) = %#v, %v; want approved", status, err)
+	}
+	if _, err := hub.IssueTicket(created.Room.ID, participantToken); err != nil {
+		t.Fatalf("IssueTicket(PIN-approved participant) error = %v", err)
+	}
+	if _, _, _, err := hub.RequestJoin(created.Room.Code, "0000"); !errors.Is(err, ErrInvalidPIN) {
+		t.Fatalf("RequestJoin(with wrong PIN) error = %v, want ErrInvalidPIN", err)
+	}
+}
+
 func TestRejoinRequiresApprovalFromAnActiveParticipant(t *testing.T) {
 	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
 	hub := NewHub(func() time.Time { return now })

@@ -541,9 +541,8 @@ func (s *Service) WriteChunk(ctx context.Context, id string, offset int64, reade
 		}
 		return uploads.Upload{}, err
 	}
-	if handle.Offset != offset {
-		return uploads.Upload{}, ErrOffsetMismatch
-	}
+	// Chunks may arrive in any order; storage records which byte ranges it has
+	// and reports the contiguous progress after the write.
 	if size > upload.Size-offset {
 		return uploads.Upload{}, ErrChunkTooLarge
 	}
