@@ -283,33 +283,52 @@ export function QuickReceivePanel({
         </p>
       ) : null}
 
-      <div className="flex items-center justify-center gap-3">
+      <div className="flex shrink-0 flex-col items-center gap-2 self-center">
+        <div className="mb-1 flex items-center gap-2 rounded-full bg-background p-2 neu-raised">
         {transferFinished ? (
-          <Button type="button" onClick={() => void handleDoneOrCancel()} disabled={canceling}>
-            Done
+          <Button
+            type="button"
+            size="icon-lg"
+            aria-label="Done"
+            title="Done"
+            onClick={() => void handleDoneOrCancel()}
+            disabled={canceling}
+            className="size-12 rounded-full"
+          >
+            <Check className="size-5" aria-hidden />
           </Button>
         ) : (
           <>
             <Button
               type="button"
               variant="outline"
+              size="icon-lg"
+              aria-label="Cancel receiving"
+              title="Cancel"
               onClick={() => void handleDoneOrCancel()}
               disabled={canceling}
+              className="size-12 rounded-full"
             >
-              <X className="mr-1.5 size-4" aria-hidden />
-              Cancel
+              <X className="size-5" aria-hidden />
             </Button>
             <Button
               type="button"
               variant="default"
+              size="icon-lg"
+              aria-label={upgradeRequestedBySelf ? 'Waiting for sender to accept' : 'Create live session'}
+              title={upgradeRequestedBySelf ? 'Waiting for sender to accept…' : 'Request a persistent live session'}
               disabled={upgrading || upgradeRequestedBySelf || state.connection !== 'connected'}
               onClick={() => void handleRequestUpgrade()}
+              className="size-12 rounded-full"
             >
-              <Radio className={`mr-1.5 size-4 ${upgradeRequestedBySelf ? 'animate-pulse' : ''}`} aria-hidden />
-              {upgradeRequestedBySelf ? 'Requested…' : 'Create session'}
+              <Radio className={`size-5 ${upgradeRequestedBySelf ? 'animate-pulse' : ''}`} aria-hidden />
             </Button>
           </>
         )}
+        </div>
+        <p className="text-xs text-muted-foreground">
+          {transferFinished ? 'Done' : 'Cancel · Create live session'}
+        </p>
       </div>
     </section>
   )
