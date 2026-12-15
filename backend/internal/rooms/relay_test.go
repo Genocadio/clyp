@@ -222,7 +222,9 @@ func readRelayStatus(t *testing.T, serverURL string, setup relayTestRoom) RelayS
 // stream in the middle can rejoin at the server's live offset and finish.
 func TestRoomRelayResumesAfterReaderDrops(t *testing.T) {
 	setup := newRelayTestRoom(t)
-	payload := bytes.Repeat([]byte("clyp-relay-rejoin-test-0123456789"), 40960) // ~1.4 MiB
+	// The payload is much larger than any socket buffer. A dropped reader must
+	// not let the sender finish and retire the stream before the resume check.
+	payload := bytes.Repeat([]byte("clyp-relay-rejoin-test-0123456789"), 600000) // ~20 MiB
 	server := newRelayServer(t, setup)
 	defer server.Close()
 
