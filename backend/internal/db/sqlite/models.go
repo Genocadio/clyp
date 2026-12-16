@@ -76,6 +76,7 @@ type Item struct {
 	Size        int64
 	StorageKey  string
 	TextContent string
+	Sha256      string
 	CreatedAt   int64
 }
 

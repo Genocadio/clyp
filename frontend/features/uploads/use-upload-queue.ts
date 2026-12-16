@@ -3,6 +3,7 @@
 import { useCallback, useRef, useState } from 'react'
 import type { ApiClient } from '@/lib/api/client'
 import type { Share } from '@/lib/api/types'
+import { sha256File } from '@/lib/session/sha256'
 import { MAX_PARALLEL_UPLOADS, sendRemainingBytes } from './upload-engine'
 
 export type UploadState = 'queued' | 'creating' | 'uploading' | 'completed' | 'failed' | 'aborted'
@@ -92,7 +93,10 @@ export function useUploadQueue(files: File[], { api, shareId, managementKey, onS
           onProgress: (offset) => patch(key, { offset }),
         })
 
-        const completed = await api.completeUpload(uploadId, managementKey)
+        // The hash lets the server keep one stored copy when this share holds
+        // the same file twice. A failed hash only drops dedupe for this file.
+        const sha256 = await sha256File(entry.file).catch(() => '')
+        const completed = await api.completeUpload(uploadId, managementKey, sha256)
         patch(key, { state: 'completed', offset: entry.size })
         onShareChange(completed.share)
       } catch (error) {

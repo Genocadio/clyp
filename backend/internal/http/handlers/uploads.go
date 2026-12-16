@@ -37,6 +37,12 @@ type UploadCompleter interface {
 	Complete(ctx context.Context, id string) (service.CompleteResult, error)
 }
 
+// UploadHashCompleter finalizes an upload with the sender's SHA-256, so
+// identical files in one share can share one stored object.
+type UploadHashCompleter interface {
+	CompleteWithHash(ctx context.Context, id, sha256 string) (service.CompleteResult, error)
+}
+
 // UploadAborter discards an upload.
 type UploadAborter interface {
 	Abort(ctx context.Context, id string) (uploads.Upload, error)
@@ -250,6 +256,10 @@ func WriteUploadChunk(svc UploadWriter) http.HandlerFunc {
 	}
 }
 
+type completeUploadRequest struct {
+	SHA256 string `json:"sha256"`
+}
+
 // CompleteUpload handles POST /v1/uploads/{id}/complete.
 func CompleteUpload(svc UploadCompleter) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -259,7 +269,20 @@ func CompleteUpload(svc UploadCompleter) http.HandlerFunc {
 			return
 		}
 
-		result, err := svc.Complete(r.Context(), uploadCtx.Upload.ID)
+		var request completeUploadRequest
+		if err := decodeOptionalJSON(w, r, &request); err != nil {
+			return
+		}
+
+		var (
+			result service.CompleteResult
+			err    error
+		)
+		if hashed, ok := svc.(UploadHashCompleter); ok && request.SHA256 != "" {
+			result, err = hashed.CompleteWithHash(r.Context(), uploadCtx.Upload.ID, request.SHA256)
+		} else {
+			result, err = svc.Complete(r.Context(), uploadCtx.Upload.ID)
+		}
 		if err != nil {
 			writeUploadError(w, err)
 			return
@@ -325,7 +348,7 @@ func writeUploadError(w http.ResponseWriter, err error) {
 	case errors.Is(err, service.ErrUploadAborted):
 		writeError(w, http.StatusConflict, "upload_aborted", "upload was aborted")
 	case errors.Is(err, service.ErrInvalidName), errors.Is(err, service.ErrInvalidSize),
-		errors.Is(err, service.ErrInvalidText),
+		errors.Is(err, service.ErrInvalidText), errors.Is(err, service.ErrInvalidHash),
 		errors.Is(err, uploads.ErrInvalidUpload):
 		writeError(w, http.StatusBadRequest, "invalid_request", "upload metadata is invalid")
 	case errors.Is(err, uploads.ErrInvalidTransition):

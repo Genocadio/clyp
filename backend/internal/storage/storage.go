@@ -53,6 +53,12 @@ type ObjectLister interface {
 	ListObjects(ctx context.Context) ([]ObjectInfo, error)
 }
 
+// KeyLocker serializes work on one key across server instances. Lock blocks
+// until the key is free or ctx ends, and returns a function that releases it.
+type KeyLocker interface {
+	Lock(ctx context.Context, key string) (func(), error)
+}
+
 // HealthChecker verifies that the storage backend is available for writes.
 type HealthChecker interface {
 	Ping(ctx context.Context) error

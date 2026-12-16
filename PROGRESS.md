@@ -1,6 +1,6 @@
 # Clyp Implementation Progress
 
-Last updated: 2026-12-08
+Last updated: 2026-12-16
 
 Legend: `[x]` complete · `[~]` in progress · `[ ]` not started
 
@@ -52,7 +52,8 @@ Legend: `[x]` complete · `[~]` in progress · `[ ]` not started
 - [x] Abandoned-upload cleanup integration with worker
 - [x] S3-compatible MinIO backend with resumable chunks, range reads, health
   checks, object listing, and local MinIO integration coverage
-- [ ] Per-upload locking (currently serialized per storage instance)
+- [x] Per-upload locking (PostgreSQL advisory locks across API instances in
+  cloud mode; in-process lock for local mode)
 - [ ] Storage/database reconciliation on partial failures
 
 ### Persistence
@@ -85,10 +86,11 @@ Legend: `[x]` complete · `[~]` in progress · `[ ]` not started
 - [x] Streamed content with single-range support and attachment dispositions
 - [x] Numeric code and PIN access endpoints
 - [x] Sender approval endpoints
-- [~] Transfer create/ticket/cancel/completion endpoints and ticket-authenticated
-  WebSocket signaling (single-instance prototype; not deployed)
-- [~] TURN URL/secret configuration, short-lived authenticated REST credentials,
-  and relay-only policy (TURN service is not deployed or connectivity-tested)
+- [x] Transfer create/ticket/cancel/completion endpoints and ticket-authenticated
+  WebSocket signaling (PostgreSQL broker; live-room hub state is still per process)
+- [x] TURN URL/secret configuration, short-lived authenticated REST credentials,
+  and relay-only policy (coturn runs in production on UDP/TCP 3478; no automated
+  internet-distance connectivity test)
 - [~] Request validation and error model (share and upload endpoints covered; broader API pending)
 - [x] Management capability middleware and scope checks
 - [x] Rate limiting middleware (per-IP budgets and proxy-aware client identity)
@@ -104,14 +106,26 @@ Legend: `[x]` complete · `[~]` in progress · `[ ]` not started
 
 ### Deployment and operations
 
-- [ ] Docker Compose for cloud stack
-- [ ] Caddy reverse proxy configuration
+- [x] Docker Compose for cloud stack (`deploy/cloud/compose.yaml`, with memory and CPU limits)
+- [x] Reverse proxy configuration (nginx `clyp.app`; `deploy/nginx/clyp.app.conf`)
 - [ ] Embedded static frontend (`go:embed`)
 - [ ] Dynamic `/s/{share_id}` static-shell fallback
 - [ ] CSP for static export
 - [ ] Content isolation domain configuration
 - [ ] Abuse reporting and takedown workflows
 - [ ] SBOM and signed release artifacts
+
+### Added 2026-12-16
+
+- [x] Shared PostgreSQL rate limiter for cloud mode (`attempt_counters` table,
+  in-process fallback during database outage)
+- [x] Cross-instance per-upload lock for S3 upload metadata (PostgreSQL advisory
+  locks)
+- [x] Per-share SHA-256 upload dedupe (upload completion accepts `sha256`;
+  identical files in one share share one stored object; frontend sends the hash)
+- [x] Health watchdog script and cron on the production host (log-file alerts)
+- [x] Container memory and CPU limits on the production host
+- [x] Production Compose, nginx config, and watchdog script tracked under `deploy/`
 
 ## Next up
 
@@ -130,7 +144,9 @@ Legend: `[x]` complete · `[~]` in progress · `[ ]` not started
    before deployment; then handle frontend static hosting and `/s/{id}`.
 
 The transfer lifecycle model is in `backend/internal/transfers/session.go`; the
-single-instance signaling prototype is in `backend/internal/signaling`. The earlier
+signaling hub is in `backend/internal/signaling` and uses a PostgreSQL broker in
+cloud mode. Live rooms (`backend/internal/rooms`) keep room state in one API
+process, so the cloud deployment runs one API replica for now. The earlier
 full-suite validation predates signaling; current validation is recorded below
 after the latest changes.
 
@@ -264,6 +280,18 @@ authenticating.
 
 ## Change log
 
+- 2026-12-16 — Production hardening. Cloud mode now shares rate-limit counters
+  across API instances through PostgreSQL (`attempt_counters` table), with an
+  in-process fallback if the database is unreachable. S3 upload metadata
+  changes take a per-upload PostgreSQL advisory lock so multiple instances do
+  not overwrite each other's parts. Upload completion accepts an optional
+  SHA-256; when the same share already holds a file item with that hash and
+  size, the new item reuses the stored object and the duplicate object is
+  removed (dedupe is per share only; deleting one duplicate keeps the object
+  for the other). The frontend hashes files before completing an upload.
+  Production runs memory and CPU limits per container, and a cron watchdog
+  checks public and local health, new 5xx responses, and worker sweep health,
+  writing alerts to `~/backups/clyp-alerts.log`.
 - 2026-12-15 — Signed S3 downloads now go through the app domain at `/s3/`.
   The API proxies `GET` and `HEAD` to the S3 endpoint and restores the storage
   `Host` header, so the signature still checks. Path-style bucket addressing is

@@ -187,8 +187,8 @@ func (i Item) Validate() error {
 		}
 		switch i.Delivery {
 		case "", DeliveryServer:
-			if i.StorageKey == "" || i.TransferID != "" || i.SHA256 != "" {
-				return fmt.Errorf("%w: server file item requires only a storage key", ErrInvalidItem)
+			if i.StorageKey == "" || i.TransferID != "" || (i.SHA256 != "" && !validSHA256(i.SHA256)) {
+				return fmt.Errorf("%w: server file item requires a storage key and an optional valid SHA-256", ErrInvalidItem)
 			}
 		case DeliveryDirect:
 			if i.StorageKey != "" || i.TransferID == "" || !validSHA256(i.SHA256) {

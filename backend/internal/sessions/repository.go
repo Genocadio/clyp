@@ -26,6 +26,7 @@ type ItemRepository interface {
 	Create(ctx context.Context, item Item) error
 	GetByID(ctx context.Context, id string) (Item, error)
 	GetByTransferID(ctx context.Context, transferID string) (Item, error)
+	FindServerFileByHash(ctx context.Context, shareID, sha256 string, size int64) (Item, error)
 	ListByShare(ctx context.Context, shareID string) ([]Item, error)
 	DeleteByID(ctx context.Context, id string) error
 	DeleteByShare(ctx context.Context, shareID string) error

@@ -1,0 +1,73 @@
+services:
+  api:
+    image: genoyves/clyp-backend@sha256:3e8fc5307335e831ff8e1a6a351aaa47e3dd35504795814a56ffd6b49bbae325
+    container_name: clyp-backend-api
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      CLYP_HTTP_ADDR: ":8080"
+    ports:
+      - "127.0.0.1:8083:8080"
+    networks: [core-net]
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    mem_limit: 1g
+    cpus: 1.5
+    logging:
+      driver: json-file
+      options: {max-size: "10m", max-file: "3"}
+
+  worker:
+    image: genoyves/clyp-backend@sha256:3e8fc5307335e831ff8e1a6a351aaa47e3dd35504795814a56ffd6b49bbae325
+    container_name: clyp-backend-worker
+    entrypoint: ["/usr/local/bin/worker"]
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      CLYP_WORKER_HTTP_ADDR: "0.0.0.0:8081"
+    ports:
+      - "127.0.0.1:8085:8081"
+    networks: [core-net]
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    mem_limit: 512m
+    cpus: 0.5
+    logging:
+      driver: json-file
+      options: {max-size: "10m", max-file: "3"}
+
+  turn:
+    image: coturn/coturn:4.6-alpine
+    container_name: clyp-backend-turn
+    restart: unless-stopped
+    network_mode: host
+    command:
+      - "--listening-port=3478"
+      - "--listening-ip=62.169.27.78"
+      - "--relay-ip=62.169.27.78"
+      - "--external-ip=62.169.27.78"
+      - "--min-port=49152"
+      - "--max-port=65535"
+      - "--realm=clyp.app"
+      - "--use-auth-secret"
+      - "--static-auth-secret=${CLYP_TURN_SHARED_SECRET}"
+      - "--fingerprint"
+      - "--no-cli"
+      - "--no-tls"
+      - "--no-dtls"
+      - "--no-multicast-peers"
+      - "--denied-peer-ip=10.0.0.0-10.255.255.255"
+      - "--denied-peer-ip=172.16.0.0-172.31.255.255"
+      - "--denied-peer-ip=192.168.0.0-192.168.255.255"
+      - "--denied-peer-ip=127.0.0.0-127.255.255.255"
+    security_opt: [no-new-privileges:true]
+    mem_limit: 256m
+    cpus: 0.5
+    logging:
+      driver: json-file
+      options: {max-size: "10m", max-file: "3"}
+
+networks:
+  core-net:
+    external: true
+    name: core-net

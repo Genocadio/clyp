@@ -278,6 +278,7 @@ func testItemRepository(t *testing.T, newRepository Factory) {
 		if err != nil {
 			t.Fatalf("NewFileItem() error = %v", err)
 		}
+		fileItem.SHA256 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 		textItem, err := sessions.NewTextItem(share.ID, "note.txt", "hello", time.Now().UTC().Truncate(time.Millisecond))
 		if err != nil {
 			t.Fatalf("NewTextItem() error = %v", err)
@@ -308,6 +309,16 @@ func testItemRepository(t *testing.T, newRepository Factory) {
 			t.Fatalf("GetByTransferID() error = %v", err)
 		}
 		assertItemEqual(t, got, directItem)
+		byHash, err := repo.Items().FindServerFileByHash(ctx, share.ID, fileItem.SHA256, fileItem.Size)
+		if err != nil {
+			t.Fatalf("FindServerFileByHash() error = %v", err)
+		}
+		if byHash.ID != fileItem.ID {
+			t.Errorf("FindServerFileByHash() id = %q, want %q", byHash.ID, fileItem.ID)
+		}
+		if _, err := repo.Items().FindServerFileByHash(ctx, share.ID, fileItem.SHA256, fileItem.Size+1); !errors.Is(err, sessions.ErrItemNotFound) {
+			t.Errorf("FindServerFileByHash(wrong size) error = %v, want ErrItemNotFound", err)
+		}
 		duplicateTransfer := directItem
 		duplicateTransfer.ID = "itm_direct_duplicate"
 		if err := repo.Items().Create(ctx, duplicateTransfer); !errors.Is(err, sessions.ErrItemConflict) {

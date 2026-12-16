@@ -52,6 +52,7 @@ func (r itemRepository) Create(ctx context.Context, item sessions.Item) error {
 		StorageKey:  item.StorageKey,
 		TextContent: item.Text,
 		CreatedAt:   timestamp(item.CreatedAt),
+		Sha256:      item.SHA256,
 	})
 	if err != nil {
 		if isUniqueViolation(err) {
@@ -89,6 +90,17 @@ func (r itemRepository) GetByTransferID(ctx context.Context, transferID string) 
 		return sessions.Item{}, fmt.Errorf("postgresdb: get direct item by transfer: %w", err)
 	}
 	return directItemFromRow(row)
+}
+
+func (r itemRepository) FindServerFileByHash(ctx context.Context, shareID, sha256 string, size int64) (sessions.Item, error) {
+	row, err := r.store.queries.FindServerFileByHash(ctx, FindServerFileByHashParams{ShareID: shareID, Sha256: sha256, Size: size})
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return sessions.Item{}, sessions.ErrItemNotFound
+		}
+		return sessions.Item{}, fmt.Errorf("postgresdb: find file item by hash: %w", err)
+	}
+	return itemFromRow(row)
 }
 
 func (r itemRepository) ListByShare(ctx context.Context, shareID string) ([]sessions.Item, error) {
@@ -163,6 +175,7 @@ func itemFromRow(row Item) (sessions.Item, error) {
 		Size:        row.Size,
 		StorageKey:  row.StorageKey,
 		Text:        row.TextContent,
+		SHA256:      row.Sha256,
 		CreatedAt:   timeFromTimestamp(row.CreatedAt),
 	}
 	if err := item.Validate(); err != nil {

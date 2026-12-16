@@ -92,7 +92,7 @@ type Option func(*Service)
 // WithLimiter shares an existing limiter, so per-code budgets and the per-IP
 // middleware draw from one store. A nil limiter is ignored. Limits apply only
 // when the corresponding policy in Limits is enabled.
-func WithLimiter(limiter *abuse.Limiter) Option {
+func WithLimiter(limiter abuse.AttemptLimiter) Option {
 	return func(s *Service) {
 		if limiter != nil {
 			s.limiter = limiter
@@ -106,7 +106,7 @@ type Service struct {
 	codes        *access.CodeManager
 	limits       Limits
 	now          func() time.Time
-	limiter      *abuse.Limiter
+	limiter      abuse.AttemptLimiter
 	statusMu     sync.RWMutex
 	statusTokens map[string]string
 	codeReserved func(string) bool

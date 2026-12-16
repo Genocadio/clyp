@@ -49,6 +49,9 @@ type Config struct {
 	// PresignDownloads enables direct download links. It is off when the
 	// bucket endpoint is not reachable from a browser.
 	PresignDownloads bool
+	// Locker, when set, coordinates upload metadata changes across instances.
+	// It is nil for single-instance deployments.
+	Locker storage.KeyLocker
 }
 
 // Storage keeps an in-progress upload as an S3 multipart upload. Chunks that
@@ -59,6 +62,7 @@ type Storage struct {
 	client           *minio.Client
 	bucket           string
 	presignDownloads bool
+	locker           storage.KeyLocker
 	mu               sync.Mutex
 	// uploadLocks guards the part and fragment list of one upload. Chunk
 	// bodies travel outside this lock, so several chunks of one file can
@@ -78,6 +82,26 @@ func (s *Storage) uploadLock(uploadID string) *sync.Mutex {
 		s.uploadLocks[uploadID] = lock
 	}
 	return lock
+}
+
+// lockUpload holds the in-process lock and the optional cross-instance lock
+// for one upload. Callers must use it only around short metadata sections so
+// chunk bodies can still travel in parallel.
+func (s *Storage) lockUpload(ctx context.Context, uploadID string) (func(), error) {
+	local := s.uploadLock(uploadID)
+	local.Lock()
+	if s.locker == nil {
+		return local.Unlock, nil
+	}
+	release, err := s.locker.Lock(ctx, "clyp:upload:"+uploadID)
+	if err != nil {
+		local.Unlock()
+		return nil, fmt.Errorf("s3 storage: lock upload: %w", err)
+	}
+	return func() {
+		release()
+		local.Unlock()
+	}, nil
 }
 
 func (s *Storage) core() minio.Core {
@@ -158,7 +182,7 @@ func New(ctx context.Context, cfg Config) (*Storage, error) {
 		return nil, fmt.Errorf("s3 storage: bucket %q does not exist", cfg.Bucket)
 	}
 
-	return &Storage{client: client, bucket: cfg.Bucket, presignDownloads: cfg.PresignDownloads}, nil
+	return &Storage{client: client, bucket: cfg.Bucket, presignDownloads: cfg.PresignDownloads, locker: cfg.Locker}, nil
 }
 
 // Ping verifies the bucket is reachable and writable, then removes its probe.
@@ -268,8 +292,11 @@ func (s *Storage) WriteChunk(ctx context.Context, upload storage.UploadHandle, o
 		if err != nil {
 			return upload, err
 		}
-		lock.Lock()
-		defer lock.Unlock()
+		unlock, err := s.lockUpload(ctx, upload.ID)
+		if err != nil {
+			return upload, err
+		}
+		defer unlock()
 		state, err = s.loadState(ctx, upload.ID)
 		if err != nil {
 			return upload, err
@@ -293,8 +320,11 @@ func (s *Storage) WriteChunk(ctx context.Context, upload storage.UploadHandle, o
 		return upload, io.ErrUnexpectedEOF
 	}
 
-	lock.Lock()
-	defer lock.Unlock()
+	unlock, err := s.lockUpload(ctx, upload.ID)
+	if err != nil {
+		return upload, err
+	}
+	defer unlock()
 	state, err = s.loadState(ctx, upload.ID)
 	if err != nil {
 		return upload, err
@@ -355,8 +385,11 @@ func (s *Storage) CompleteUpload(ctx context.Context, upload storage.UploadHandl
 		return storage.ObjectInfo{}, storage.ErrUploadNotFound
 	}
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	unlock, err := s.lockUpload(ctx, upload.ID)
+	if err != nil {
+		return storage.ObjectInfo{}, err
+	}
+	defer unlock()
 
 	state, err := s.loadState(ctx, upload.ID)
 	if err != nil {
@@ -534,8 +567,11 @@ func (s *Storage) AbortUpload(ctx context.Context, upload storage.UploadHandle) 
 		return storage.ErrUploadNotFound
 	}
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	unlock, err := s.lockUpload(ctx, upload.ID)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 
 	state, err := s.loadState(ctx, upload.ID)
 	if err == nil && upload.Key != "" && upload.Key != state.Key {

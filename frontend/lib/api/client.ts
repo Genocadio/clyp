@@ -340,10 +340,10 @@ export function createApiClient(apiBasePath: string, transport: Transport) {
         length: Number(response.headers.get('Upload-Length')),
       }
     },
-    completeUpload: async (uploadId: string, token: string) => {
+    completeUpload: async (uploadId: string, token: string, sha256?: string) => {
       const result = await json<{ upload: Upload; item: Item; share: Share }>(
         `/v1/uploads/${uploadId}/complete`,
-        { method: 'POST', token },
+        { method: 'POST', token, json: sha256 ? { sha256 } : undefined },
       )
       return {
         ...result,

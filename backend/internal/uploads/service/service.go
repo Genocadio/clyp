@@ -6,6 +6,7 @@ package service
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -27,6 +28,8 @@ var (
 	ErrInvalidSize = errors.New("uploads: invalid upload size")
 	// ErrInvalidText is returned when a text item has no content.
 	ErrInvalidText = errors.New("uploads: text content is required")
+	// ErrInvalidHash is returned when a declared SHA-256 is malformed.
+	ErrInvalidHash = errors.New("uploads: invalid content hash")
 	// ErrFileTooLarge is returned when an upload exceeds the per-file limit.
 	ErrFileTooLarge = errors.New("uploads: file exceeds the maximum size")
 	// ErrShareQuotaExceeded is returned when a share's total size would be exceeded.
@@ -573,6 +576,28 @@ func (s *Service) WriteChunk(ctx context.Context, id string, offset int64, reade
 // on its first item. Repeating completion for an already finalized upload
 // returns the existing item.
 func (s *Service) Complete(ctx context.Context, id string) (CompleteResult, error) {
+	return s.complete(ctx, id, "")
+}
+
+// CompleteWithHash finalizes an upload and records the SHA-256 the sender
+// computed. When the same share already holds a file item with that hash and
+// size, the new item points at the existing stored object and the duplicate
+// object is removed, so identical files in one share take space once. The hash
+// is declarative: the server does not read back the object to verify it.
+func (s *Service) CompleteWithHash(ctx context.Context, id, declaredSHA256 string) (CompleteResult, error) {
+	sha := strings.ToLower(strings.TrimSpace(declaredSHA256))
+	if sha != "" {
+		if len(sha) != 64 {
+			return CompleteResult{}, ErrInvalidHash
+		}
+		if _, err := hex.DecodeString(sha); err != nil {
+			return CompleteResult{}, ErrInvalidHash
+		}
+	}
+	return s.complete(ctx, id, sha)
+}
+
+func (s *Service) complete(ctx context.Context, id, sha256 string) (CompleteResult, error) {
 	upload, err := s.repo.Uploads().GetByID(ctx, id)
 	if err != nil {
 		return CompleteResult{}, err
@@ -625,11 +650,12 @@ func (s *Service) Complete(ctx context.Context, id string) (CompleteResult, erro
 	if err != nil {
 		return CompleteResult{}, err
 	}
+	item.SHA256 = sha256
 
 	var txErr error
 	for attempt := 0; attempt < maxCompleteAttempts; attempt++ {
 		txErr = s.repo.WithinTx(ctx, func(tx dbpkg.Repository) error {
-			return s.completeInTx(ctx, tx, upload, item, now)
+			return s.completeInTx(ctx, tx, upload, &item, now)
 		})
 		if txErr == nil || errors.Is(txErr, errAlreadyCompleted) || !errors.Is(txErr, sessions.ErrConflict) {
 			break
@@ -661,6 +687,12 @@ func (s *Service) Complete(ctx context.Context, id string) (CompleteResult, erro
 			return CompleteResult{}, errors.Join(err, fmt.Errorf("uploads: remove unfinalized object: %w", cleanupErr))
 		}
 		return CompleteResult{}, err
+	}
+
+	if item.StorageKey != upload.StorageKey {
+		if err := s.storage.Delete(ctx, upload.StorageKey); err != nil && !errors.Is(err, storage.ErrNotFound) {
+			return CompleteResult{}, fmt.Errorf("uploads: remove duplicate object: %w", err)
+		}
 	}
 
 	upload.Status = uploads.StatusCompleted
@@ -743,7 +775,7 @@ func (s *Service) Abort(ctx context.Context, id string) (uploads.Upload, error) 
 	return upload, nil
 }
 
-func (s *Service) completeInTx(ctx context.Context, tx dbpkg.Repository, upload uploads.Upload, item sessions.Item, now time.Time) error {
+func (s *Service) completeInTx(ctx context.Context, tx dbpkg.Repository, upload uploads.Upload, item *sessions.Item, now time.Time) error {
 	current, err := tx.Uploads().GetByID(ctx, upload.ID)
 	if err != nil {
 		return err
@@ -763,7 +795,17 @@ func (s *Service) completeInTx(ctx context.Context, tx dbpkg.Repository, upload 
 		return err
 	}
 
-	if err := tx.Items().Create(ctx, item); err != nil {
+	if item.SHA256 != "" {
+		existing, err := tx.Items().FindServerFileByHash(ctx, upload.ShareID, item.SHA256, item.Size)
+		switch {
+		case err == nil:
+			item.StorageKey = existing.StorageKey
+		case errors.Is(err, sessions.ErrItemNotFound):
+		default:
+			return err
+		}
+	}
+	if err := tx.Items().Create(ctx, *item); err != nil {
 		return err
 	}
 	if err := tx.Uploads().Complete(ctx, upload.ID, item.ID, now); err != nil {

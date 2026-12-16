@@ -72,7 +72,7 @@ func newFixtureWith(t *testing.T, limits service.Limits) *fixture {
 		DefaultLifetime: 2 * time.Hour,
 		MaxLifetime:     24 * time.Hour,
 		UploadWindow:    time.Hour,
-	}, clock)
+	}, clock, shares.WithObjectStorage(objectStorage))
 	f.uploads = service.NewService(store, objectStorage, limits, clock)
 	return f
 }

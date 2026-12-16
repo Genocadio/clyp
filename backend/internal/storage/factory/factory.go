@@ -10,8 +10,24 @@ import (
 	"clyp.app/backend/internal/storage/s3"
 )
 
+// Option configures optional storage behavior.
+type Option func(*options)
+
+type options struct {
+	locker storage.KeyLocker
+}
+
+// WithKeyLocker coordinates upload metadata changes across API instances.
+func WithKeyLocker(locker storage.KeyLocker) Option {
+	return func(o *options) { o.locker = locker }
+}
+
 // Open constructs the configured object-storage backend.
-func Open(ctx context.Context, cfg config.ObjectStorage, dataDir string) (storage.ObjectStorage, error) {
+func Open(ctx context.Context, cfg config.ObjectStorage, dataDir string, opts ...Option) (storage.ObjectStorage, error) {
+	var applied options
+	for _, opt := range opts {
+		opt(&applied)
+	}
 	switch cfg.Driver {
 	case "filesystem":
 		return filesystem.New(dataDir)
@@ -24,6 +40,7 @@ func Open(ctx context.Context, cfg config.ObjectStorage, dataDir string) (storag
 			SessionToken:     cfg.S3SessionToken,
 			Region:           cfg.S3Region,
 			PresignDownloads: cfg.S3PresignDownloads,
+			Locker:           applied.locker,
 		})
 	default:
 		return nil, fmt.Errorf("storage: unsupported driver %q", cfg.Driver)

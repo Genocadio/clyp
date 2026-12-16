@@ -31,6 +31,7 @@ import (
 	"clyp.app/backend/internal/signaling"
 	"clyp.app/backend/internal/storage"
 	storagefactory "clyp.app/backend/internal/storage/factory"
+	"clyp.app/backend/internal/storage/pglock"
 	transferservice "clyp.app/backend/internal/transfers"
 	"clyp.app/backend/internal/turn"
 	uploadservice "clyp.app/backend/internal/uploads/service"
@@ -74,7 +75,17 @@ func run() error {
 	}()
 
 	storageCtx, cancelStorage := context.WithTimeout(context.Background(), 15*time.Second)
-	objectStorage, err := storagefactory.Open(storageCtx, cfg.Storage, cfg.Store.DataDir)
+	var storageOptions []storagefactory.Option
+	if cfg.Mode == config.ModeCloud {
+		locker, err := pglock.New(storageCtx, cfg.Store.DatabaseURL)
+		if err != nil {
+			cancelStorage()
+			return err
+		}
+		defer locker.Close()
+		storageOptions = append(storageOptions, storagefactory.WithKeyLocker(locker))
+	}
+	objectStorage, err := storagefactory.Open(storageCtx, cfg.Storage, cfg.Store.DataDir, storageOptions...)
 	cancelStorage()
 	if err != nil {
 		return err
@@ -102,9 +113,20 @@ func run() error {
 		return err
 	}
 
-	// Throttling is per process and short-lived by design; durable access state
-	// stays in the database.
-	limiter := abuse.NewLimiter(nil)
+	// In cloud mode the attempt budgets live in PostgreSQL so every API
+	// instance shares them and a restart does not clear them. Local mode keeps
+	// them in memory because it runs as one process.
+	var limiter abuse.AttemptLimiter = abuse.NewLimiter(nil)
+	if cfg.Mode == config.ModeCloud {
+		limiterCtx, cancelLimiter := context.WithTimeout(context.Background(), 15*time.Second)
+		sharedLimiter, err := abuse.NewPostgresLimiter(limiterCtx, cfg.Store.DatabaseURL, nil)
+		cancelLimiter()
+		if err != nil {
+			return err
+		}
+		defer sharedLimiter.Close()
+		limiter = sharedLimiter
+	}
 	throttle := middleware.NewThrottle(limiter, cfg.RateLimits.TrustProxy)
 	perMinute := func(limit int) abuse.Policy { return abuse.Policy{Limit: limit, Window: time.Minute} }
 

@@ -523,8 +523,21 @@ func (s *Service) DeleteItem(ctx context.Context, shareID, itemID string) error 
 			if s.objectStorage == nil {
 				return errors.New("shares: object storage is required to delete this item")
 			}
-			if err := s.objectStorage.Delete(ctx, item.StorageKey); err != nil && !errors.Is(err, storage.ErrNotFound) {
-				return fmt.Errorf("shares: delete item object: %w", err)
+			items, err := tx.Items().ListByShare(ctx, shareID)
+			if err != nil {
+				return err
+			}
+			shared := false
+			for _, other := range items {
+				if other.ID != item.ID && other.StorageKey == item.StorageKey {
+					shared = true
+					break
+				}
+			}
+			if !shared {
+				if err := s.objectStorage.Delete(ctx, item.StorageKey); err != nil && !errors.Is(err, storage.ErrNotFound) {
+					return fmt.Errorf("shares: delete item object: %w", err)
+				}
 			}
 		}
 		if err := tx.Items().DeleteByID(ctx, itemID); err != nil {

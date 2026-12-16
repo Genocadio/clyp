@@ -138,10 +138,13 @@ Local mode generates an ephemeral code key on start, so codes issued before a
 restart stop resolving. Supply `CLYP_CODE_HMAC_KEY` to keep code lookup stable
 across restarts.
 
-Throttling counters are in memory: they reset on restart and are not shared
-between instances. Enable `CLYP_RATE_LIMIT_TRUST_PROXY` only when every request
-arrives through a reverse proxy you control; otherwise a client can forge its
-forwarded address.
+In cloud mode throttling counters live in the PostgreSQL `attempt_counters`
+table, so every API instance shares the same budgets and a restart does not
+clear them. If the database cannot be reached, the limiter falls back to an
+in-process counter so throttling still works locally. Local mode keeps the
+counters in memory. Enable `CLYP_RATE_LIMIT_TRUST_PROXY` only when every
+request arrives through a reverse proxy you control; otherwise a client can
+forge its forwarded address.
 
 Sizes accept plain byte counts or `KB`, `MB`, `GB`, and `TB` suffixes.
 
@@ -159,8 +162,11 @@ deleting an object in a versioned bucket can leave older versions stored. Also
 add a lifecycle rule that aborts incomplete multipart uploads after a few days,
 so a crash cannot leave billed parts behind.
 
-The current storage adapter serializes writes within one process, so run one
-API instance until cross-instance upload locking is implemented.
+In cloud mode S3 upload metadata changes are guarded by a PostgreSQL advisory
+lock per upload, so several API instances can serve chunks for the same file
+without losing each other's part records. Chunk bodies still upload in
+parallel; only the short metadata sections are serialized. Local filesystem
+storage keeps an in-process lock per upload and is meant for one process.
 
 With `CLYP_S3_PRESIGN_DOWNLOADS=true` the download endpoint answers with a
 `302` to `/s3/<bucket>/<key>` on the app domain. The API proxies that request
@@ -199,6 +205,12 @@ Implemented:
   reads, object listing, health checks, and integration tests.
 - Resumable upload sessions: create, read, chunk write via `Upload-Offset`,
   complete into an item, and abort; completion activates the share.
+- Per-share SHA-256 dedupe: `POST /v1/uploads/{id}/complete` accepts an
+  optional `{"sha256": "<64 hex>"}` body from the sender. The hash is stored on
+  the item, and when the same share already holds a file item with that hash
+  and size, the new item reuses the stored object and the duplicate object is
+  removed. Dedupe never spans shares. Deleting one duplicate item keeps the
+  object while another item still uses it.
 - Numeric access codes with HMAC lookup over a versioned key ring, read-only
   resolution, sender approval requests, PIN verification, and single-use claims
   that issue a share-scoped recipient capability.
@@ -216,12 +228,34 @@ Implemented:
   and client, and progressive delays after repeated wrong PINs.
 
 Room-to-room WebRTC DataChannel transfers are implemented in the frontend.
-Production TURN provisioning and internet-distance connectivity verification
-are not configured by this repository. Hybrid fallback is not exposed by the
-frontend; throttling is per-process, and upload locking is not shared across
-instances. The backend's separate direct/hybrid transfer API remains a
-signaling prototype and records metadata rather than receiving file bytes.
-See `../PROGRESS.md` for the full tracker.
+Production runs coturn from `../deploy/cloud/compose.yaml`; the repository does
+not include automated internet-distance connectivity checks. Hybrid fallback
+is not exposed by the frontend. Cloud mode shares throttling counters and
+per-upload S3 locks across API instances, but the live-room hub keeps room
+state in memory, so run one API replica while live rooms matter. The backend's
+separate direct/hybrid transfer API remains a signaling prototype and records
+metadata rather than receiving file bytes. See `../PROGRESS.md` for the full
+tracker.
+
+## Production operations
+
+- `../deploy/cloud/compose.yaml` is the production Compose stack for
+  `clyp.app`. It pins the image by digest, joins `core-net`, and sets memory and
+  CPU limits per service (API 1 GB / 1.5 CPU, worker 512 MB / 0.5 CPU, TURN
+  256 MB / 0.5 CPU). Keep the live copy in sync with the server's
+  `~/clyp-backend/compose.yaml`.
+- `../deploy/nginx/clyp.app.conf` is the nginx site for `clyp.app`. It proxies
+  `/` to `127.0.0.1:8083` with WebSocket upgrade, no body limit, and long read
+  and send timeouts. `/metrics` is denied from the public internet.
+- `../deploy/scripts/clyp-watchdog.sh` checks the public `/healthz`, local API
+  `/healthz` and `/readyz`, new API 5xx responses, new worker sweep failures,
+  and a stale worker success timestamp. Cron runs it every 2 minutes on the
+  host; alerts go to `~/backups/clyp-alerts.log` (log only, no external
+  channel configured). It repeats a failing alert at most every 30 minutes and
+  alerts at once after recovery and a new failure.
+- Database backups run daily at 03:00 through
+  `/home/pro/scripts/backup-postgres.sh`. Object storage in MinIO is not backed
+  up by that job.
 
 ### Direct/hybrid signaling prototype
 

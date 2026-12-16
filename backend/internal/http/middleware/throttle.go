@@ -16,14 +16,14 @@ import (
 // comes from the connection unless the server is explicitly configured to trust
 // a reverse proxy's forwarded header.
 type Throttle struct {
-	limiter    *abuse.Limiter
+	limiter    abuse.AttemptLimiter
 	trustProxy bool
 }
 
 // NewThrottle constructs a throttle. trustProxy must only be enabled when every
 // request arrives through a proxy that appends the client address, because a
 // client can forge forwarded headers otherwise.
-func NewThrottle(limiter *abuse.Limiter, trustProxy bool) *Throttle {
+func NewThrottle(limiter abuse.AttemptLimiter, trustProxy bool) *Throttle {
 	if limiter == nil {
 		panic("middleware: NewThrottle requires a limiter")
 	}

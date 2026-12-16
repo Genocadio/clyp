@@ -19,8 +19,9 @@ INSERT INTO items (
     size,
     storage_key,
     text_content,
-    created_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    created_at,
+    sha256
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 `
 
 type CreateItemParams struct {
@@ -33,6 +34,7 @@ type CreateItemParams struct {
 	StorageKey  string
 	TextContent string
 	CreatedAt   int64
+	Sha256      string
 }
 
 func (q *Queries) CreateItem(ctx context.Context, arg CreateItemParams) error {
@@ -46,6 +48,7 @@ func (q *Queries) CreateItem(ctx context.Context, arg CreateItemParams) error {
 		arg.StorageKey,
 		arg.TextContent,
 		arg.CreatedAt,
+		arg.Sha256,
 	)
 	return err
 }
@@ -61,7 +64,7 @@ func (q *Queries) DeleteItemsByShare(ctx context.Context, shareID string) error 
 }
 
 const getItem = `-- name: GetItem :one
-SELECT id, share_id, kind, name, content_type, size, storage_key, text_content, created_at
+SELECT id, share_id, kind, name, content_type, size, storage_key, text_content, created_at, sha256
 FROM items
 WHERE id = ?
 `
@@ -79,12 +82,13 @@ func (q *Queries) GetItem(ctx context.Context, id string) (Item, error) {
 		&i.StorageKey,
 		&i.TextContent,
 		&i.CreatedAt,
+		&i.Sha256,
 	)
 	return i, err
 }
 
 const listItemsByShare = `-- name: ListItemsByShare :many
-SELECT id, share_id, kind, name, content_type, size, storage_key, text_content, created_at
+SELECT id, share_id, kind, name, content_type, size, storage_key, text_content, created_at, sha256
 FROM items
 WHERE share_id = ?
 ORDER BY created_at ASC, id ASC
@@ -109,6 +113,7 @@ func (q *Queries) ListItemsByShare(ctx context.Context, shareID string) ([]Item,
 			&i.StorageKey,
 			&i.TextContent,
 			&i.CreatedAt,
+			&i.Sha256,
 		); err != nil {
 			return nil, err
 		}
@@ -121,4 +126,40 @@ func (q *Queries) ListItemsByShare(ctx context.Context, shareID string) ([]Item,
 		return nil, err
 	}
 	return items, nil
+}
+
+const findServerFileByHash = `-- name: FindServerFileByHash :one
+SELECT id, share_id, kind, name, content_type, size, storage_key, text_content, created_at, sha256
+FROM items
+WHERE share_id = ?
+  AND sha256 = ?
+  AND size = ?
+  AND kind = 'file'
+  AND storage_key <> ''
+ORDER BY created_at ASC, id ASC
+LIMIT 1
+`
+
+type FindServerFileByHashParams struct {
+	ShareID string
+	Sha256  string
+	Size    int64
+}
+
+func (q *Queries) FindServerFileByHash(ctx context.Context, arg FindServerFileByHashParams) (Item, error) {
+	row := q.db.QueryRowContext(ctx, findServerFileByHash, arg.ShareID, arg.Sha256, arg.Size)
+	var i Item
+	err := row.Scan(
+		&i.ID,
+		&i.ShareID,
+		&i.Kind,
+		&i.Name,
+		&i.ContentType,
+		&i.Size,
+		&i.StorageKey,
+		&i.TextContent,
+		&i.CreatedAt,
+		&i.Sha256,
+	)
+	return i, err
 }

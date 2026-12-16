@@ -127,3 +127,15 @@ export class Sha256 {
     this.state[7] = (this.state[7] + h) >>> 0
   }
 }
+
+const HASH_SLICE_BYTES = 8 * 1024 * 1024
+
+/** Hashes a file in slices so large uploads do not need one big buffer. */
+export async function sha256File(file: Blob): Promise<string> {
+  const hasher = new Sha256()
+  for (let offset = 0; offset < file.size; offset += HASH_SLICE_BYTES) {
+    const end = Math.min(offset + HASH_SLICE_BYTES, file.size)
+    hasher.update(new Uint8Array(await file.slice(offset, end).arrayBuffer()))
+  }
+  return hasher.hex()
+}
