@@ -1,6 +1,6 @@
 services:
   api:
-    image: genoyves/clyp-backend@sha256:3e8fc5307335e831ff8e1a6a351aaa47e3dd35504795814a56ffd6b49bbae325
+    image: genoyves/clyp-backend@sha256:114e5660fe003b0f5ddce0165f2a0ded7410313d034eec526fd821abfc65f540
     container_name: clyp-backend-api
     restart: unless-stopped
     env_file: .env
@@ -18,7 +18,7 @@ services:
       options: {max-size: "10m", max-file: "3"}
 
   worker:
-    image: genoyves/clyp-backend@sha256:3e8fc5307335e831ff8e1a6a351aaa47e3dd35504795814a56ffd6b49bbae325
+    image: genoyves/clyp-backend@sha256:114e5660fe003b0f5ddce0165f2a0ded7410313d034eec526fd821abfc65f540
     container_name: clyp-backend-worker
     entrypoint: ["/usr/local/bin/worker"]
     restart: unless-stopped
