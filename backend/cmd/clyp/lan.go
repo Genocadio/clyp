@@ -136,6 +136,7 @@ func printLANBanner(w io.Writer, urls []string, mdnsURL string, s lanServer) {
 		b.WriteString("Set CLYP_TLS_SELF_SIGNED=true (or CLYP_TLS_CERT_FILE and CLYP_TLS_KEY_FILE) to serve HTTPS.\n")
 	} else if s.fingerprint != "" {
 		b.WriteString("\nSelf-signed certificate: browsers show a warning once per device.\n")
+		b.WriteString("On iOS Safari, reload the page once after accepting the certificate if live connections fail, or pass a trusted cert via CLYP_TLS_CERT_FILE.\n")
 		fmt.Fprintf(&b, "SHA-256 fingerprint: %s\n", s.fingerprint)
 	}
 	b.WriteString("\n")

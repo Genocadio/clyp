@@ -214,7 +214,24 @@ func run() error {
 	roomHub := rooms.NewHub(nil, rooms.WithCodeInUse(accessService.CodeInUse))
 	accessService.SetCodeReserved(roomHub.IsCodeReserved)
 	roomHandlers := handlers.NewRoomHandlers(roomHub, turnIssuer, accessService)
-	nearbyHub := nearby.NewHub(cfg.RateLimits.TrustProxy)
+	nearbyHub := nearby.NewHub(cfg.RateLimits.TrustProxy, nearby.WithLocalMode(cfg.Mode == config.ModeLocal))
+	defer nearbyHub.Close()
+	if cfg.Mode == config.ModeCloud {
+		nearbyCtx, cancelNearby := context.WithTimeout(context.Background(), 15*time.Second)
+		nearbyBroker, err := nearby.NewPostgresBroker(nearbyCtx, cfg.Store.DatabaseURL)
+		cancelNearby()
+		if err != nil {
+			return err
+		}
+		defer func() {
+			if err := nearbyBroker.Close(); err != nil {
+				logger.Error("close nearby broker", "error", err)
+			}
+		}()
+		if err := nearbyHub.SetBroker(nearbyBroker); err != nil {
+			return err
+		}
+	}
 
 	metricRegistry := metrics.New()
 	var storageProxy http.Handler

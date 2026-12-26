@@ -64,6 +64,34 @@ export async function generateRoomKeyPair(): Promise<RoomKeyPair> {
   return { privateKey: pair.privateKey, publicKey: toBase64Url(raw) }
 }
 
+/**
+ * SHA-256 commitment to an ECDH public key, sent before revealing the key so a
+ * malicious signaling server cannot grind keys after seeing the other peer's
+ * public key to force matching SAS emoji.
+ */
+export async function commitPublicKey(publicKey: string, roomID: string): Promise<string> {
+  const digest = await crypto.subtle.digest('SHA-256', encoder.encode(`clyp-key-commit-v1|${roomID}|${publicKey}`))
+  return toBase64Url(new Uint8Array(digest))
+}
+
+export function isValidKeyCommitment(text: string): boolean {
+  if (text.length !== 43) return false
+  try {
+    return fromBase64Url(text).length === 32
+  } catch {
+    return false
+  }
+}
+
+export async function verifyKeyCommitment(publicKey: string, roomID: string, commitment: string): Promise<boolean> {
+  if (!isValidKeyCommitment(commitment)) return false
+  const expected = await commitPublicKey(publicKey, roomID)
+  if (expected.length !== commitment.length) return false
+  let diff = 0
+  for (let i = 0; i < expected.length; i++) diff |= expected.charCodeAt(i) ^ commitment.charCodeAt(i)
+  return diff === 0
+}
+
 /** What two devices share after exchanging public keys. */
 export interface PeerSession {
   peerPublicKey: string

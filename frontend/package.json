@@ -8,12 +8,11 @@
     "build": "next build",
     "start": "next start",
     "typecheck": "tsc --noEmit",
-    "test": "bun lib/api/client.test.ts && bun lib/auth/recovery-file.test.ts && bun lib/format.test.ts && bun lib/transfer-rate.test.ts && bun lib/zip.test.ts && bun lib/share-target.test.ts && bun features/create/live-room/utils.test.ts && bun lib/offline-signal.test.ts && bun features/offline/protocol.test.ts && bun lib/sas.test.ts && bun lib/room-e2ee.test.ts && bun lib/damm.test.ts && bun lib/room-join-events.test.ts",
+    "test": "bun lib/api/client.test.ts && bun lib/auth/recovery-file.test.ts && bun lib/format.test.ts && bun lib/transfer-rate.test.ts && bun lib/zip.test.ts && bun lib/share-target.test.ts && bun features/create/live-room/utils.test.ts && bun lib/offline-signal.test.ts && bun features/offline/protocol.test.ts && bun lib/sas.test.ts && bun lib/room-e2ee.test.ts && bun lib/damm.test.ts && bun lib/room-join-events.test.ts && bun features/create/live-room/peer-security-controller.test.ts && bun features/create/live-room/e2ee-relay.test.ts",
     "test:e2e": "playwright test"
   },
   "dependencies": {
     "@base-ui/react": "^1.5.0",
-    "@vercel/analytics": "1.6.1",
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
     "lucide-react": "^1.16.0",

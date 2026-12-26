@@ -15,7 +15,7 @@ Separate Worker (backend/cmd/worker) ──────────> Expiration,
 1. **Local vs. Cloud Modes (`internal/config/`, `internal/storage/factory/`)**:
    - **Local mode**: SQLite (`modernc.org/sqlite`) + filesystem storage + in-process rate limits & signaling; zero external infra dependencies.
      Local mode also announces LAN URLs/QR, answers mDNS (`clyp.local`) and can serve HTTPS (`CLYP_TLS_*`) via `internal/lan`; all stdlib, all off in cloud mode.
-   - **Cloud mode**: PostgreSQL (`pgx/v5`) + MinIO/S3 + distributed PG upload locks (`internal/storage/pglock`) + shared PG rate limits (`internal/abuse/postgres.go`) + PG `LISTEN/NOTIFY` signaling fan-out (`internal/signaling/postgres_broker.go`).
+   - **Cloud mode**: PostgreSQL (`pgx/v5`) + MinIO/S3 + distributed PG upload locks (`internal/storage/pglock`) + shared PG rate limits (`internal/abuse/postgres.go`) + PG `LISTEN/NOTIFY` fan-out for signaling (`internal/signaling/postgres_broker.go`) and Nearby (`internal/nearby/postgres_broker.go`). Note: `internal/rooms` HTTP relay ring buffers stay in-process (use sticky routing by room or a single API replica).
 2. **Three Session Concepts & Durable Accounting**:
    - `sessions.Share`: authorization boundary, expiry, quotas, state, and download count.
    - `uploads.Upload`: resumable server upload metadata, byte offset, status, per-share deduplication, and storage key.

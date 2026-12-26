@@ -147,7 +147,7 @@ export interface RoomSignal {
   candidate?: RTCIceCandidateInit
   relay?: RelayMeta
   telemetry?: TransferTelemetry
-  /** type 'key': the sender's ECDH public key, or 'none' when it cannot encrypt. */
+  /** type 'key_commit': SHA-256 commitment; type 'key': ECDH public key (or 'none' on plain HTTP). */
   key?: string
   /** offer/answer: HMAC of the sender's DTLS fingerprint under the end-to-end key. */
   auth?: string

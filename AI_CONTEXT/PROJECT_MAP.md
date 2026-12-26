@@ -8,7 +8,8 @@
 | `internal/sessions/`, `shares/` | Share aggregate, items, status lifecycle, quotas & share service | `sessions/{share,item,status}.go`, `shares/service.go` |
 | `internal/uploads/`, `downloads/` | Resumable upload orchestration, download leases & proxied downloads | `uploads/upload.go`, `uploads/service/`, `downloads/lease.go`, `downloads/service/` |
 | `internal/transfers/` | Direct/hybrid transfer sessions, recipient approval & completion | `transfers/session.go`, `transfers/service.go` |
-| `internal/signaling/`, `rooms/`, `nearby/` | WebSocket signaling hub, PG `LISTEN/NOTIFY` broker, QR/PIN rooms & relay (rooms/nearby state is in-process only) | `signaling/{hub,postgres_broker,websocket}.go`, `rooms/{hub,join,signal,relay,websocket}.go`, `nearby/hub.go` |
+| `internal/signaling/`, `rooms/`, `nearby/` | WebSocket signaling hub, PG `LISTEN/NOTIFY` brokers (`signaling`, `nearby`), QR/PIN rooms & relay (`rooms` state is in-process; sticky routing needed for multi-replica cloud) | `signaling/{hub,postgres_broker,websocket}.go`, `rooms/{hub,join,join_events,signal,relay,websocket}.go`, `nearby/{hub,postgres_broker}.go` |
+| `internal/lan/`, `damm/` | Local-mode LAN IP discovery, RFC 6762 mDNS/DNS-SD responder (with NSEC & probing), terminal QR, self-signed TLS, Damm check digit | `lan/{addrs,mdns,qr,tls}.go`, `damm/damm.go` |
 | `internal/access/`, `capabilities/`, `abuse/` | Share codes, PINs, capability tokens, local & PG-shared rate limits | `access/{code,pin}.go`, `capabilities/capability.go`, `abuse/{limiter,postgres}.go` |
 | `internal/storage/` | Filesystem & S3/MinIO adapters, storage factory, PG advisory upload locks | `storage.go`, `factory/`, `filesystem/`, `s3/`, `pglock/` |
 | `internal/db/` & `db/migrations/` | Dual PostgreSQL + SQLite repositories and Goose SQL migrations | `internal/db/{postgres,sqlite,repositorytest}/`, `db/migrations/{postgres,sqlite}/` |

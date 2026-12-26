@@ -111,14 +111,14 @@ func (h *Hub) forward(peer *peer, message Message) error {
 	if message.Requests != nil {
 		return ErrInvalidSignal // server-to-client only
 	}
-	if message.Type != "key" && message.Key != "" {
+	if message.Type != "key" && message.Type != "key_commit" && message.Key != "" {
 		return ErrInvalidSignal
 	}
 	if message.Type != "offer" && message.Type != "answer" && message.Auth != "" {
 		return ErrInvalidSignal
 	}
 	switch message.Type {
-	case "key":
+	case "key_commit", "key":
 		if !validSignalToken(message.Key, maxKeyChars) || message.SDP != "" || message.Candidate != nil || message.Relay != nil {
 			return ErrInvalidSignal
 		}

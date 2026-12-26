@@ -1005,3 +1005,41 @@ func TestBothParticipantsRefreshingBreaksDeadlockAndReconnects(t *testing.T) {
 		t.Fatalf("join(returning guest) error = %v", err)
 	}
 }
+
+func TestForwardKeyCommitValidationAndDelivery(t *testing.T) {
+	hub := NewHub(nil)
+	created, err := hub.Create(context.Background())
+	if err != nil {
+		t.Fatalf("Create() error = %v", err)
+	}
+	if _, err := hub.Activate(created.Room.ID, created.ParticipantToken); err != nil {
+		t.Fatalf("Activate() error = %v", err)
+	}
+	hostTicket, _ := hub.IssueTicket(created.Room.ID, created.ParticipantToken)
+	host, err := hub.join(created.Room.ID, hostTicket.Token)
+	if err != nil {
+		t.Fatalf("join(host) error = %v", err)
+	}
+	req, _, guestToken, _ := hub.RequestJoin(created.Room.Code, "")
+	_, _ = hub.DecideJoin(created.Room.ID, req.ID, created.ParticipantToken, true)
+	guestTicket, _ := hub.IssueTicket(created.Room.ID, guestToken)
+	guest, err := hub.join(created.Room.ID, guestTicket.Token)
+	if err != nil {
+		t.Fatalf("join(guest) error = %v", err)
+	}
+	for len(guest.participant.outbound) > 0 {
+		<-guest.participant.outbound
+	}
+
+	commit := "0123456789abcdefghijklmnopqrstuvwxyzABCDEFG"
+	if err := hub.forward(host, Message{Type: "key_commit", To: guest.participantID, Key: commit}); err != nil {
+		t.Fatalf("forward(key_commit) error = %v", err)
+	}
+	got := <-guest.participant.outbound
+	if got.Type != "key_commit" || got.From != host.participantID || got.Key != commit {
+		t.Fatalf("guest received %#v, want key_commit from host", got)
+	}
+	if err := hub.forward(host, Message{Type: "key_commit", To: guest.participantID, Key: "bad key!"}); err != ErrInvalidSignal {
+		t.Fatalf("forward(invalid key_commit) = %v, want ErrInvalidSignal", err)
+	}
+}

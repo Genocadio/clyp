@@ -164,8 +164,16 @@ func TestResponderIgnoresOtherTraffic(t *testing.T) {
 	if msg, _ := r.respond(query(0, "other.local", dnsTypeA, dnsClassIN), src, mdnsPort); msg != nil {
 		t.Fatal("answered for another name")
 	}
-	if msg, _ := r.respond(query(0, "clyp.local", dnsTypeAAAA, dnsClassIN), src, mdnsPort); msg != nil {
-		t.Fatal("answered AAAA without an IPv6 address")
+	if msg, _ := r.respond(query(0, "clyp.local", dnsTypeAAAA, dnsClassIN), src, mdnsPort); msg == nil {
+		t.Fatal("expected NSEC negative answer for AAAA query")
+	} else {
+		_, _, answers, _ := parseResponse(t, msg)
+		if len(answers) != 1 || answers[0].rtype != dnsTypeNSEC {
+			t.Fatalf("AAAA answers = %+v, want single NSEC record", answers)
+		}
+		if len(answers[0].data) < 3 || answers[0].data[len(answers[0].data)-1] != 0x40 {
+			t.Fatalf("NSEC bitmap = %x, want bit 1 (A = 0x40)", answers[0].data)
+		}
 	}
 	response := query(0, "clyp.local", dnsTypeA, dnsClassIN)
 	binary.BigEndian.PutUint16(response[2:], 0x8400)

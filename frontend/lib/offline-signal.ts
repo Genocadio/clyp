@@ -131,7 +131,7 @@ function parseCompact(sdp: string): CompactDescription | null {
   const lines = sdp.split(/\r?\n/).filter((line) => line !== '')
   if (lines.filter((line) => line.startsWith('m=')).length !== 1) return null
   if (!lines.some((line) => line.startsWith('m=application ') && line.endsWith('webrtc-datachannel'))) return null
-  const setup = sdpAttribute(lines, 'setup')
+  const setup = sdpAttribute(lines, 'setup')?.toLowerCase() ?? null
   const mid = sdpAttribute(lines, 'mid') ?? ''
   const ufrag = sdpAttribute(lines, 'ice-ufrag')
   const pwd = sdpAttribute(lines, 'ice-pwd')
@@ -147,11 +147,11 @@ function parseCompact(sdp: string): CompactDescription | null {
     if (!line.startsWith('a=candidate:')) continue
     // a=candidate:<foundation> <component> <transport> <priority> <address> <port> typ <type> ...
     const parts = line.slice('a=candidate:'.length).split(' ')
-    if (parts.length < 8 || parts[1] !== '1' || parts[2].toLowerCase() !== 'udp' || parts[6] !== 'typ') continue
+    if (parts.length < 8 || parts[1] !== '1' || parts[2].toLowerCase() !== 'udp' || parts[6].toLowerCase() !== 'typ') continue
     const port = Number(parts[5])
     const address = parts[4]
     // Offline pairing has no STUN/TURN: only host candidates. Raw IPv6 ones only bloat the code.
-    if (parts[7] !== 'host' || address.includes(':') || !Number.isInteger(port) || port <= 0 || port > 0xffff) continue
+    if (parts[7].toLowerCase() !== 'host' || address.includes(':') || !Number.isInteger(port) || port <= 0 || port > 0xffff) continue
     if (!/^[A-Za-z0-9.-]{1,255}$/.test(address) || candidates.some((c) => c.address === address && c.port === port)) continue
     candidates.push({ address, port })
     if (candidates.length === MAX_COMPACT_CANDIDATES) break
@@ -276,6 +276,9 @@ function compactToSdp(desc: CompactDescription): string {
       ({ address, port }, index) =>
         `a=candidate:${index + 1} 1 udp ${(126 * 2 ** 24) + ((65535 - index) << 8) + 255} ${address} ${port} typ host generation 0`,
     ),
+    // Offline codes carry the full candidate set (no trickle channel), so tell
+    // Firefox and Safari immediately that no further candidates will arrive.
+    'a=end-of-candidates',
     `a=ice-ufrag:${desc.ufrag}`,
     `a=ice-pwd:${desc.pwd}`,
     `a=fingerprint:sha-256 ${fingerprint}`,

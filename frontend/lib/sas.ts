@@ -19,11 +19,10 @@ export const SAS_EMOJI: ReadonlyArray<readonly [emoji: string, name: string]> = 
 ]
 
 /**
- * 7 emoji × 6 bits = 42 bits, the same length as Matrix. Unlike Matrix, keys
- * are not committed before they are revealed, so a server that relays both
- * keys could search ~2^42 key pairs for one matching both sides' emoji. That
- * is far beyond a live session for a casual attacker, but it is the limit of
- * this check; a hash commitment in the key exchange would remove it.
+ * 7 emoji × 6 bits = 42 bits, the same length as Matrix. Live rooms commit
+ * SHA-256(publicKey) before revealing keys (`key_commit` -> `key`), so a
+ * malicious server cannot grind keys after seeing one peer's key to match the
+ * emoji.
  */
 export const SAS_LENGTH = 7
 

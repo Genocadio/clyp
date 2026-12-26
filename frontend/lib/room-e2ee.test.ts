@@ -3,11 +3,13 @@ import {
   alignPlainOffset,
   cipherOffset,
   cipherSize,
+  commitPublicKey,
   derivePeerSession,
   E2EE_FRAME_BYTES,
   E2EE_TAG_BYTES,
   FrameOpener,
   generateRoomKeyPair,
+  isValidKeyCommitment,
   isValidPublicKey,
   openMeta,
   sealFile,
@@ -15,6 +17,7 @@ import {
   signFingerprint,
   transferKey,
   verifyFingerprint,
+  verifyKeyCommitment,
 } from './room-e2ee'
 
 async function collect(gen: AsyncGenerator<Uint8Array>): Promise<Uint8Array> {
@@ -123,6 +126,14 @@ async function main() {
   assert.ok(!sealed.includes('secret'))
   assert.deepEqual(await openMeta(b, 't1', sealed), { name: 'secret.pdf', content_type: 'application/pdf', sha256: fp })
   await assert.rejects(openMeta(b, 't2', sealed), 'metadata is bound to its transfer')
+
+  // Key commitment binds the peer to its public key before reveal.
+  const aliceCommit = await commitPublicKey(alice.publicKey, room)
+  assert.ok(isValidKeyCommitment(aliceCommit))
+  assert.ok(await verifyKeyCommitment(alice.publicKey, room, aliceCommit))
+  assert.ok(!(await verifyKeyCommitment(bob.publicKey, room, aliceCommit)), 'different key fails commitment')
+  assert.ok(!(await verifyKeyCommitment(alice.publicKey, 'room-2', aliceCommit)), 'different room fails commitment')
+  assert.ok(!(await verifyKeyCommitment(alice.publicKey, room, 'not-a-valid-commit')))
 
   console.log(`room-e2ee tests passed (SAS ${a.sas.map((s) => s.emoji).join(' ')})`)
 }

@@ -34,6 +34,7 @@ const (
 	dnsTypeTXT  = 16
 	dnsTypeAAAA = 28
 	dnsTypeSRV  = 33
+	dnsTypeNSEC = 47
 	dnsTypeANY  = 255
 	dnsClassIN  = 1
 
@@ -370,9 +371,15 @@ func (r *Responder) probeOnce(ctx context.Context, set *connSet, group *net.UDPA
 		}
 		select {
 		case <-ctx.Done():
+			for _, conn := range conns {
+				_ = conn.SetReadDeadline(time.Now())
+			}
 			wg.Wait()
 			return false, ctx.Err()
 		case <-conflict:
+			for _, conn := range conns {
+				_ = conn.SetReadDeadline(time.Now())
+			}
 			wg.Wait()
 			return true, nil
 		case <-time.After(probeInterval):
@@ -632,6 +639,13 @@ func (r *Responder) respond(msg []byte, src netip.Addr, srcPort int) ([]byte, bo
 		case r.host:
 			if qtype == dnsTypeA || isAny {
 				add(&answers, r.aRecords(src, mdnsTTL)...)
+				if len(answers) > 0 {
+					// RFC 6762 section 6.1: NSEC tells Avahi/macOS/Windows that only A
+					// exists for this host, avoiding 1-5s AAAA negative timeouts.
+					add(&extra, r.hostNsecRecord(mdnsTTL))
+				}
+			} else if qtype == dnsTypeAAAA && len(r.aRecords(src, mdnsTTL)) > 0 {
+				add(&answers, r.hostNsecRecord(mdnsTTL))
 			}
 		case r.serviceType:
 			if qtype == dnsTypePTR || isAny {
@@ -738,6 +752,14 @@ func (r *Responder) srvRecord(ttl uint32) dnsRecord {
 func (r *Responder) txtRecord(ttl uint32) dnsRecord {
 	entry := "path=" + r.path
 	return dnsRecord{name: r.instanceName(), rtype: dnsTypeTXT, flush: true, ttl: ttl, data: append([]byte{byte(len(entry))}, entry...)}
+}
+
+// hostNsecRecord asserts (RFC 6762 section 6.1) that only A records exist for
+// r.host, so dual-stack resolvers do not wait for an AAAA timeout.
+func (r *Responder) hostNsecRecord(ttl uint32) dnsRecord {
+	// Next domain name is the owner itself; bitmap window 0, length 1, bit 1 (A = 0x40).
+	data := append(encodeName(r.host), 0x00, 0x01, 0x40)
+	return dnsRecord{name: r.host, rtype: dnsTypeNSEC, flush: true, ttl: ttl, data: data}
 }
 
 // announcement is an unsolicited response with every record; ttl 0 is a goodbye.

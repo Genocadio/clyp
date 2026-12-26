@@ -50,10 +50,64 @@ async function main() {
     'a=group:BUNDLE 0',
     'a=sctp-port:5000',
     'a=max-message-size:262144',
+    'a=end-of-candidates',
     'm=application 9 UDP/DTLS/SCTP webrtc-datachannel',
   ]) {
     assert.ok(lines.includes(expected), `compact SDP keeps ${expected}`)
   }
+
+  // Firefox-style answer: uppercase UDP, omitted max-message-size, active setup.
+  const firefoxAnswerSdp = [
+    'v=0',
+    'o=mozilla...THIS_IS_SDPARTA-99.0 123456789 0 IN IP4 0.0.0.0',
+    's=-',
+    't=0 0',
+    'a=group:BUNDLE 0',
+    'm=application 5000 UDP/DTLS/SCTP webrtc-datachannel',
+    'c=IN IP4 192.168.1.42',
+    'a=candidate:0 1 UDP 2122252543 192.168.1.42 51123 typ host',
+    'a=ice-ufrag:ab12cd34',
+    'a=ice-pwd:0123456789abcdef0123456789abcdef',
+    'a=fingerprint:sha-256 6B:8B:F0:65:5F:78:E2:51:3B:AC:6F:F3:3F:46:1B:35:DC:B8:5F:64:1A:24:C2:43:F0:A1:58:D0:A1:2C:19:08',
+    'a=setup:active',
+    'a=mid:0',
+    'a=sctp-port:5000',
+    '',
+  ].join('\r\n')
+  const ffEncoded = await encodeSignal('answer', firefoxAnswerSdp)
+  assert.match(ffEncoded, /^CLYP1AC\.[A-Z2-7]+$/, 'Firefox answer uses compact form')
+  const ffDecoded = await decodeSignal(ffEncoded)
+  assert.equal(ffDecoded.kind, 'answer')
+  assert.ok(ffDecoded.sdp.includes('a=setup:active'))
+  assert.ok(ffDecoded.sdp.includes('a=max-message-size:65536'))
+  assert.ok(ffDecoded.sdp.includes('a=end-of-candidates'))
+  assert.ok(ffDecoded.sdp.includes(' 192.168.1.42 51123 typ host'))
+
+  // Safari/WebKit-style offer: non-numeric mid ("data"), passive setup, mixed IPv4 + mDNS.
+  const safariSdp = [
+    'v=0',
+    'o=- 987654321 2 IN IP4 127.0.0.1',
+    's=-',
+    't=0 0',
+    'a=group:BUNDLE data',
+    'm=application 9 UDP/DTLS/SCTP webrtc-datachannel',
+    'c=IN IP4 0.0.0.0',
+    'a=candidate:1 1 UDP 2122260223 5c0b3f6e-2f1a-4c8e-9a1d-7b0e2f6d1c3a.local 60123 typ host',
+    'a=candidate:2 1 udp 2122194687 10.0.0.8 60124 typ host',
+    'a=ice-ufrag:SaF1',
+    'a=ice-pwd:SafariWebKitPassword123456',
+    'a=fingerprint:sha-256 6B:8B:F0:65:5F:78:E2:51:3B:AC:6F:F3:3F:46:1B:35:DC:B8:5F:64:1A:24:C2:43:F0:A1:58:D0:A1:2C:19:08',
+    'a=setup:passive',
+    'a=mid:data',
+    'a=sctp-port:5000',
+    'a=max-message-size:262144',
+    '',
+  ].join('\r\n')
+  const safariDecoded = await decodeSignal(await encodeSignal('answer', safariSdp))
+  assert.ok(safariDecoded.sdp.includes('a=group:BUNDLE data'))
+  assert.ok(safariDecoded.sdp.includes('a=mid:data'))
+  assert.ok(safariDecoded.sdp.includes('a=setup:passive'))
+  assert.ok(safariDecoded.sdp.includes(' 10.0.0.8 60124 typ host'))
   const candidates = lines.filter((line) => line.startsWith('a=candidate:'))
   assert.equal(candidates.length, 2, 'UDP IPv4/mDNS host candidates only')
   assert.ok(candidates[0].includes(' 5c0b3f6e-2f1a-4c8e-9a1d-7b0e2f6d1c3a.local 54321 typ host'))

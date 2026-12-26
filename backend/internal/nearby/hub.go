@@ -31,6 +31,9 @@ const (
 	outboundBuffer    = 32
 	maxPeersPerGroup  = 24
 	maxTotalConnected = 2000
+	remotePeerTTL     = 90 * time.Second
+	brokerHeartbeat   = 30 * time.Second
+	brokerPublishWait = 3 * time.Second
 )
 
 var (
@@ -112,17 +115,259 @@ func (c *client) close() {
 	c.closeOnce.Do(func() { close(c.done) })
 }
 
-type Hub struct {
-	mu         sync.Mutex
-	trustProxy bool
-	groups     map[string]map[string]*client
-	total      int
+type remotePeer struct {
+	info       DeviceInfo
+	instanceID string
+	seenAt     time.Time
 }
 
-func NewHub(trustProxy bool) *Hub {
-	return &Hub{
-		trustProxy: trustProxy,
-		groups:     make(map[string]map[string]*client),
+type Option func(*Hub)
+
+// WithLocalMode unifies loopback, private IPv4, and private/link-local IPv6
+// clients into one LAN group so dual-stack devices and the host browser see
+// each other when running Clyp Local.
+func WithLocalMode(enabled bool) Option {
+	return func(h *Hub) {
+		h.localMode = enabled
+	}
+}
+
+type Hub struct {
+	mu           sync.Mutex
+	now          func() time.Time
+	trustProxy   bool
+	localMode    bool
+	instanceID   string
+	groups       map[string]map[string]*client
+	remoteGroups map[string]map[string]*remotePeer
+	total        int
+	broker       Broker
+	brokerCancel context.CancelFunc
+	stopBg       context.CancelFunc
+}
+
+func NewHub(trustProxy bool, options ...Option) *Hub {
+	instID, err := id.New("nbi")
+	if err != nil {
+		instID = "nbi_local"
+	}
+	h := &Hub{
+		now:          time.Now,
+		trustProxy:   trustProxy,
+		instanceID:   instID,
+		groups:       make(map[string]map[string]*client),
+		remoteGroups: make(map[string]map[string]*remotePeer),
+	}
+	for _, opt := range options {
+		opt(h)
+	}
+	return h
+}
+
+// SetBroker attaches a multi-instance broker (used in cloud mode) and starts
+// periodic heartbeats and stale-peer reaping.
+func (h *Hub) SetBroker(broker Broker) error {
+	if broker == nil {
+		return nil
+	}
+	bgCtx, stopBg := context.WithCancel(context.Background())
+	cancelSub, err := broker.Subscribe(bgCtx, h.handleBrokerEvent)
+	if err != nil {
+		stopBg()
+		return err
+	}
+	h.mu.Lock()
+	if h.stopBg != nil {
+		h.stopBg()
+	}
+	if h.brokerCancel != nil {
+		h.brokerCancel()
+	}
+	h.broker = broker
+	h.brokerCancel = cancelSub
+	h.stopBg = stopBg
+	h.mu.Unlock()
+
+	h.publishAsync(BrokerEvent{Type: "sync_request"})
+	go h.runBrokerLoop(bgCtx)
+	return nil
+}
+
+// Close stops any background broker subscription and heartbeat loop.
+func (h *Hub) Close() {
+	h.mu.Lock()
+	stopBg := h.stopBg
+	cancelSub := h.brokerCancel
+	h.stopBg = nil
+	h.brokerCancel = nil
+	h.broker = nil
+	h.mu.Unlock()
+	if stopBg != nil {
+		stopBg()
+	}
+	if cancelSub != nil {
+		cancelSub()
+	}
+}
+
+func (h *Hub) runBrokerLoop(ctx context.Context) {
+	ticker := time.NewTicker(brokerHeartbeat)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			h.reapStaleRemotePeers()
+			h.broadcastLocalSnapshot()
+		}
+	}
+}
+
+func (h *Hub) publishAsync(event BrokerEvent) {
+	h.mu.Lock()
+	broker := h.broker
+	event.OriginInstance = h.instanceID
+	h.mu.Unlock()
+	if broker == nil {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), brokerPublishWait)
+		defer cancel()
+		_ = broker.Publish(ctx, event)
+	}()
+}
+
+func (h *Hub) broadcastLocalSnapshot() {
+	h.mu.Lock()
+	if h.broker == nil {
+		h.mu.Unlock()
+		return
+	}
+	var events []BrokerEvent
+	for groupKey, group := range h.groups {
+		for _, member := range group {
+			info := member.info
+			events = append(events, BrokerEvent{
+				Type:     "upsert",
+				GroupKey: groupKey,
+				Device:   &info,
+			})
+		}
+	}
+	h.mu.Unlock()
+	for _, ev := range events {
+		h.publishAsync(ev)
+	}
+}
+
+func (h *Hub) reapStaleRemotePeers() {
+	now := h.now()
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for groupKey, remotes := range h.remoteGroups {
+		changed := false
+		for devID, peer := range remotes {
+			if now.Sub(peer.seenAt) > remotePeerTTL {
+				delete(remotes, devID)
+				changed = true
+			}
+		}
+		if len(remotes) == 0 {
+			delete(h.remoteGroups, groupKey)
+		}
+		if changed {
+			h.broadcastPeersLocked(groupKey, "")
+		}
+	}
+}
+
+func (h *Hub) handleBrokerEvent(event BrokerEvent) {
+	if event.OriginInstance == h.instanceID {
+		return
+	}
+	switch event.Type {
+	case "sync_request":
+		h.broadcastLocalSnapshot()
+	case "upsert":
+		if event.GroupKey == "" || event.Device == nil || event.Device.ID == "" {
+			return
+		}
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		remotes := h.remoteGroups[event.GroupKey]
+		if remotes == nil {
+			remotes = make(map[string]*remotePeer)
+			h.remoteGroups[event.GroupKey] = remotes
+		}
+		if len(remotes) >= maxPeersPerGroup && remotes[event.Device.ID] == nil {
+			return
+		}
+		prev := remotes[event.Device.ID]
+		info := *event.Device
+		changed := prev == nil || prev.info != info
+		remotes[info.ID] = &remotePeer{
+			info:       info,
+			instanceID: event.OriginInstance,
+			seenAt:     h.now(),
+		}
+		if changed {
+			h.broadcastPeersLocked(event.GroupKey, "")
+		}
+	case "remove":
+		if event.GroupKey == "" || event.DeviceID == "" {
+			return
+		}
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		remotes := h.remoteGroups[event.GroupKey]
+		if remotes == nil || remotes[event.DeviceID] == nil {
+			return
+		}
+		delete(remotes, event.DeviceID)
+		if len(remotes) == 0 {
+			delete(h.remoteGroups, event.GroupKey)
+		}
+		h.broadcastPeersLocked(event.GroupKey, "")
+	case "invite":
+		if event.GroupKey == "" || event.TargetID == "" || event.DeviceID == "" {
+			return
+		}
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		group := h.groups[event.GroupKey]
+		target := group[event.TargetID]
+		if target == nil || target.info.Status != "available" {
+			return
+		}
+		target.enqueue(ServerMessage{
+			Type:           "invite",
+			From:           event.DeviceID,
+			FromName:       event.FromName,
+			FromDeviceType: event.FromDeviceType,
+			Mode:           event.Mode,
+			Code:           event.Code,
+			FileCount:      event.FileCount,
+		})
+	case "invite_response":
+		if event.GroupKey == "" || event.TargetID == "" || event.DeviceID == "" || event.Accepted == nil {
+			return
+		}
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		group := h.groups[event.GroupKey]
+		target := group[event.TargetID]
+		if target == nil {
+			return
+		}
+		accepted := *event.Accepted
+		target.enqueue(ServerMessage{
+			Type:     "invite_response",
+			From:     event.DeviceID,
+			FromName: event.FromName,
+			Accepted: &accepted,
+		})
 	}
 }
 
@@ -162,7 +407,7 @@ func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request) {
 	}
 	defer conn.Close()
 
-	groupKey, scope := groupForRequest(r, h.trustProxy)
+	groupKey, scope := groupForRequestMode(r, h.trustProxy, h.localMode)
 	deviceType, browser := parseUserAgent(r.UserAgent())
 	preferredName := sanitizeDeviceName(r.URL.Query().Get("name"))
 	c, err := h.register(groupKey, scope, deviceType, browser, preferredName)
@@ -253,8 +498,8 @@ func (h *Hub) register(groupKey, scope, deviceType, browser, preferredName strin
 	}
 
 	h.mu.Lock()
-	defer h.mu.Unlock()
 	if h.total >= maxTotalConnected {
+		h.mu.Unlock()
 		return nil, errors.New("nearby: global capacity reached")
 	}
 	group := h.groups[groupKey]
@@ -263,6 +508,7 @@ func (h *Hub) register(groupKey, scope, deviceType, browser, preferredName strin
 		h.groups[groupKey] = group
 	}
 	if len(group) >= maxPeersPerGroup {
+		h.mu.Unlock()
 		return nil, errors.New("nearby: group capacity reached")
 	}
 
@@ -286,133 +532,200 @@ func (h *Hub) register(groupKey, scope, deviceType, browser, preferredName strin
 	c.enqueue(ServerMessage{
 		Type:  "welcome",
 		Self:  &selfCopy,
-		Peers: peersForLocked(group, devID),
+		Peers: h.peersForLocked(groupKey, devID),
 	})
-	h.broadcastPeersLocked(group, devID)
+	h.broadcastPeersLocked(groupKey, devID)
+	h.mu.Unlock()
+
+	h.publishAsync(BrokerEvent{Type: "upsert", GroupKey: groupKey, Device: &selfCopy})
 	return c, nil
 }
 
 func (h *Hub) unregister(c *client) {
 	h.mu.Lock()
-	defer h.mu.Unlock()
 	group := h.groups[c.groupKey]
 	if group == nil {
+		h.mu.Unlock()
 		return
 	}
 	if _, exists := group[c.info.ID]; !exists {
+		h.mu.Unlock()
 		return
 	}
 	delete(group, c.info.ID)
 	h.total--
 	if len(group) == 0 {
 		delete(h.groups, c.groupKey)
-		return
+	} else {
+		h.broadcastPeersLocked(c.groupKey, "")
 	}
-	h.broadcastPeersLocked(group, "")
+	h.mu.Unlock()
+
+	h.publishAsync(BrokerEvent{Type: "remove", GroupKey: c.groupKey, DeviceID: c.info.ID})
 }
 
 func (h *Hub) handleMessage(sender *client, msg ClientMessage) {
+	var publishEvent *BrokerEvent
 	h.mu.Lock()
-	defer h.mu.Unlock()
 	group := h.groups[sender.groupKey]
 	if group == nil || group[sender.info.ID] != sender {
+		h.mu.Unlock()
 		return
 	}
 
 	switch msg.Type {
 	case "status":
 		if msg.Status != "available" && msg.Status != "busy" && msg.Status != "in_room" {
+			h.mu.Unlock()
 			return
 		}
 		roomCode := ""
 		if msg.Status == "in_room" {
 			if !validCode(msg.RoomCode) {
+				h.mu.Unlock()
 				return
 			}
 			roomCode = msg.RoomCode
 		}
 		if sender.info.Status == msg.Status && sender.info.RoomCode == roomCode {
+			h.mu.Unlock()
 			return
 		}
 		sender.info.Status = msg.Status
 		sender.info.RoomCode = roomCode
-		h.broadcastPeersLocked(group, sender.info.ID)
+		h.broadcastPeersLocked(sender.groupKey, sender.info.ID)
+		infoCopy := sender.info
+		publishEvent = &BrokerEvent{Type: "upsert", GroupKey: sender.groupKey, Device: &infoCopy}
 
 	case "invite":
 		if msg.To == "" || msg.To == sender.info.ID || !validCode(msg.Code) {
+			h.mu.Unlock()
 			return
 		}
 		if msg.Mode != "quick_send" && msg.Mode != "session" {
-			return
-		}
-		target := group[msg.To]
-		if target == nil {
-			sender.enqueue(ServerMessage{
-				Type:    "invite_error",
-				To:      msg.To,
-				Message: "That device is no longer nearby.",
-			})
-			return
-		}
-		if target.info.Status != "available" {
-			sender.enqueue(ServerMessage{
-				Type:    "invite_error",
-				To:      msg.To,
-				Message: target.info.Name + " is busy right now.",
-			})
+			h.mu.Unlock()
 			return
 		}
 		fileCount := msg.FileCount
 		if fileCount < 0 {
 			fileCount = 0
 		}
-		target.enqueue(ServerMessage{
+		target := group[msg.To]
+		if target != nil {
+			if target.info.Status != "available" {
+				sender.enqueue(ServerMessage{
+					Type:    "invite_error",
+					To:      msg.To,
+					Message: target.info.Name + " is busy right now.",
+				})
+				h.mu.Unlock()
+				return
+			}
+			target.enqueue(ServerMessage{
+				Type:           "invite",
+				From:           sender.info.ID,
+				FromName:       sender.info.Name,
+				FromDeviceType: sender.info.DeviceType,
+				Mode:           msg.Mode,
+				Code:           msg.Code,
+				FileCount:      fileCount,
+			})
+			h.mu.Unlock()
+			return
+		}
+		remote := h.remoteGroups[sender.groupKey][msg.To]
+		if remote == nil || h.now().Sub(remote.seenAt) > remotePeerTTL {
+			sender.enqueue(ServerMessage{
+				Type:    "invite_error",
+				To:      msg.To,
+				Message: "That device is no longer nearby.",
+			})
+			h.mu.Unlock()
+			return
+		}
+		if remote.info.Status != "available" {
+			sender.enqueue(ServerMessage{
+				Type:    "invite_error",
+				To:      msg.To,
+				Message: remote.info.Name + " is busy right now.",
+			})
+			h.mu.Unlock()
+			return
+		}
+		publishEvent = &BrokerEvent{
 			Type:           "invite",
-			From:           sender.info.ID,
+			GroupKey:       sender.groupKey,
+			DeviceID:       sender.info.ID,
+			TargetID:       msg.To,
 			FromName:       sender.info.Name,
 			FromDeviceType: sender.info.DeviceType,
 			Mode:           msg.Mode,
 			Code:           msg.Code,
 			FileCount:      fileCount,
-		})
+		}
 
 	case "invite_response":
 		if msg.To == "" || msg.To == sender.info.ID {
-			return
-		}
-		target := group[msg.To]
-		if target == nil {
+			h.mu.Unlock()
 			return
 		}
 		accepted := msg.Accepted
-		target.enqueue(ServerMessage{
-			Type:     "invite_response",
-			From:     sender.info.ID,
-			FromName: sender.info.Name,
-			Accepted: &accepted,
-		})
+		if target := group[msg.To]; target != nil {
+			target.enqueue(ServerMessage{
+				Type:     "invite_response",
+				From:     sender.info.ID,
+				FromName: sender.info.Name,
+				Accepted: &accepted,
+			})
+			h.mu.Unlock()
+			return
+		}
+		if h.broker != nil {
+			publishEvent = &BrokerEvent{
+				Type:     "invite_response",
+				GroupKey: sender.groupKey,
+				DeviceID: sender.info.ID,
+				TargetID: msg.To,
+				FromName: sender.info.Name,
+				Accepted: &accepted,
+			}
+		}
+	}
+	h.mu.Unlock()
+	if publishEvent != nil {
+		h.publishAsync(*publishEvent)
 	}
 }
 
-func (h *Hub) broadcastPeersLocked(group map[string]*client, skipID string) {
+func (h *Hub) broadcastPeersLocked(groupKey, skipID string) {
+	group := h.groups[groupKey]
 	for id, member := range group {
 		if id == skipID {
 			continue
 		}
 		member.enqueue(ServerMessage{
 			Type:  "peers",
-			Peers: peersForLocked(group, id),
+			Peers: h.peersForLocked(groupKey, id),
 		})
 	}
 }
 
-func peersForLocked(group map[string]*client, excludeID string) []DeviceInfo {
-	peers := make([]DeviceInfo, 0, len(group))
+func (h *Hub) peersForLocked(groupKey, excludeID string) []DeviceInfo {
+	group := h.groups[groupKey]
+	remotes := h.remoteGroups[groupKey]
+	now := h.now()
+	peers := make([]DeviceInfo, 0, len(group)+len(remotes))
 	for id, member := range group {
 		if id == excludeID {
 			continue
 		}
 		peers = append(peers, member.info)
+	}
+	for id, remote := range remotes {
+		if id == excludeID || group[id] != nil || now.Sub(remote.seenAt) > remotePeerTTL {
+			continue
+		}
+		peers = append(peers, remote.info)
 	}
 	sort.Slice(peers, func(i, j int) bool {
 		rank := func(s string) int {
@@ -434,12 +747,19 @@ func peersForLocked(group map[string]*client, excludeID string) []DeviceInfo {
 }
 
 func groupForRequest(r *http.Request, trustProxy bool) (string, string) {
+	return groupForRequestMode(r, trustProxy, false)
+}
+
+func groupForRequestMode(r *http.Request, trustProxy, localMode bool) (string, string) {
 	raw := extractClientIP(r, trustProxy)
 	addr, err := netip.ParseAddr(raw)
 	if err != nil {
 		return "unknown:" + raw, "network"
 	}
 	addr = addr.Unmap()
+	if localMode && (addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast()) {
+		return "lan:local", "lan"
+	}
 	if addr.IsLoopback() {
 		return "lan:loopback", "lan"
 	}
