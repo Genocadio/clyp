@@ -4,18 +4,13 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { useRouter } from 'next/navigation'
 import { Alert, ErrorAlert } from '@/components/ui/alert'
 import { useApi } from '@/lib/api/api-context'
-import { followPendingRequests } from '@/lib/room-join-events'
 import { ApiError } from '@/lib/api/client'
 import type { CodeIssue, RoomCreatedResponse, RoomJoinRequest, Share } from '@/lib/api/types'
 import { useManagementKeys } from '@/lib/auth/management-key-context'
 import { useNearby, type NearbyDevice } from '@/lib/nearby/nearby-context'
-import {
-  clearPersistedSession,
-  claimSessionOwnership,
-  isSessionOwnedByAnotherTab,
-  loadPersistedSession,
-  savePersistedSession,
-} from '@/lib/session/session-persistence'
+import { followPendingRequests } from '@/lib/room-join-events'
+import { clearRoomFiles, retainRoomFilesUntil } from '@/lib/session/room-file-storage'
+import { claimSessionOwnership, clearPersistedSession } from '@/lib/session/session-persistence'
 import {
   ACTIVE_SHARE_SESSION_KEY,
   publishSessionState,
@@ -23,59 +18,27 @@ import {
   ROOM_SESSION_KEY,
   useSessionUi,
 } from '@/lib/session/session-ui-context'
-import {
-  clearRoomFiles,
-  loadOutgoingRoomFiles,
-  loadReceivedRoomFiles,
-  purgeExpiredRoomFiles,
-  retainRoomFilesUntil,
-  saveOutgoingRoomFiles,
-} from '@/lib/session/room-file-storage'
-import type { ReceivedLiveFile } from './use-live-room'
+import { canUseShareE2ee, generateShareKey } from '@/lib/share-e2ee'
+import { SHARE_ID_PATTERN } from '@/lib/validation'
 import { AddContentStep } from './add-content-step'
 import { ComposeForm, type ComposeDraft } from './compose-form'
 import { LiveRoomPanel, type ConvertToLinkOptions } from './live-room-panel'
 import { QuickSendPanel } from './quick-send-panel'
 import {
-  MAX_DIRECT_BYTES,
-  MAX_DIRECT_FILES,
-  MAX_DIRECT_FILE_BYTES,
-  MAX_IN_MEMORY_DIRECT_BYTES,
-  SHARE_ID_PATTERN,
-} from '@/lib/validation'
+  cacheDirectRoomFiles,
+  filesForDraft,
+  persistRoomSessionRecord,
+  persistShareSessionRecord,
+  restorePersistedRoomSession,
+  restorePersistedShareSession,
+  validateDirectRoomFiles,
+  type ActiveRoom,
+  type ActiveShare,
+  type PersistedShareSession,
+  type RoomReservation,
+} from './share-session-helpers'
 
 type Step = 'compose' | 'content' | 'quick-send' | 'room'
-
-interface RoomReservation {
-  roomID: string
-  roomCode: string
-  participantToken: string
-  pinSet?: boolean
-}
-
-interface ActiveRoom extends RoomReservation {
-  files: File[]
-  receivedFiles: ReceivedLiveFile[]
-}
-
-interface ActiveShare {
-  shareId: string
-  managementKey: string
-  managementExpiresAt: string
-  recoveryHash: string
-  recoveryGenerated?: boolean
-  sourceRoomID?: string
-  share: Share
-}
-
-interface PersistedShareSession {
-  shareId: string
-  managementKey: string
-  managementExpiresAt: string
-  recoveryHash: string
-  recoveryGenerated?: boolean
-  sourceRoomID?: string
-}
 
 export function CreateShareFlow() {
   const { api } = useApi()
@@ -131,14 +94,7 @@ export function CreateShareFlow() {
   }
 
   function persistShareSession(session: PersistedShareSession, expiresAtIso?: string): string | null {
-    const parsedExpiry = expiresAtIso ? Date.parse(expiresAtIso) : NaN
-    const managementExpiry = Date.parse(session.managementExpiresAt)
-    const expiresAtMs = Number.isFinite(parsedExpiry)
-      ? parsedExpiry
-      : Number.isFinite(managementExpiry)
-        ? managementExpiry
-        : undefined
-    const errorMessage = savePersistedSession(ACTIVE_SHARE_SESSION_KEY, session, expiresAtMs)
+    const errorMessage = persistShareSessionRecord(session, expiresAtIso)
     claimShareOwner()
     publishSessionState('send')
     return errorMessage
@@ -151,28 +107,7 @@ export function CreateShareFlow() {
   }
 
   function persistRoomSession(room: RoomReservation, mode: 'quick_send' | 'session' = 'session') {
-    let errorMessage: string | null = null
-    if (mode === 'session') {
-      errorMessage = savePersistedSession(
-        ROOM_SESSION_KEY,
-        { ...room, phase: 'active', mode },
-        Date.now() + 2 * 60 * 60 * 1000,
-      )
-      claimRoomOwner()
-    } else {
-      try {
-        clearPersistedSession(ROOM_SESSION_KEY)
-        releaseRoomOwner()
-        window.sessionStorage.setItem(ROOM_SESSION_KEY, JSON.stringify({ ...room, phase: 'active', mode }))
-      } catch (error) {
-        errorMessage = error instanceof Error ? error.message : 'Could not save this session for refresh.'
-      }
-    }
-    try {
-      window.sessionStorage.removeItem(ROOM_RESERVATION_KEY)
-    } catch (error) {
-      errorMessage = error instanceof Error ? error.message : 'Could not clear the room reservation.'
-    }
+    const errorMessage = persistRoomSessionRecord(room, mode, claimRoomOwner, releaseRoomOwner)
     setSessionPersistenceError(errorMessage)
     publishSessionState('send')
   }
@@ -198,13 +133,15 @@ export function CreateShareFlow() {
           }
           if (activeEffect) {
             rememberKey(resumeShareId, managementKey, recoveryMetadata)
-            setSessionPersistenceError(persistShareSession({
-              shareId: resumeShareId,
-              managementKey,
-              managementExpiresAt: recoveryMetadata.managementExpiresAt,
-              recoveryHash: recoveryMetadata.recoveryHash,
-              recoveryGenerated: true,
-            }))
+            setSessionPersistenceError(
+              persistShareSession({
+                shareId: resumeShareId,
+                managementKey,
+                managementExpiresAt: recoveryMetadata.managementExpiresAt,
+                recoveryHash: recoveryMetadata.recoveryHash,
+                recoveryGenerated: true,
+              }),
+            )
             setActive({
               shareId: resumeShareId,
               managementKey,
@@ -213,13 +150,7 @@ export function CreateShareFlow() {
               recoveryGenerated: true,
               share,
             })
-            setDraft({
-              files: [],
-              noteTitle: 'Note',
-              noteText: '',
-              lifetimeSeconds: share.lifetime_seconds,
-              pin: '',
-            })
+            setDraft({ files: [], noteTitle: 'Note', noteText: '', lifetimeSeconds: share.lifetime_seconds, pin: '' })
             setStep('content')
             codeIssueInFlight.current = false
             codeIssueCompleted.current = false
@@ -229,122 +160,37 @@ export function CreateShareFlow() {
           return
         }
 
-        const record = loadPersistedSession<PersistedShareSession>(ACTIVE_SHARE_SESSION_KEY)
-        if (record && !(await isSessionOwnedByAnotherTab(ACTIVE_SHARE_SESSION_KEY))) {
-          if (
-            typeof record.shareId !== 'string' ||
-            !SHARE_ID_PATTERN.test(record.shareId) ||
-            typeof record.managementKey !== 'string' ||
-            !record.managementKey ||
-            typeof record.managementExpiresAt !== 'string' ||
-            typeof record.recoveryHash !== 'string' ||
-            (record.sourceRoomID !== undefined && typeof record.sourceRoomID !== 'string')
-          ) {
-            clearShareSession()
-          } else {
-            let share: Share | null = null
-            try {
-              const fetched = await api.getShare(record.shareId, record.managementKey)
-              const validUntil = fetched.share.status === 'active' ? fetched.share.expires_at : fetched.share.upload_deadline
-              if (
-                (fetched.share.status === 'active' || fetched.share.status === 'pending') &&
-                validUntil &&
-                Date.parse(validUntil) > Date.now()
-              ) {
-                share = fetched.share
-              } else {
-                clearShareSession()
-              }
-            } catch (error) {
-              if (error instanceof ApiError && [401, 403, 404, 410].includes(error.status)) {
-                clearShareSession()
-              } else {
-                throw error
-              }
-            }
-            if (share && activeEffect) {
-              let resumedFiles: File[] = []
-              let restoreWarning: string | null = null
-              if (record.sourceRoomID) {
-                try {
-                  await purgeExpiredRoomFiles()
-                  resumedFiles = await loadOutgoingRoomFiles(record.sourceRoomID)
-                  if (resumedFiles.length === 0) {
-                    restoreWarning = 'The converted files are no longer available locally. Select them again to resume the uploads.'
-                  }
-                } catch (error) {
-                  restoreWarning =
-                    `Could not restore files for the converted share: ${
-                      error instanceof Error ? error.message : 'unknown error'
-                    }. Select them again to continue.`
-                }
-              }
-              if (!activeEffect) return
-              setSessionWarning(restoreWarning)
-              rememberKey(record.shareId, record.managementKey, {
-                managementExpiresAt: record.managementExpiresAt,
-                recoveryHash: record.recoveryHash,
-              })
-              persistShareSession(record, share.expires_at ?? share.upload_deadline ?? undefined)
-              setActive({
-                ...record,
-                share,
-              })
-              setDraft({
-                files: resumedFiles,
-                noteTitle: 'Note',
-                noteText: '',
-                lifetimeSeconds: share.lifetime_seconds,
-                pin: '',
-              })
-              setStep('content')
-              setSessionPersistenceError(null)
-              codeIssueInFlight.current = false
-              codeIssueCompleted.current = false
-              if (share.status === 'active') void issueShareCode(record.managementKey, null)
-              return
-            }
-          }
+        const restoredShare = await restorePersistedShareSession(api, clearShareSession)
+        if (restoredShare && activeEffect) {
+          const { record, share, resumedFiles, restoreWarning } = restoredShare
+          setSessionWarning(restoreWarning)
+          rememberKey(record.shareId, record.managementKey, {
+            managementExpiresAt: record.managementExpiresAt,
+            recoveryHash: record.recoveryHash,
+          })
+          persistShareSession(record, share.expires_at ?? share.upload_deadline ?? undefined)
+          setActive({ ...record, share })
+          setDraft({ files: resumedFiles, noteTitle: 'Note', noteText: '', lifetimeSeconds: share.lifetime_seconds, pin: '' })
+          setStep('content')
+          setSessionPersistenceError(null)
+          codeIssueInFlight.current = false
+          codeIssueCompleted.current = false
+          if (share.status === 'active') void issueShareCode(record.managementKey, null)
+          return
         }
 
-        const savedRoomRecord = loadPersistedSession<Partial<ActiveRoom> & { phase?: string; mode?: 'quick_send' | 'session' }>(
-          ROOM_SESSION_KEY,
-        )
-        if (savedRoomRecord && !(await isSessionOwnedByAnotherTab(ROOM_SESSION_KEY))) {
-          if (savedRoomRecord.phase === 'active' && savedRoomRecord.roomID && savedRoomRecord.roomCode && savedRoomRecord.participantToken) {
-            if (activeEffect) {
-              let files: File[] = []
-              let receivedFiles: ReceivedLiveFile[] = []
-              try {
-                await purgeExpiredRoomFiles()
-                clearRoomStorageError()
-                const restoredFiles = await Promise.all([
-                  loadOutgoingRoomFiles(savedRoomRecord.roomID),
-                  loadReceivedRoomFiles(savedRoomRecord.roomID),
-                ])
-                files = restoredFiles[0]
-                receivedFiles = restoredFiles[1]
-              } catch (error) {
-                setSessionPersistenceError(error instanceof Error ? error.message : 'Could not restore local room files.')
-              }
-              if (!activeEffect) return
-              if (savedRoomRecord.mode !== 'quick_send') claimRoomOwner()
-              setActiveRoom({
-                roomID: savedRoomRecord.roomID,
-                roomCode: savedRoomRecord.roomCode,
-                participantToken: savedRoomRecord.participantToken,
-                pinSet: savedRoomRecord.pinSet,
-                files,
-                receivedFiles,
-              })
-              setStep(savedRoomRecord.mode === 'quick_send' ? 'quick-send' : 'room')
-              publishSessionState('send')
-            }
-            return
-          }
+        const restoredRoom = await restorePersistedRoomSession(clearRoomStorageError, () => {
           clearPersistedSession(ROOM_SESSION_KEY)
           releaseRoomOwner()
           publishSessionState(null)
+        })
+        if (restoredRoom && activeEffect) {
+          if (restoredRoom.storageError) setSessionPersistenceError(restoredRoom.storageError)
+          if (restoredRoom.mode !== 'quick_send') claimRoomOwner()
+          setActiveRoom(restoredRoom.room)
+          setStep(restoredRoom.mode === 'quick_send' ? 'quick-send' : 'room')
+          publishSessionState('send')
+          return
         }
 
         const savedReservation = window.sessionStorage.getItem(ROOM_RESERVATION_KEY)
@@ -415,8 +261,6 @@ export function CreateShareFlow() {
 
   useEffect(() => {
     if (step !== 'compose' || !reservation) return
-    // The server pushes the pending join list (and the room's expiry) over a
-    // WebSocket while the code is reserved; no polling.
     const controller = new AbortController()
     const lostConnection = new Error('Lost the connection to the server. Reconnecting…')
     async function renewReservation() {
@@ -436,7 +280,6 @@ export function CreateShareFlow() {
       signal: controller.signal,
       onRequests: setPendingRoomRequests,
       onGone: () => void renewReservation(),
-      // Only an error, as before: the room may be mid-activation by this page.
       onForbidden: () => setCreateError(new Error('This code can no longer be managed from this page. Reload to get a new one.')),
       checkOnce: async () => {
         try {
@@ -477,22 +320,24 @@ export function CreateShareFlow() {
       if (next.pin) {
         share = (await api.updateShare(share.id, created.management_token, { pin: next.pin })).share
       }
-      const recoveryMetadata = {
-        managementExpiresAt: created.management_token_expires_at,
-        recoveryHash: '',
-      }
+      const shareKey = next.encryptLink && canUseShareE2ee() ? generateShareKey() : undefined
+      const recoveryMetadata = { managementExpiresAt: created.management_token_expires_at, recoveryHash: '' }
       rememberKey(share.id, created.management_token, recoveryMetadata)
-      setSessionPersistenceError(persistShareSession({
-        shareId: share.id,
-        managementKey: created.management_token,
-        ...recoveryMetadata,
-        recoveryGenerated: false,
-      }))
+      setSessionPersistenceError(
+        persistShareSession({
+          shareId: share.id,
+          managementKey: created.management_token,
+          ...recoveryMetadata,
+          recoveryGenerated: false,
+          shareKey,
+        }),
+      )
       setActive({
         shareId: share.id,
         managementKey: created.management_token,
         ...recoveryMetadata,
         recoveryGenerated: false,
+        shareKey,
         share,
       })
       setCodeIssue(null)
@@ -507,14 +352,6 @@ export function CreateShareFlow() {
     }
   }
 
-  function filesForDraft(next: ComposeDraft): File[] {
-    const files = [...next.files]
-    if (next.noteText.trim()) {
-      files.push(new File([next.noteText], `${next.noteTitle}.txt`, { type: 'text/plain' }))
-    }
-    return files
-  }
-
   async function startDirect(next: ComposeDraft, invitePeer?: NearbyDevice) {
     if (!reservation) {
       setCreateError(new Error('Your code is not ready yet.'))
@@ -526,19 +363,8 @@ export function CreateShareFlow() {
     setSessionWarning(null)
     try {
       const files = filesForDraft(next)
-      if (files.some((file) => file.size > MAX_DIRECT_FILE_BYTES)) {
-        throw new Error('Direct transfers support up to 10 GB per file.')
-      }
-      if (files.length > MAX_DIRECT_FILES) throw new Error(`Direct rooms support up to ${MAX_DIRECT_FILES} files.`)
-      if (files.reduce((total, file) => total + file.size, 0) > MAX_DIRECT_BYTES) {
-        throw new Error('Direct rooms support up to 20 GB in total.')
-      }
-      const cacheableFiles = files.filter((file) => file.size <= MAX_IN_MEMORY_DIRECT_BYTES)
-      if (cacheableFiles.length > 0) {
-        await purgeExpiredRoomFiles()
-        clearRoomStorageError()
-        await saveOutgoingRoomFiles(reservation.roomID, cacheableFiles)
-      }
+      validateDirectRoomFiles(files)
+      await cacheDirectRoomFiles(reservation.roomID, files, clearRoomStorageError)
       try {
         await api.activateRoom(reservation.roomID, reservation.participantToken, 'quick_send')
       } catch (error) {
@@ -551,9 +377,7 @@ export function CreateShareFlow() {
       setPendingRoomRequests([])
       setActiveRoom(room)
       setStep('quick-send')
-      if (invitePeer) {
-        sendInvite(invitePeer.id, 'quick_send', targetCode, files.length)
-      }
+      if (invitePeer) sendInvite(invitePeer.id, 'quick_send', targetCode, files.length)
     } catch (error) {
       setCreateError(error)
     } finally {
@@ -561,13 +385,13 @@ export function CreateShareFlow() {
     }
   }
 
-  async function inviteNearbyPeer(peer: NearbyDevice, draft: ComposeDraft | null) {
+  async function inviteNearbyPeer(peer: NearbyDevice, nextDraft: ComposeDraft | null) {
     if (!reservation) {
       setCreateError(new Error('Your code is not ready yet.'))
       return
     }
-    if (draft) {
-      await startDirect(draft, peer)
+    if (nextDraft) {
+      await startDirect(nextDraft, peer)
       return
     }
     const targetCode = reservation.roomCode
@@ -597,19 +421,8 @@ export function CreateShareFlow() {
     setSessionWarning(null)
     try {
       const files = filesForDraft(next)
-      if (files.some((file) => file.size > MAX_DIRECT_FILE_BYTES)) {
-        throw new Error('Direct transfers support up to 10 GB per file.')
-      }
-      if (files.length > MAX_DIRECT_FILES) throw new Error(`Direct rooms support up to ${MAX_DIRECT_FILES} files.`)
-      if (files.reduce((total, file) => total + file.size, 0) > MAX_DIRECT_BYTES) {
-        throw new Error('Direct rooms support up to 20 GB in total.')
-      }
-      const cacheableFiles = files.filter((file) => file.size <= MAX_IN_MEMORY_DIRECT_BYTES)
-      if (cacheableFiles.length > 0) {
-        await purgeExpiredRoomFiles()
-        clearRoomStorageError()
-        await saveOutgoingRoomFiles(reservation.roomID, cacheableFiles)
-      }
+      validateDirectRoomFiles(files)
+      await cacheDirectRoomFiles(reservation.roomID, files, clearRoomStorageError)
       const isQuickSend = files.length > 0
       try {
         if (isQuickSend) {
@@ -646,10 +459,8 @@ export function CreateShareFlow() {
       share = (await api.updateShare(share.id, created.management_token, { pin: options.pin })).share
     }
 
-    const recoveryMetadata = {
-      managementExpiresAt: created.management_token_expires_at,
-      recoveryHash: '',
-    }
+    const shareKey = options.encryptLink && canUseShareE2ee() ? generateShareKey() : undefined
+    const recoveryMetadata = { managementExpiresAt: created.management_token_expires_at, recoveryHash: '' }
     const sourceRoomID = activeRoom.roomID
     const uploadDeadline = Date.parse(created.share.upload_deadline ?? created.share.expires_at ?? '')
     const retainUntil = Number.isFinite(uploadDeadline)
@@ -668,15 +479,19 @@ export function CreateShareFlow() {
       managementKey: created.management_token,
       ...recoveryMetadata,
       sourceRoomID,
+      shareKey,
       share,
     }
     rememberKey(share.id, created.management_token, recoveryMetadata)
-    setSessionPersistenceError(persistShareSession({
-      shareId: share.id,
-      managementKey: created.management_token,
-      ...recoveryMetadata,
-      sourceRoomID,
-    }))
+    setSessionPersistenceError(
+      persistShareSession({
+        shareId: share.id,
+        managementKey: created.management_token,
+        ...recoveryMetadata,
+        sourceRoomID,
+        shareKey,
+      }),
+    )
     setSessionWarning(retentionWarning)
 
     let boundCode: CodeIssue | null = null
@@ -695,7 +510,8 @@ export function CreateShareFlow() {
         } catch (rollbackError) {
           let roomSessionWarning = ''
           try {
-            clearPersistedSession(ROOM_SESSION_KEY); releaseRoomOwner()
+            clearPersistedSession(ROOM_SESSION_KEY)
+            releaseRoomOwner()
           } catch (error) {
             roomSessionWarning = ` The prior room session could not be cleared: ${
               error instanceof Error ? error.message : 'unknown error'
@@ -708,13 +524,7 @@ export function CreateShareFlow() {
           )
           setActive(convertedShare)
           setActiveRoom(null)
-          setDraft({
-            files,
-            noteTitle: 'Note',
-            noteText: '',
-            lifetimeSeconds: options.lifetimeSeconds,
-            pin: options.pin,
-          })
+          setDraft({ files, noteTitle: 'Note', noteText: '', lifetimeSeconds: options.lifetimeSeconds, pin: options.pin })
           setLinkReservation(null)
           setCodeIssue(null)
           setCodeIssueError(null)
@@ -726,7 +536,8 @@ export function CreateShareFlow() {
     }
 
     try {
-      clearPersistedSession(ROOM_SESSION_KEY); releaseRoomOwner()
+      clearPersistedSession(ROOM_SESSION_KEY)
+      releaseRoomOwner()
     } catch (error) {
       setSessionWarning(
         `The share link is ready, but the prior room session could not be cleared: ${
@@ -735,13 +546,7 @@ export function CreateShareFlow() {
       )
     }
     setActive(convertedShare)
-    setDraft({
-      files,
-      noteTitle: 'Note',
-      noteText: '',
-      lifetimeSeconds: options.lifetimeSeconds,
-      pin: options.pin,
-    })
+    setDraft({ files, noteTitle: 'Note', noteText: '', lifetimeSeconds: options.lifetimeSeconds, pin: options.pin })
     setActiveRoom(null)
     setLinkReservation(null)
     setCodeIssue(boundCode)
@@ -762,16 +567,17 @@ export function CreateShareFlow() {
         error instanceof Error ? error.message : 'unknown error'
       }`
     }
-    setSessionPersistenceError(persistShareSession({
-      shareId: active.shareId,
-      managementKey: active.managementKey,
-      managementExpiresAt: active.managementExpiresAt,
-      recoveryHash: active.recoveryHash,
-    }))
+    setSessionPersistenceError(
+      persistShareSession({
+        shareId: active.shareId,
+        managementKey: active.managementKey,
+        managementExpiresAt: active.managementExpiresAt,
+        recoveryHash: active.recoveryHash,
+        shareKey: active.shareKey,
+      }),
+    )
     setSessionWarning(cleanupWarning)
-    setActive((current) => current?.shareId === active.shareId
-      ? { ...current, sourceRoomID: undefined }
-      : current)
+    setActive((current) => (current?.shareId === active.shareId ? { ...current, sourceRoomID: undefined } : current))
   }, [active])
 
   async function rejectRoomJoin(requestID: string) {
@@ -897,6 +703,7 @@ export function CreateShareFlow() {
           recoveryHash: next.recoveryHash,
           recoveryGenerated: next.recoveryGenerated,
           sourceRoomID: next.sourceRoomID,
+          shareKey: next.shareKey,
         },
         share.expires_at ?? share.upload_deadline ?? undefined,
       )
@@ -935,7 +742,7 @@ export function CreateShareFlow() {
           onCreateLink={createLink}
           onApproveRoomJoin={acceptRoomJoin}
           onRejectRoomJoin={rejectRoomJoin}
-          onInviteNearbyPeer={(peer, draft) => void inviteNearbyPeer(peer, draft)}
+          onInviteNearbyPeer={(peer, nextDraft) => void inviteNearbyPeer(peer, nextDraft)}
         />
       ) : null}
 
@@ -972,7 +779,7 @@ export function CreateShareFlow() {
           onLeave={leaveRoom}
           onExitRoom={exitLiveRoom}
           onFilesAdded={(files) => {
-            setActiveRoom((current) => current ? { ...current, files: [...current.files, ...files] } : current)
+            setActiveRoom((current) => (current ? { ...current, files: [...current.files, ...files] } : current))
           }}
         />
       ) : null}
@@ -982,6 +789,7 @@ export function CreateShareFlow() {
           key={active.shareId}
           shareId={active.shareId}
           managementKey={active.managementKey}
+          shareKey={active.shareKey}
           recoveryGenerated={Boolean(active.recoveryGenerated)}
           share={active.share}
           files={draft?.files ?? []}

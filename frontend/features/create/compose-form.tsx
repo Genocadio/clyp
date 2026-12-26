@@ -10,6 +10,8 @@ import { Switch } from '@/components/ui/switch'
 import { TextField } from '@/components/ui/field'
 import { formatBytes } from '@/lib/format'
 import { appPath } from '@/lib/config/runtime-config'
+import { extractDroppedFiles } from '@/lib/dropped-files'
+import { canUseShareE2ee } from '@/lib/share-e2ee'
 import { takeSharedContent } from '@/lib/share-target'
 import type { RoomJoinRequest } from '@/lib/api/types'
 import { useNearby, type NearbyDevice } from '@/lib/nearby/nearby-context'
@@ -32,6 +34,7 @@ export interface ComposeDraft {
   noteText: string
   lifetimeSeconds: number
   pin: string
+  encryptLink?: boolean
 }
 
 type SendMode = 'files' | 'note'
@@ -118,6 +121,7 @@ export function ComposeForm({
   const [qrValue, setQrValue] = useState('')
   const [optionsOpen, setOptionsOpen] = useState(false)
   const [pinEnabled, setPinEnabled] = useState(false)
+  const [encryptLink, setEncryptLink] = useState(false)
   const [pinValue, setPinValue] = useState('')
   const [pinSaving, setPinSaving] = useState(false)
   const [pinError, setPinError] = useState<string | null>(null)
@@ -212,8 +216,9 @@ export function ComposeForm({
       event.preventDefault()
       dragDepth = 0
       setDragging(false)
-      const dropped = Array.from(event.dataTransfer?.files ?? [])
-      if (dropped.length > 0) setFiles((current) => [...current, ...dropped])
+      void extractDroppedFiles(event.dataTransfer).then((dropped) => {
+        if (dropped.length > 0) setFiles((current) => [...current, ...dropped])
+      })
     }
 
     window.addEventListener('dragenter', handleEnter)
@@ -295,7 +300,14 @@ export function ComposeForm({
     const nextErrors = validateDraft(files, noteText, '', target)
     setErrors(nextErrors)
     if (Object.keys(nextErrors).length > 0) return null
-    return { files, noteTitle: NOTE_TITLE, noteText, lifetimeSeconds, pin: '' }
+    return {
+      files,
+      noteTitle: NOTE_TITLE,
+      noteText,
+      lifetimeSeconds,
+      pin: '',
+      encryptLink: target === 'link' ? encryptLink : false,
+    }
   }
 
   function handleSubmit(event: FormEvent<HTMLFormElement>) {
@@ -578,35 +590,49 @@ export function ComposeForm({
       </section>
 
       <Sheet open={optionsOpen} onClose={() => void closeOptions()} title="Options">
-        <Switch
-          label="PIN"
-          hint="Ask receivers for a PIN before they can join this room. A correct PIN approves them without your action."
-          checked={pinEnabled}
-          onChange={togglePIN}
-        />
-        {pinEnabled ? (
-          <TextField
-            id="compose-pin"
-            label="PIN"
-            type="password"
-            inputMode="numeric"
-            autoComplete="off"
-            maxLength={8}
-            placeholder="4 to 8 digits"
-            hint="4 to 8 digits. Receivers who type it join without waiting for approval."
-            value={pinValue}
-            disabled={pinSaving}
-            error={pinError}
-            onChange={(event) => {
-              setPinValue(event.currentTarget.value.replace(/\D/g, ''))
-              setPinError(null)
-            }}
-          />
-        ) : pinError ? (
-          <p role="alert" className="text-sm text-destructive">
-            {pinError}
-          </p>
-        ) : null}
+        <div className="flex flex-col gap-5">
+          <div>
+            <Switch
+              label="PIN"
+              hint="Ask receivers for a PIN before they can join this room. A correct PIN approves them without your action."
+              checked={pinEnabled}
+              onChange={togglePIN}
+            />
+            {pinEnabled ? (
+              <div className="mt-3">
+                <TextField
+                  id="compose-pin"
+                  label="PIN"
+                  type="password"
+                  inputMode="numeric"
+                  autoComplete="off"
+                  maxLength={8}
+                  placeholder="4 to 8 digits"
+                  hint="4 to 8 digits. Receivers who type it join without waiting for approval."
+                  value={pinValue}
+                  disabled={pinSaving}
+                  error={pinError}
+                  onChange={(event) => {
+                    setPinValue(event.currentTarget.value.replace(/\D/g, ''))
+                    setPinError(null)
+                  }}
+                />
+              </div>
+            ) : pinError ? (
+              <p role="alert" className="mt-2 text-sm text-destructive">
+                {pinError}
+              </p>
+            ) : null}
+          </div>
+          {canUseShareE2ee() ? (
+            <Switch
+              label="Encrypt link end-to-end"
+              hint="Seals link-share files and filenames in your browser before upload. Only the full link or QR (carrying #k=…) can decrypt them."
+              checked={encryptLink}
+              onChange={setEncryptLink}
+            />
+          ) : null}
+        </div>
       </Sheet>
 
       {dragging ? (

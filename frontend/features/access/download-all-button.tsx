@@ -18,8 +18,8 @@ const PHASE_LABEL: Record<string, string> = {
 }
 
 /** One button that downloads every file in the share as a single ZIP. Shown for two or more files. */
-export function DownloadAllButton({ items, token }: { items: Item[]; token: string }) {
-  const { state, start, cancel, fileCount, tooLarge } = useDownloadAll(items, token)
+export function DownloadAllButton({ items, token, shareKey }: { items: Item[]; token: string; shareKey?: string }) {
+  const { state, start, cancel, fileCount, tooLarge } = useDownloadAll(items, token, shareKey)
   const receiving = state.phase === 'receiving'
   const speed = useTransferRate(state.received, receiving)
   const remaining = receiving ? estimateRemainingSeconds(state.total, state.received, speed) : null

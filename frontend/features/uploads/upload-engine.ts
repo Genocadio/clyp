@@ -1,5 +1,6 @@
 import type { ApiClient } from '@/lib/api/client'
 import type { Upload } from '@/lib/api/types'
+import type { ChunkSource } from '@/lib/share-e2ee'
 
 /** Chunk size is a tuned default; the server, not the client, decides what is accepted. */
 export const UPLOAD_CHUNK_BYTES = 16 * 1024 * 1024
@@ -25,7 +26,7 @@ interface SendOptions {
   api: ApiClient
   token: string
   upload: Upload
-  file: Blob
+  file: Blob | ChunkSource
   signal?: AbortSignal
   onProgress: (offset: number) => void
 }
@@ -50,7 +51,10 @@ export async function sendRemainingBytes({ api, token, upload, file, signal, onP
       }
       const startedAt = performance.now()
       const results = await Promise.all(
-        batch.map(({ start, end }) => api.appendUploadChunk(upload.id, token, start, file.slice(start, end), signal)),
+        batch.map(async ({ start, end }) => {
+          const chunk = 'sliceChunk' in file ? await file.sliceChunk(start, end) : file.slice(start, end)
+          return api.appendUploadChunk(upload.id, token, start, chunk, signal)
+        }),
       )
       const elapsed = performance.now() - startedAt
       const sent = batch.reduce((sum, { start, end }) => sum + (end - start), 0)

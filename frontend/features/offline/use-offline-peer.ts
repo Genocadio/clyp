@@ -14,6 +14,7 @@ import {
 } from '@/lib/session/opfs-stream'
 import { Sha256 } from '@/lib/session/sha256'
 import { MAX_FILE_BYTES, MAX_SHARE_BYTES } from '@/lib/validation'
+import { useWakeLock } from '@/lib/use-wake-lock'
 import { parseControlMessage, type ControlMessage } from './protocol'
 
 /**
@@ -114,6 +115,11 @@ export function useOfflinePeer() {
   const sessionRef = useRef(0)
   // OPFS files holding received large files; removed when the page starts over or closes.
   const diskKeysRef = useRef(new Set<string>())
+
+  const transferActive =
+    state.outgoing.some((item) => item.status === 'queued' || item.status === 'sending' || item.status === 'verifying') ||
+    state.incoming.some((item) => item.status === 'receiving' || item.status === 'verifying')
+  useWakeLock(transferActive)
 
   const patch = useCallback((changes: Partial<OfflinePeerState>) => {
     setState((current) => ({ ...current, ...changes }))

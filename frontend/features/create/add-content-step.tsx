@@ -3,7 +3,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import useSWR from 'swr'
-import { Check, Copy, FilePlus2, Loader2, LogOut, QrCode as QrCodeIcon, SlidersHorizontal, Trash2, X } from 'lucide-react'
+import { Check, Copy, FilePlus2, Loader2, LogOut, QrCode as QrCodeIcon, ShieldCheck, SlidersHorizontal, Trash2, X } from 'lucide-react'
 import { Alert, ErrorAlert } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import { CLYP_QR_CENTER_MARK } from '@/components/ui/clyp-logo'
@@ -24,6 +24,7 @@ import { UploadRow } from '@/features/uploads/upload-row'
 import { ResumeUploadsSection } from '@/features/manage/resume-uploads-section'
 import { ShareOptionsSheet } from './share-options-sheet'
 import { formatAccessCode } from '@/lib/damm'
+import { buildShareLink, sealShareText } from '@/lib/share-e2ee'
 
 const HOTSPOT_KNOCKOUT_RADIUS = 0.16
 
@@ -41,6 +42,7 @@ type NoteState = 'none' | 'saving' | 'saved' | 'failed'
 interface AddContentStepProps {
   shareId: string
   managementKey: string
+  shareKey?: string
   recoveryGenerated?: boolean
   share: Share
   files: File[]
@@ -59,12 +61,14 @@ interface AddContentStepProps {
 
 function ShareAccessDisclosure({
   link,
+  encrypted,
   codeIssue,
   codeError,
   codeIssuing,
   onIssueCode,
 }: {
   link: string
+  encrypted: boolean
   codeIssue: CodeIssue | null
   codeError: unknown
   codeIssuing: boolean
@@ -197,6 +201,13 @@ function ShareAccessDisclosure({
                   />
                 </div>
 
+                {encrypted ? (
+                  <p className="inline-flex items-center gap-1 rounded-full bg-success/10 px-2.5 py-0.5 text-xs font-medium text-success">
+                    <ShieldCheck className="size-3.5" aria-hidden />
+                    End-to-end encrypted link
+                  </p>
+                ) : null}
+
                 {codeIssue ? (
                   <button
                     type="button"
@@ -255,6 +266,7 @@ function ShareAccessDisclosure({
 export function AddContentStep({
   shareId,
   managementKey,
+  shareKey,
   recoveryGenerated = false,
   share,
   files,
@@ -313,6 +325,7 @@ export function AddContentStep({
     api,
     shareId,
     managementKey,
+    shareKey,
     onShareChange: (updated) => {
       onShareChange(updated)
       void items.mutate()
@@ -324,7 +337,10 @@ export function AddContentStep({
     setNoteState('saving')
     setNoteError(null)
     try {
-      const result = await api.addTextItem(shareId, managementKey, { name: note.title, text: note.text })
+      const payload = shareKey
+        ? { name: 'Encrypted note', text: await sealShareText(shareKey, { name: note.title, text: note.text }) }
+        : { name: note.title, text: note.text }
+      const result = await api.addTextItem(shareId, managementKey, payload)
       setNoteState('saved')
       onShareChange(result.share)
       await items.mutate()
@@ -512,7 +528,7 @@ export function AddContentStep({
     }
   }
 
-  const link = typeof window === 'undefined' ? `/s/${shareId}` : new URL(`/s/${shareId}`, window.location.origin).href
+  const link = buildShareLink(typeof window === 'undefined' ? '' : window.location.origin, shareId, shareKey)
   const pendingUploads: Upload[] = (uploads.data?.uploads ?? []).filter((upload) => upload.status === 'in_progress')
 
   useEffect(() => {
@@ -528,8 +544,14 @@ export function AddContentStep({
 
   return (
     <div className="relative mx-auto flex min-h-0 w-full max-w-3xl flex-1 flex-col gap-3 overflow-hidden">
-      <div className="flex shrink-0 items-center justify-center gap-2">
+      <div className="flex shrink-0 flex-wrap items-center justify-center gap-2">
         <h2 className="text-lg font-semibold">Your files</h2>
+        {shareKey ? (
+          <span className="inline-flex items-center gap-1 rounded-full bg-success/10 px-2.5 py-0.5 text-xs font-medium text-success">
+            <ShieldCheck className="size-3.5" aria-hidden />
+            End-to-end encrypted
+          </span>
+        ) : null}
         {sessionRemaining ? (
           <time
             dateTime={validExpiresAt}
@@ -715,6 +737,7 @@ export function AddContentStep({
       <div className="flex shrink-0 items-center gap-3 bg-background/95 px-2 pb-2 pt-2">
         <ShareAccessDisclosure
           link={link}
+          encrypted={Boolean(shareKey)}
           codeIssue={codeIssue}
           codeError={codeError}
           codeIssuing={codeIssuing}

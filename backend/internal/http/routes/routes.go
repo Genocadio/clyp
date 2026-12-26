@@ -30,7 +30,8 @@ type Deps struct {
 	// by the browser.
 	StorageProxy http.Handler
 
-	CreateShare http.HandlerFunc
+	CreateShare         http.HandlerFunc
+	CreateShareThrottle func(http.Handler) http.Handler
 
 	// ManagementAuth returns middleware enforcing a management permission.
 	ManagementAuth func(capabilities.Permission) func(http.Handler) http.Handler
@@ -160,7 +161,7 @@ func New(d Deps) http.Handler {
 
 	r.Route("/v1", func(r chi.Router) {
 		if d.CreateShare != nil {
-			r.Post("/shares", d.CreateShare)
+			r.Post("/shares", withThrottle(d.CreateShareThrottle, d.CreateShare))
 		}
 
 		if d.ManagementAuth != nil {

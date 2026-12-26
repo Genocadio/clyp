@@ -4,6 +4,8 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { useApi } from '@/lib/api/api-context'
 import { isAbortError } from '@/lib/api/client'
 import type { Item } from '@/lib/api/types'
+import { isEncryptedShareBytes, openShareBlob } from '@/lib/share-e2ee'
+import { useWakeLock } from '@/lib/use-wake-lock'
 import { MAX_SHARE_BYTES } from '@/lib/validation'
 import { buildZip } from '@/lib/zip'
 
@@ -42,7 +44,7 @@ export function zipFileName(now = new Date()): string {
   return `clyp-${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}.zip`
 }
 
-export function useDownloadAll(items: Item[], token: string) {
+export function useDownloadAll(items: Item[], token: string, shareKey?: string) {
   const { api } = useApi()
   const files = items.filter((item) => item.kind === 'file')
   const total = files.reduce((sum, item) => sum + item.size, 0)
@@ -51,6 +53,8 @@ export function useDownloadAll(items: Item[], token: string) {
   const leasesRef = useRef<HeldLease[]>([])
   const mountedRef = useRef(true)
   const tooLarge = total > MAX_ZIP_BYTES
+
+  useWakeLock(state.phase === 'receiving' || state.phase === 'zipping' || state.phase === 'saving')
 
   const releaseAll = useCallback(async () => {
     const leases = leasesRef.current
@@ -102,11 +106,22 @@ export function useDownloadAll(items: Item[], token: string) {
         if (received !== item.size) throw new Error(`The connection ended before ${item.name} finished.`)
         done += received
         const created = Date.parse(item.created_at)
-        blobs.push({
-          name: item.name,
-          data: new Blob(parts as BlobPart[], { type: item.content_type }),
-          modified: Number.isNaN(created) ? new Date() : new Date(created),
-        })
+        const rawBlob = new Blob(parts as BlobPart[], { type: item.content_type })
+        const head = new Uint8Array(await rawBlob.slice(0, 8).arrayBuffer())
+        if (isEncryptedShareBytes(head)) {
+          const opened = await openShareBlob(rawBlob, shareKey)
+          blobs.push({
+            name: opened.name,
+            data: opened.blob,
+            modified: Number.isNaN(created) ? new Date() : new Date(created),
+          })
+        } else {
+          blobs.push({
+            name: item.name,
+            data: rawBlob,
+            modified: Number.isNaN(created) ? new Date() : new Date(created),
+          })
+        }
       }
 
       setState((current) => ({ ...current, phase: 'zipping', received: total, currentName: undefined }))
@@ -146,7 +161,7 @@ export function useDownloadAll(items: Item[], token: string) {
     } finally {
       if (controllerRef.current === controller) controllerRef.current = null
     }
-  }, [api, files, releaseAll, token, total, tooLarge])
+  }, [api, files, releaseAll, shareKey, token, total, tooLarge])
 
   const cancel = useCallback(() => {
     controllerRef.current?.abort()

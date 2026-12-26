@@ -48,6 +48,7 @@ const (
 	DefaultResolvePerMinute         = 30
 	DefaultRequestsPerMinute        = 10
 	DefaultClaimsPerMinute          = 20
+	DefaultShareCreatesPerMinute    = 15
 	DefaultTransferCreatesPerMinute = 10
 	DefaultTransferJoinsPerMinute   = 5
 	DefaultRoomCreatesPerMinute     = 5
@@ -109,7 +110,9 @@ type RateLimits struct {
 	// RequestsPerMinute bounds approval request creation per client address.
 	RequestsPerMinute int
 	// ClaimsPerMinute bounds claim attempts per client address.
-	ClaimsPerMinute          int
+	ClaimsPerMinute int
+	// ShareCreatesPerMinute bounds share creation per client address.
+	ShareCreatesPerMinute    int
 	TransferCreatesPerMinute int
 	TransferJoinsPerMinute   int
 	// RoomCreatesPerMinute bounds direct-room creation per client address.
@@ -445,6 +448,7 @@ func (l *loader) rateLimits() RateLimits {
 		ResolvePerMinute:         l.intValue("CLYP_RATE_LIMIT_RESOLVE_PER_MINUTE", DefaultResolvePerMinute),
 		RequestsPerMinute:        l.intValue("CLYP_RATE_LIMIT_REQUESTS_PER_MINUTE", DefaultRequestsPerMinute),
 		ClaimsPerMinute:          l.intValue("CLYP_RATE_LIMIT_CLAIMS_PER_MINUTE", DefaultClaimsPerMinute),
+		ShareCreatesPerMinute:    l.intValue("CLYP_RATE_LIMIT_SHARE_CREATES_PER_MINUTE", DefaultShareCreatesPerMinute),
 		TransferCreatesPerMinute: l.intValue("CLYP_RATE_LIMIT_TRANSFER_CREATES_PER_MINUTE", DefaultTransferCreatesPerMinute),
 		TransferJoinsPerMinute:   l.intValue("CLYP_RATE_LIMIT_TRANSFER_JOINS_PER_MINUTE", DefaultTransferJoinsPerMinute),
 		RoomCreatesPerMinute:     l.intValue("CLYP_RATE_LIMIT_ROOM_CREATES_PER_MINUTE", DefaultRoomCreatesPerMinute),

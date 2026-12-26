@@ -190,3 +190,61 @@ export async function purgeOpfsTransfers(): Promise<void> {
     // Ignore if directory does not exist.
   }
 }
+
+export const DEFAULT_OPFS_STALE_MS = 24 * 60 * 60 * 1000 // 24 hours
+
+export interface OpfsSweepableEntry {
+  kind: 'file' | 'directory'
+  getFile?: () => Promise<{ lastModified: number }>
+}
+
+export interface OpfsSweepableDir {
+  entries?: () => AsyncIterableIterator<[string, OpfsSweepableEntry]>
+  removeEntry(name: string, options?: { recursive?: boolean }): Promise<void>
+}
+
+/**
+ * Deletes stale transfer files older than `maxAgeMs` from `dir`, preserving
+ * recent partial transfers so refreshes can still resume while abandoned files
+ * from crashed tabs do not permanently consume browser storage quota.
+ */
+export async function sweepStaleDirectoryEntries(
+  dir: OpfsSweepableDir,
+  maxAgeMs = DEFAULT_OPFS_STALE_MS,
+  now = Date.now(),
+): Promise<number> {
+  if (typeof dir.entries !== 'function') return 0
+  let removed = 0
+  const cutoff = now - maxAgeMs
+  const toDelete: string[] = []
+  for await (const [name, handle] of dir.entries()) {
+    if (handle.kind !== 'file' || typeof handle.getFile !== 'function') continue
+    try {
+      const file = await handle.getFile()
+      if (file.lastModified <= cutoff) toDelete.push(name)
+    } catch {
+      toDelete.push(name)
+    }
+  }
+  for (const name of toDelete) {
+    try {
+      await dir.removeEntry(name)
+      removed++
+    } catch {
+      // Ignore concurrent removal.
+    }
+  }
+  return removed
+}
+
+/** Sweeps orphaned OPFS temp files older than `maxAgeMs` on app startup. */
+export async function sweepStaleOpfsTransfers(maxAgeMs = DEFAULT_OPFS_STALE_MS): Promise<number> {
+  if (!isOpfsWritableSupported()) return 0
+  try {
+    const root = await navigator.storage.getDirectory()
+    const dir = (await root.getDirectoryHandle(OPFS_DIR_NAME, { create: false })) as unknown as OpfsSweepableDir
+    return await sweepStaleDirectoryEntries(dir, maxAgeMs)
+  } catch {
+    return 0
+  }
+}

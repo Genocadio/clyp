@@ -4,12 +4,13 @@ import { useEffect, useRef, useState } from 'react'
 import { Camera } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Sheet } from '@/components/ui/sheet'
+import { extractShareKeyFromHash } from '@/lib/share-e2ee'
 
 interface DetectedCode {
   rawValue: string
 }
 
-export type ScanTarget = { shareId: string } | { roomCode: string }
+export type ScanTarget = { shareId: string; shareKey?: string } | { roomCode: string }
 
 interface BarcodeDetectorLike {
   detect(source: HTMLVideoElement): Promise<DetectedCode[]>
@@ -30,22 +31,33 @@ const STATUS_TEXT: Record<ScanStatus, string> = {
   'no-camera': 'No camera was found on this device. Enter the code instead.',
 }
 
-export async function isQrScanningSupported(): Promise<boolean> {
-  if (typeof window === 'undefined') return false
+const FALLBACK_MAX_SCAN_DIM = 640
+const FALLBACK_SCAN_INTERVAL_MS = 100
+
+async function createNativeDetector(): Promise<BarcodeDetectorLike | null> {
   const Detector = (window as Window & { BarcodeDetector?: BarcodeDetectorConstructor }).BarcodeDetector
-  if (!Detector || !navigator.mediaDevices?.getUserMedia) return false
+  if (!Detector) return null
   if (typeof Detector.getSupportedFormats === 'function') {
     try {
       const formats = await Detector.getSupportedFormats()
-      return formats.includes('qr_code')
+      if (!formats.includes('qr_code')) return null
     } catch {
-      return false
+      return null
     }
   }
-  return true
+  try {
+    return new Detector({ formats: ['qr_code'] })
+  } catch {
+    return null
+  }
 }
 
-const SHARE_LINK_PATTERN = /\/s\/(shr_[a-z0-9]{12})(?![a-z0-9])/
+export async function isQrScanningSupported(): Promise<boolean> {
+  if (typeof window === 'undefined') return false
+  return typeof navigator.mediaDevices?.getUserMedia === 'function'
+}
+
+const SHARE_LINK_PATTERN = /\/s\/(shr_[a-z0-9]{12,32})(?![a-z0-9])/
 
 export function shareIdFromScan(value: string): string | null {
   return SHARE_LINK_PATTERN.exec(value)?.[1] ?? null
@@ -53,7 +65,16 @@ export function shareIdFromScan(value: string): string | null {
 
 export function scanTargetFromValue(value: string): ScanTarget | null {
   const shareId = shareIdFromScan(value)
-  if (shareId) return { shareId }
+  if (shareId) {
+    let shareKey: string | undefined
+    try {
+      shareKey = extractShareKeyFromHash(new URL(value).hash)
+    } catch {
+      const hashAt = value.indexOf('#')
+      if (hashAt >= 0) shareKey = extractShareKeyFromHash(value.slice(hashAt))
+    }
+    return shareKey ? { shareId, shareKey } : { shareId }
+  }
   const directCode = /^\d{6,7}$/.exec(value.trim())?.[0]
   if (directCode) return { roomCode: directCode }
   try {
@@ -82,8 +103,7 @@ export function QrScannerSheet({ open, onClose, onScan, onScanText, title = 'Sca
   useEffect(() => {
     if (!open) return
 
-    const Detector = (window as Window & { BarcodeDetector?: BarcodeDetectorConstructor }).BarcodeDetector
-    if (!Detector || !navigator.mediaDevices?.getUserMedia) {
+    if (!navigator.mediaDevices?.getUserMedia) {
       setStatus('unsupported')
       return
     }
@@ -91,36 +111,34 @@ export function QrScannerSheet({ open, onClose, onScan, onScanText, title = 'Sca
     setStatus('starting')
     let stopped = false
     let frame = 0
+    let timer = 0
     let stream: MediaStream | undefined
-    const detector = new Detector({ formats: ['qr_code'] })
 
-    const scanFrame = async () => {
-      const video = videoRef.current
-      if (stopped || !video) return
-      try {
-        const [first] = await detector.detect(video)
-        if (first && onScanText) {
-          if (onScanText(first.rawValue)) {
-            stopped = true
-            return
-          }
-        } else {
-          const target = first ? scanTargetFromValue(first.rawValue) : null
-          if (target && onScan) {
-            stopped = true
-            onScan(target)
-            return
-          }
+    const handleRawValue = (rawValue: string): boolean => {
+      if (onScanText) {
+        if (onScanText(rawValue)) {
+          stopped = true
+          return true
         }
-      } catch {
-        // A frame that fails to decode is skipped; the next frame is tried.
+        return false
       }
-      frame = requestAnimationFrame(() => void scanFrame())
+      const target = scanTargetFromValue(rawValue)
+      if (target && onScan) {
+        stopped = true
+        onScan(target)
+        return true
+      }
+      return false
     }
 
-    navigator.mediaDevices
-      .getUserMedia({ video: { facingMode: 'environment' } })
-      .then(async (media) => {
+    const startScanner = async () => {
+      try {
+        const nativeDetector = await createNativeDetector()
+        // Lazily load pure-JS QR decoder only on browsers without BarcodeDetector (iOS Safari, Firefox).
+        const jsQR = nativeDetector ? null : (await import('jsqr')).default
+        if (stopped) return
+
+        const media = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } })
         if (stopped) {
           media.getTracks().forEach((track) => track.stop())
           return
@@ -130,10 +148,63 @@ export function QrScannerSheet({ open, onClose, onScan, onScanText, title = 'Sca
         if (!video) return
         video.srcObject = media
         await video.play()
+        if (stopped) return
         setStatus('scanning')
-        void scanFrame()
-      })
-      .catch((error: unknown) => {
+
+        if (nativeDetector) {
+          const scanNative = async () => {
+            const current = videoRef.current
+            if (stopped || !current) return
+            try {
+              const [first] = await nativeDetector.detect(current)
+              if (first && handleRawValue(first.rawValue)) return
+            } catch {
+              // Skip unreadable frame; next frame will retry.
+            }
+            frame = requestAnimationFrame(() => void scanNative())
+          }
+          void scanNative()
+          return
+        }
+
+        if (!jsQR) {
+          setStatus('unsupported')
+          return
+        }
+
+        const canvas = document.createElement('canvas')
+        const ctx = canvas.getContext('2d', { willReadFrequently: true })
+        if (!ctx) {
+          setStatus('unsupported')
+          return
+        }
+
+        const scanFallback = () => {
+          const current = videoRef.current
+          if (stopped || !current) return
+          if (current.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA && current.videoWidth > 0 && current.videoHeight > 0) {
+            const scale = Math.min(1, FALLBACK_MAX_SCAN_DIM / Math.max(current.videoWidth, current.videoHeight))
+            const width = Math.max(1, Math.round(current.videoWidth * scale))
+            const height = Math.max(1, Math.round(current.videoHeight * scale))
+            if (canvas.width !== width || canvas.height !== height) {
+              canvas.width = width
+              canvas.height = height
+            }
+            ctx.drawImage(current, 0, 0, width, height)
+            try {
+              const image = ctx.getImageData(0, 0, width, height)
+              const decoded = jsQR(image.data, width, height, { inversionAttempts: 'dontInvert' })
+              if (decoded?.data && handleRawValue(decoded.data)) return
+            } catch {
+              // Skip unreadable frame.
+            }
+          }
+          timer = window.setTimeout(() => {
+            frame = requestAnimationFrame(scanFallback)
+          }, FALLBACK_SCAN_INTERVAL_MS)
+        }
+        frame = requestAnimationFrame(scanFallback)
+      } catch (error: unknown) {
         if (stopped) return
         const name = error instanceof DOMException ? error.name : ''
         if (name === 'NotFoundError' || name === 'DevicesNotFoundError') {
@@ -141,11 +212,15 @@ export function QrScannerSheet({ open, onClose, onScan, onScanText, title = 'Sca
         } else {
           setStatus('blocked')
         }
-      })
+      }
+    }
+
+    void startScanner()
 
     return () => {
       stopped = true
       cancelAnimationFrame(frame)
+      window.clearTimeout(timer)
       stream?.getTracks().forEach((track) => track.stop())
     }
   }, [open, onScan, onScanText, attempt])

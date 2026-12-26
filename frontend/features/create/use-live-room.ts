@@ -5,15 +5,13 @@ import { ApiError, type ApiClient } from '@/lib/api/client'
 import type { RoomJoinRequest } from '@/lib/api/types'
 import { JoinWatchAborted, watchJoinRequest } from '@/lib/room-join-events'
 import { removeOpfsTransfer } from '@/lib/session/opfs-stream'
+import { useWakeLock } from '@/lib/use-wake-lock'
 import { MAX_DIRECT_FILE_BYTES, MAX_IN_MEMORY_DIRECT_BYTES } from '@/lib/validation'
 import {
   DC_FAILURES_BEFORE_RELAY,
-  HTTP_RELAY_FALLBACK_DELAY_MS,
   HTTP_RELAY_TURN_THRESHOLD_BYTES,
-  ICE_RESTART_DELAY_MS,
   INCOMING_STALE_MS,
   MAX_AUTO_RETRIES,
-  PEER_DISCONNECT_GRACE_MS,
   POLL_INTERVAL_MS,
   RELAY_READY_TIMEOUT_MS,
   RESEND_DELAY_MS,
@@ -23,6 +21,7 @@ import {
 } from './live-room/constants'
 import { attachDataChannelHandlers, sendFileOverDataChannel } from './live-room/datachannel-transfer'
 import { RoomRejoinUnavailableError, isRoomUnavailableError } from './live-room/errors'
+import { PeerConnectionManager } from './live-room/peer-connection'
 import { PeerSecurityController } from './live-room/peer-security-controller'
 import { removeIncomingProgress, updateProgress } from './live-room/progress'
 import {
@@ -42,7 +41,7 @@ import type {
   RoomSignal,
   TransferTelemetry,
 } from './live-room/types'
-import { digestFile, makeFileKey, randomTransferID, sdpFingerprint, wait } from './live-room/utils'
+import { digestFile, makeFileKey, randomTransferID, wait } from './live-room/utils'
 
 export type { IncomingFileProgress, LiveFileProgress, LiveRoomState, ReceivedLiveFile } from './live-room/types'
 
@@ -113,6 +112,11 @@ export function useLiveRoom({
   const disconnectRef = useRef<() => void>(() => undefined)
   const confirmPeerKeyRef = useRef<(participantID: string) => void>(() => undefined)
 
+  const transferActive =
+    state.sentFiles.some((file) => file.status === 'sending' || file.status === 'verifying') ||
+    state.incomingFiles.some((file) => file.status === 'receiving' || file.status === 'verifying')
+  useWakeLock(transferActive)
+
   useEffect(() => {
     let active = true
     let socket: WebSocket | null = null
@@ -126,7 +130,6 @@ export function useLiveRoom({
     let exitStarted = false
     let everHadTwoParticipants = false
     let soloDeviceTimer: number | null = null
-    const peers = new Map<string, PeerState>()
     const connectedParticipants = new Set<string>()
     const sentToPeers = new Set<string>()
     const completedFileKeys = new Set<string>()
@@ -242,7 +245,7 @@ export function useLiveRoom({
         error: message,
       }))
       socket?.close()
-      for (const participantID of peers.keys()) closePeer(participantID)
+      peerConnections.closeAll()
     }
 
     function waitForParticipantReconnect() {
@@ -286,58 +289,19 @@ export function useLiveRoom({
       })
     }
 
-    function closePeer(participantID: string) {
-      const peer = peers.get(participantID)
-      if (!peer) return
-      peers.delete(participantID)
-      if (peer.disconnectTimer !== undefined) window.clearTimeout(peer.disconnectTimer)
-      if (peer.relayFallbackTimer !== undefined) window.clearTimeout(peer.relayFallbackTimer)
-      updateDataPeer(participantID, false)
-      peer.channel?.close()
-      peer.connection.close()
-    }
-
-    function restartPeer(participantID: string, peer: PeerState, reportFailure = false) {
-      if (!active || peers.get(participantID) !== peer) return
-      if (reportFailure) {
-        setState((current) => ({ ...current, error: 'Direct connection failed. Reconnecting…' }))
-      }
-      closePeer(participantID)
-      if (selfID && selfID < participantID) {
-        window.setTimeout(() => {
-          if (!active || socket?.readyState !== WebSocket.OPEN || peers.has(participantID)) return
-          ensurePeer(participantID)
-        }, POLL_INTERVAL_MS)
-      }
-    }
-
-    function tryIceRestart(participantID: string, peer: PeerState): boolean {
-      if (!active || !selfID || selfID >= participantID) return false
-      const connection = peer.connection
-      if (connection.connectionState === 'closed' || connection.signalingState === 'closed') return false
-      if (connection.signalingState !== 'stable') return false
-      peer.iceRestarted = true
-      try {
-        connection.restartIce()
-      } catch {
-        return false
-      }
-      reportTransferEvent({
-        event: 'ice_restart',
-        mode: webrtcModeLabel(peer.transportPath),
-        peer_id: participantID,
-      })
-      void connection
-        .createOffer({ iceRestart: true })
-        .then((offer) => connection.setLocalDescription(offer))
-        .then(() => {
-          if (peers.get(participantID) !== peer) return
-          const description = connection.localDescription
-          if (description?.sdp) return security.sendDescription('offer', participantID, description.sdp)
-        })
-        .catch(() => restartPeer(participantID, peer))
-      return true
-    }
+    const peerConnections = new PeerConnectionManager({
+      isActive: () => active,
+      getSelfID: () => selfID,
+      getIceServers: () => iceServers,
+      isSocketOpen: () => socket?.readyState === WebSocket.OPEN,
+      security,
+      sendSignal,
+      reportTransferEvent,
+      onDataPeerChange: updateDataPeer,
+      onConnectionError: (message) => setConnection('connected', message),
+      onSetupDataChannel: (participantID, peer, channel) => setupDataChannel(participantID, peer, channel),
+      onPeerReadyToSend: (participantID, peer) => void sendFilesToPeer(participantID, peer),
+    })
 
     function waitForResumeOffset(transferID: string): Promise<number | null> {
       return new Promise((resolve) => {
@@ -409,11 +373,11 @@ export function useLiveRoom({
         resendRequested.add(participantID)
         return
       }
-      if (!canSendTo(peers.get(participantID))) return
+      if (!canSendTo(peerConnections.get(participantID))) return
       sendingParticipants.add(participantID)
       try {
         for (const [index, file] of filesRef.current.entries()) {
-          const peer = peers.get(participantID)
+          const peer = peerConnections.get(participantID)
           if (!active || !canSendTo(peer)) break
           if (peer.channel?.readyState === 'open' && peer.transportPath === 'unknown') {
             peer.transportPath = await detectTransportPath(peer.connection)
@@ -587,125 +551,12 @@ export function useLiveRoom({
         sendFilesToPeer,
         noteAttemptFailure,
         requestResend,
-        restartPeer,
+        restartPeer: (peerID, p, reportFailure) => peerConnections.restart(peerID, p, reportFailure),
         supersedeIncoming,
         cancelIncomingRemoval,
         scheduleIncomingRemoval,
         finishIncoming,
       })
-    }
-
-    function ensurePeer(participantID: string): PeerState | undefined {
-      if (!active || !selfID || participantID === selfID) return
-      const existing = peers.get(participantID)
-      if (existing) return existing
-      const connection = new RTCPeerConnection({ iceServers })
-      const peer: PeerState = {
-        connection,
-        candidates: [],
-        sendLock: false,
-        httpRelayFallback: false,
-        transportPath: 'unknown',
-      }
-      peers.set(participantID, peer)
-      peer.relayFallbackTimer = window.setTimeout(() => {
-        peer.relayFallbackTimer = undefined
-        if (!active || peers.get(participantID) !== peer) return
-        if (peer.channel?.readyState !== 'open' && socket?.readyState === WebSocket.OPEN) {
-          peer.httpRelayFallback = true
-          peer.fallbackReason = 'dc_timeout'
-          reportTransferEvent({
-            event: 'fallback',
-            mode: 'http_relay',
-            peer_id: participantID,
-            reason: 'dc_timeout',
-          })
-          updateDataPeer(participantID, true)
-          void sendFilesToPeer(participantID, peer)
-        }
-      }, HTTP_RELAY_FALLBACK_DELAY_MS)
-      connection.onicecandidate = (event) => {
-        if (event.candidate) {
-          sendSignal({ type: 'candidate', to: participantID, candidate: event.candidate.toJSON() })
-        }
-      }
-      connection.ondatachannel = (event) => setupDataChannel(participantID, peer, event.channel)
-      let failureHandled = false
-      const handleFailure = () => {
-        if (failureHandled || peers.get(participantID) !== peer) return
-        failureHandled = true
-        if (socket?.readyState === WebSocket.OPEN) {
-          peer.httpRelayFallback = true
-          peer.fallbackReason = 'ice_failed'
-          reportTransferEvent({
-            event: 'fallback',
-            mode: 'http_relay',
-            peer_id: participantID,
-            reason: 'ice_failed',
-          })
-          updateDataPeer(participantID, true)
-          void sendFilesToPeer(participantID, peer)
-        } else {
-          reportTransferEvent({
-            event: 'failed',
-            mode: webrtcModeLabel(peer.transportPath),
-            peer_id: participantID,
-            reason: 'ice_failed_no_ws',
-          })
-          restartPeer(participantID, peer, true)
-        }
-      }
-      connection.oniceconnectionstatechange = () => {
-        if (connection.iceConnectionState === 'failed') handleFailure()
-      }
-      connection.onconnectionstatechange = () => {
-        if (peers.get(participantID) !== peer) return
-        if (connection.connectionState === 'connected') {
-          if (peer.disconnectTimer !== undefined) {
-            window.clearTimeout(peer.disconnectTimer)
-            peer.disconnectTimer = undefined
-          }
-          peer.iceRestarted = false
-          return
-        }
-        if (connection.connectionState === 'failed') {
-          handleFailure()
-          return
-        }
-        if (connection.connectionState === 'disconnected' && peer.disconnectTimer === undefined) {
-          peer.disconnectTimer = window.setTimeout(() => {
-            peer.disconnectTimer = undefined
-            if (peers.get(participantID) !== peer || connection.connectionState !== 'disconnected') return
-            if (!peer.iceRestarted && tryIceRestart(participantID, peer)) {
-              peer.disconnectTimer = window.setTimeout(() => {
-                peer.disconnectTimer = undefined
-                if (peers.get(participantID) === peer && connection.connectionState !== 'connected') {
-                  restartPeer(participantID, peer)
-                }
-              }, PEER_DISCONNECT_GRACE_MS)
-              return
-            }
-            restartPeer(participantID, peer)
-          }, ICE_RESTART_DELAY_MS)
-        }
-      }
-      if (selfID < participantID) {
-        const channel = connection.createDataChannel('clyp-transfer', { ordered: true })
-        setupDataChannel(participantID, peer, channel)
-        void connection
-          .createOffer()
-          .then((offer) => connection.setLocalDescription(offer))
-          .then(() => {
-            if (connection.localDescription?.sdp) {
-              return security.sendDescription('offer', participantID, connection.localDescription.sdp)
-            }
-          })
-          .catch(() => {
-            setConnection('connected', 'Could not negotiate a peer connection.')
-            restartPeer(participantID, peer)
-          })
-      }
-      return peer
     }
 
     async function handleSignal(message: RoomSignal) {
@@ -769,7 +620,7 @@ export function useLiveRoom({
           }))
           if (message.participant_id !== selfID) {
             void security.initiateWithPeer(message.participant_id)
-            ensurePeer(message.participant_id)
+            peerConnections.ensure(message.participant_id)
           }
         } else if (message.status === 'left' || message.status === 'removed') {
           security.forgetPeer(message.participant_id)
@@ -778,7 +629,7 @@ export function useLiveRoom({
             ...current,
             disconnectedPeers: current.disconnectedPeers.filter((id) => id !== message.participant_id),
           }))
-          closePeer(message.participant_id)
+          peerConnections.close(message.participant_id)
           if (connectedParticipants.size < 2) {
             removedFromRoom = true
             exitLiveRoom('The other device left the room. Returning to room setup…')
@@ -794,7 +645,7 @@ export function useLiveRoom({
                 : [...current.disconnectedPeers, message.participant_id!],
             }))
           }
-          closePeer(message.participant_id)
+          peerConnections.close(message.participant_id)
           waitForParticipantReconnect()
         }
         return
@@ -836,50 +687,7 @@ export function useLiveRoom({
         }
         return
       }
-      if ((message.type === 'offer' || message.type === 'answer') && message.sdp) {
-        if (!(await security.descriptionTrusted(message.from, message.sdp, message.auth))) {
-          reportTransferEvent({
-            event: 'failed',
-            mode: 'webrtc_unknown',
-            peer_id: message.from,
-            reason: 'dtls_auth_failed',
-          })
-          const untrusted = peers.get(message.from)
-          if (untrusted) {
-            untrusted.httpRelayFallback = true
-            untrusted.fallbackReason = 'no_direct_link'
-            updateDataPeer(message.from, true)
-            void sendFilesToPeer(message.from, untrusted)
-          }
-          return
-        }
-      }
-      const currentPeer = peers.get(message.from)
-      if (message.type === 'offer' && message.sdp && currentPeer) {
-        const localFingerprint = sdpFingerprint(currentPeer.connection.localDescription?.sdp ?? '')
-        const offerFingerprint = sdpFingerprint(message.sdp)
-        const sameConnection = !localFingerprint || !offerFingerprint || localFingerprint === offerFingerprint
-        if (['failed', 'closed'].includes(currentPeer.connection.connectionState) || !sameConnection) {
-          closePeer(message.from)
-        }
-      }
-      const peer = ensurePeer(message.from)
-      if (!peer) return
-      if (message.type === 'offer' && message.sdp) {
-        await peer.connection.setRemoteDescription({ type: 'offer', sdp: message.sdp })
-        for (const candidate of peer.candidates.splice(0)) await peer.connection.addIceCandidate(candidate)
-        const answer = await peer.connection.createAnswer()
-        await peer.connection.setLocalDescription(answer)
-        if (peer.connection.localDescription?.sdp) {
-          await security.sendDescription('answer', message.from, peer.connection.localDescription.sdp)
-        }
-      } else if (message.type === 'answer' && message.sdp) {
-        await peer.connection.setRemoteDescription({ type: 'answer', sdp: message.sdp })
-        for (const candidate of peer.candidates.splice(0)) await peer.connection.addIceCandidate(candidate)
-      } else if (message.type === 'candidate' && message.candidate) {
-        if (peer.connection.remoteDescription) await peer.connection.addIceCandidate(message.candidate)
-        else peer.candidates.push(message.candidate)
-      }
+      await peerConnections.handleSignal(message)
     }
 
     async function waitUntilApproved(requestID: string, statusToken: string): Promise<boolean> {
@@ -964,8 +772,8 @@ export function useLiveRoom({
               .then(() => handleSignal(message))
               .catch(() => {
                 if (message.from) {
-                  const peer = peers.get(message.from)
-                  if (peer) restartPeer(message.from, peer, true)
+                  const peer = peerConnections.get(message.from)
+                  if (peer) peerConnections.restart(message.from, peer, true)
                 }
                 setConnection('connected', 'Peer connection setup failed.')
               })
@@ -976,7 +784,7 @@ export function useLiveRoom({
         nextSocket.onerror = () => setConnection('disconnected', 'Room connection failed.')
         nextSocket.onclose = (event) => {
           connectedParticipants.clear()
-          for (const participantID of peers.keys()) closePeer(participantID)
+          peerConnections.closeAll()
           setState((current) => ({ ...current, participants: [], dataPeers: [] }))
           for (const [transferID, peerFileKey] of transferPeerFileKeys) {
             if (completedFileKeys.has(peerFileKey)) continue
@@ -1037,16 +845,16 @@ export function useLiveRoom({
       clearSoloDeviceTimer()
       abortActiveTransfers()
       socket?.close()
-      for (const participantID of peers.keys()) closePeer(participantID)
+      peerConnections.closeAll()
       setConnection('disconnected')
     }
     disconnectRef.current = disconnect
     refreshFilesRef.current = () => {
-      for (const [participantID, peer] of peers) void sendFilesToPeer(participantID, peer)
+      for (const [participantID, peer] of peerConnections.entries()) void sendFilesToPeer(participantID, peer)
     }
     retryFileRef.current = (fileID, participantID) => {
       sentToPeers.delete(fileID)
-      const peer = peers.get(participantID)
+      const peer = peerConnections.get(participantID)
       if (
         peer &&
         (peer.channel?.readyState === 'open' || (peer.httpRelayFallback && socket?.readyState === WebSocket.OPEN))
@@ -1065,7 +873,7 @@ export function useLiveRoom({
       clearSoloDeviceTimer()
       abortActiveTransfers()
       socket?.close()
-      for (const participantID of peers.keys()) closePeer(participantID)
+      peerConnections.closeAll()
       for (const paused of pausedIncoming.values()) {
         void removeOpfsTransfer(paused.transferKey)
       }

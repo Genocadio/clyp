@@ -24,9 +24,10 @@ export default function PrivacyPage() {
               storage.
             </p>
             <p className="mt-3 text-sm leading-relaxed text-muted-foreground">
-              <strong className="font-medium text-foreground">Link shares</strong> are uploaded to server storage until
-              they expire or are deleted, and are <em>not</em> end-to-end encrypted. If you convert a live room into a
-              link share, its files are uploaded to the server.
+              <strong className="font-medium text-foreground">Link shares</strong> stay on the server until they expire
+              or are deleted. Enable <em>Encrypt link end-to-end</em> in Options to seal files and filenames in your
+              browser before upload with a key kept only in the link&apos;s <code className="font-mono text-xs">#k=</code>{' '}
+              fragment (never sent to the server); plain link shares are not end-to-end encrypted.
             </p>
           </Panel>
           <Panel title="Keys" className="bg-background neu-raised">

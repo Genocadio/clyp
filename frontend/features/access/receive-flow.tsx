@@ -13,6 +13,7 @@ import { useApi } from '@/lib/api/api-context'
 import { useNearby, type NearbyDevice } from '@/lib/nearby/nearby-context'
 import { ApiError } from '@/lib/api/client'
 import type { RecipientSession, ResolveResult, RoomJoinResponse } from '@/lib/api/types'
+import { extractShareKeyFromHash } from '@/lib/share-e2ee'
 import type { ScanTarget } from './qr-scanner-sheet'
 import {
   claimSessionOwnership,
@@ -59,6 +60,7 @@ export function ReceiveFlow({ expectedShareId }: ReceiveFlowProps) {
   const { clearRoomStorageError } = useSessionUi()
   const { acceptedInviteCode, consumeAcceptedInviteCode, sendInvite } = useNearby()
   const [linkShareId, setLinkShareId] = useState<string | undefined>(expectedShareId)
+  const [shareKey, setShareKey] = useState<string | undefined>(undefined)
   const [resolved, setResolved] = useState<ResolvedCode | null>(null)
   const [session, setSession] = useState<RecipientSession | null>(null)
   const [initialCode, setInitialCode] = useState('')
@@ -142,10 +144,15 @@ export function ReceiveFlow({ expectedShareId }: ReceiveFlowProps) {
     let activeEffect = true
     async function initialize() {
       const savedRecipient = window.sessionStorage.getItem(RECIPIENT_SHARE_SESSION_KEY)
+      const hashShareKey = extractShareKeyFromHash(window.location.hash)
+      if (hashShareKey && activeEffect) {
+        setShareKey(hashShareKey)
+        window.history.replaceState(null, '', `${window.location.pathname}${window.location.search}`)
+      }
       if (savedRecipient) {
-        let record: RecipientSession | null = null
+        let record: (RecipientSession & { share_key?: string }) | null = null
         try {
-          record = JSON.parse(savedRecipient) as RecipientSession
+          record = JSON.parse(savedRecipient) as RecipientSession & { share_key?: string }
         } catch {
           record = null
         }
@@ -156,6 +163,15 @@ export function ReceiveFlow({ expectedShareId }: ReceiveFlowProps) {
           Date.parse(record.expires_at) > Date.now()
         ) {
           if (activeEffect) {
+            if (hashShareKey) {
+              record.share_key = hashShareKey
+              try {
+                window.sessionStorage.setItem(RECIPIENT_SHARE_SESSION_KEY, JSON.stringify(record))
+              } catch {
+                // Best effort; key is held in memory for this tab.
+              }
+            }
+            if (record.share_key) setShareKey(record.share_key)
             setSession(record)
             publishSessionState('receive')
           }
@@ -211,7 +227,9 @@ export function ReceiveFlow({ expectedShareId }: ReceiveFlowProps) {
         publishSessionState(null)
       }
 
-      const code = /^#(?:code|room)=(\d{6,7})$/.exec(window.location.hash)?.[1] ?? ''
+      const hashParams = new URLSearchParams(window.location.hash.replace(/^#/, ''))
+      const rawCode = hashParams.get('code') ?? hashParams.get('room') ?? ''
+      const code = /^\d{6,7}$/.test(rawCode) ? rawCode : ''
       if (!code || !activeEffect) return
       setInitialCode(code)
       window.history.replaceState(null, '', `${window.location.pathname}${window.location.search}`)
@@ -225,6 +243,7 @@ export function ReceiveFlow({ expectedShareId }: ReceiveFlowProps) {
   function reset() {
     setResolved(null)
     setSession(null)
+    setShareKey(undefined)
     setRoomJoin(null)
     setLiveRoom(null)
     clearReceiveRoomSession()
@@ -303,13 +322,14 @@ export function ReceiveFlow({ expectedShareId }: ReceiveFlowProps) {
   const handleClaimed = useCallback((claimed: RecipientSession) => {
     setSession(claimed)
     try {
-      window.sessionStorage.setItem(RECIPIENT_SHARE_SESSION_KEY, JSON.stringify(claimed))
+      const persisted = shareKey ? { ...claimed, share_key: shareKey } : claimed
+      window.sessionStorage.setItem(RECIPIENT_SHARE_SESSION_KEY, JSON.stringify(persisted))
       setSessionPersistenceError(null)
     } catch (error) {
       setSessionPersistenceError(error instanceof Error ? error.message : 'Could not save this session for refresh.')
     }
     publishSessionState('receive')
-  }, [])
+  }, [shareKey])
 
   const handleScanned = useCallback((target: ScanTarget) => {
     if ('roomCode' in target) {
@@ -317,6 +337,7 @@ export function ReceiveFlow({ expectedShareId }: ReceiveFlowProps) {
       return
     }
     setLinkShareId(target.shareId)
+    if (target.shareKey) setShareKey(target.shareKey)
   }, [])
 
   const leaveLiveRoom = useCallback(() => {
@@ -345,7 +366,7 @@ export function ReceiveFlow({ expectedShareId }: ReceiveFlowProps) {
             This session could not be saved for refresh: {sessionPersistenceError}. It will end if you reload this tab.
           </Alert>
         ) : null}
-        <RecipientItems session={session} onEnd={reset} />
+        <RecipientItems session={session} shareKey={shareKey} onEnd={reset} />
       </div>
     )
   }

@@ -17,6 +17,7 @@ import (
 	"clyp.app/backend/internal/access"
 	accessservice "clyp.app/backend/internal/access/service"
 	"clyp.app/backend/internal/capabilities"
+	"clyp.app/backend/internal/cli"
 	"clyp.app/backend/internal/config"
 	dbpkg "clyp.app/backend/internal/db"
 	postgresdb "clyp.app/backend/internal/db/postgres"
@@ -40,6 +41,37 @@ import (
 )
 
 func main() {
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "send":
+			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+			defer stop()
+			if err := cli.RunSend(ctx, os.Args[2:], os.Stdout, os.Stderr, nil); err != nil {
+				fmt.Fprintf(os.Stderr, "clyp send: %v\n", err)
+				os.Exit(1)
+			}
+			return
+		case "get":
+			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+			defer stop()
+			if err := cli.RunGet(ctx, os.Args[2:], os.Stdout, os.Stderr, nil); err != nil {
+				fmt.Fprintf(os.Stderr, "clyp get: %v\n", err)
+				os.Exit(1)
+			}
+			return
+		case "serve":
+			// Fall through to run the HTTP server.
+		case "help", "-h", "--help":
+			fmt.Fprintln(os.Stdout, "Usage: clyp [serve | send | get]")
+			fmt.Fprintln(os.Stdout, "")
+			fmt.Fprintln(os.Stdout, "Commands:")
+			fmt.Fprintln(os.Stdout, "  serve            Run the Clyp HTTP/WebSocket server (default when omitted)")
+			fmt.Fprintln(os.Stdout, "  send [flags] ... Upload files/notes (end-to-end encrypted by default)")
+			fmt.Fprintln(os.Stdout, "  get  [flags] ... Download and decrypt a share from URL or access code")
+			return
+		}
+	}
+
 	if err := run(); err != nil {
 		slog.Error("clyp exited", "error", err)
 		os.Exit(1)
@@ -254,7 +286,8 @@ func run() error {
 		),
 		Metrics:     metricRegistry.Handler().ServeHTTP,
 		Instrument:  middleware.RequestMetrics(metricRegistry),
-		CreateShare: handlers.CreateShare(shareService),
+		CreateShare:         handlers.CreateShare(shareService),
+		CreateShareThrottle: throttle.PerIP("shares.create", perMinute(cfg.RateLimits.ShareCreatesPerMinute)),
 		ManagementAuth: func(permission capabilities.Permission) func(http.Handler) http.Handler {
 			return middleware.RequireManagement(shareService, permission)
 		},

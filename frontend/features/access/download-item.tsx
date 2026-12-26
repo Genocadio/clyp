@@ -37,8 +37,9 @@ function ActionButton({ label, onClick, icon, tone = 'primary' }: { label: strin
   )
 }
 
-export function DownloadItem({ item, token }: { item: Item; token: string }) {
-  const { state, start, save, cancel, retryCompletion } = useDownload(item, token)
+export function DownloadItem({ item, token, shareKey }: { item: Item; token: string; shareKey?: string }) {
+  const { state, start, save, cancel, retryCompletion } = useDownload(item, token, shareKey)
+  const displayName = state.decryptedName ?? item.name
   const Icon = item.kind === 'text' ? NotebookText : FileText
   const percent = state.phase === 'finished' ? 100 : formatPercent(state.received, item.size)
   const showBar = state.phase === 'receiving' || state.phase === 'claiming' || state.phase === 'interrupted'
@@ -91,8 +92,8 @@ export function DownloadItem({ item, token }: { item: Item; token: string }) {
           <Icon className="size-5" aria-hidden />
         </span>
         <div className="min-w-0 flex-1">
-          <p className="truncate font-medium text-foreground" title={item.name}>
-            {item.name}
+          <p className="truncate font-medium text-foreground" title={displayName}>
+            {displayName}
           </p>
           <p role="status" aria-live="polite" className="text-xs text-muted-foreground">
             {state.phase === 'receiving' ? `${formatBytes(state.received)} / ${formatBytes(item.size)}` : STATUS_LABEL[state.phase] ?? formatBytes(item.size)}

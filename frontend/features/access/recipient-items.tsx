@@ -1,7 +1,7 @@
 'use client'
 
 import useSWR from 'swr'
-import { LogOut, RotateCcw } from 'lucide-react'
+import { LogOut, RotateCcw, ShieldCheck } from 'lucide-react'
 import { ErrorAlert } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import { ItemListSkeleton } from '@/components/ui/skeleton'
@@ -16,10 +16,11 @@ const ENDED_CODES = new Set(['session_expired', 'invalid_credentials', 'missing_
 
 interface RecipientItemsProps {
   session: RecipientSession
+  shareKey?: string
   onEnd: () => void
 }
 
-export function RecipientItems({ session, onEnd }: RecipientItemsProps) {
+export function RecipientItems({ session, shareKey, onEnd }: RecipientItemsProps) {
   const { api } = useApi()
   const token = session.capability_token
   const { data, error, isLoading } = useSWR(['recipient-items', token] as const, ([, capability]) =>
@@ -30,9 +31,17 @@ export function RecipientItems({ session, onEnd }: RecipientItemsProps) {
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-4">
       <div className="flex items-center justify-between gap-3">
-        <h2 className="text-base font-medium text-muted-foreground">
-          <time dateTime={session.expires_at}>{formatShortDateTime(session.expires_at)}</time>
-        </h2>
+        <div className="flex flex-wrap items-center gap-2">
+          <h2 className="text-base font-medium text-muted-foreground">
+            <time dateTime={session.expires_at}>{formatShortDateTime(session.expires_at)}</time>
+          </h2>
+          {shareKey ? (
+            <span className="inline-flex items-center gap-1 rounded-full bg-success/10 px-2.5 py-0.5 text-xs font-medium text-success">
+              <ShieldCheck className="size-3.5" aria-hidden />
+              End-to-end encrypted
+            </span>
+          ) : null}
+        </div>
         <Button type="button" variant="ghost" size="icon-lg" className="rounded-full" onClick={onEnd} aria-label="End session" title="End session">
           <LogOut className="size-5" aria-hidden />
         </Button>
@@ -51,12 +60,12 @@ export function RecipientItems({ session, onEnd }: RecipientItemsProps) {
         </div>
       ) : null}
 
-      {data && data.items.length > 1 ? <DownloadAllButton items={data.items} token={token} /> : null}
+      {data && data.items.length > 1 ? <DownloadAllButton items={data.items} token={token} shareKey={shareKey} /> : null}
 
       {data && data.items.length > 0 ? (
         <ul aria-label="Shared items" className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto">
           {data.items.map((item) => (
-            <DownloadItem key={item.id} item={item} token={token} />
+            <DownloadItem key={item.id} item={item} token={token} shareKey={shareKey} />
           ))}
         </ul>
       ) : null}
