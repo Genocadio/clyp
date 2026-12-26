@@ -12,11 +12,12 @@ import { useApi } from '@/lib/api/api-context'
 import { ApiError } from '@/lib/api/client'
 import type { ResolveResult } from '@/lib/api/types'
 import { useNearby, type NearbyDevice } from '@/lib/nearby/nearby-context'
-import { ACCESS_CODE_PATTERN } from '@/lib/validation'
+import { checkAccessCode, CODE_LENGTH, LEGACY_CODE_LENGTH } from '@/lib/damm'
 import { isQrScanningSupported, QrScannerSheet, type ScanTarget } from './qr-scanner-sheet'
 import type { RoomJoinResponse } from '@/lib/api/types'
 
-const ACCESS_CODE_LENGTH = 6
+const ACCESS_CODE_LENGTH = CODE_LENGTH
+const MISTYPED_CODE = 'Invalid code.'
 
 interface CodeFormProps {
   expectedShareId?: string
@@ -42,15 +43,22 @@ export function CodeForm({ expectedShareId, initialCode = '', onResolved, onRoom
   const [roomPinError, setRoomPinError] = useState<string | null>(null)
 
   const resolve = useCallback(async (value: string, pin = '', roomOnly = false) => {
-    if (!ACCESS_CODE_PATTERN.test(value)) {
-      setFieldError('Enter a 6-digit code.')
+    // The last digit is a check digit: a typo is caught here, before any request.
+    const check = checkAccessCode(value)
+    if (check === 'typo') {
+      setFieldError(MISTYPED_CODE)
+      return
+    }
+    if (check === 'incomplete') {
+      setFieldError('Enter the 7-digit code.')
       return
     }
     setFieldError(null)
     setError(null)
     setBusy(true)
     try {
-      if (!expectedShareId) {
+      // Rooms only use 7-digit codes; an older 6-digit code can only be a link share.
+      if (!expectedShareId && check === 'valid') {
         try {
           const roomRequest = await api.requestRoomJoin(value, pin, nearbySelf?.name ?? '')
           setRoomPinRequired(false)
@@ -183,6 +191,9 @@ export function CodeForm({ expectedShareId, initialCode = '', onResolved, onRoom
           disabled={busy}
         />
         {fieldError ? <p role="alert" className="text-sm text-destructive">{fieldError}</p> : null}
+        {!fieldError && code.length === LEGACY_CODE_LENGTH ? (
+          <p className="text-xs text-muted-foreground">Older 6-digit code? Press continue.</p>
+        ) : null}
         {roomPinRequired ? (
           <div className="flex w-full flex-col gap-2">
             <input
@@ -228,7 +239,7 @@ export function CodeForm({ expectedShareId, initialCode = '', onResolved, onRoom
             type="submit"
             size="icon-lg"
             className="size-14 rounded-full"
-            disabled={busy || code.length !== ACCESS_CODE_LENGTH || (roomPinRequired && roomPin.length < 4)}
+            disabled={busy || (code.length !== ACCESS_CODE_LENGTH && code.length !== LEGACY_CODE_LENGTH) || (roomPinRequired && roomPin.length < 4)}
             aria-label="Continue"
             title="Continue"
           >

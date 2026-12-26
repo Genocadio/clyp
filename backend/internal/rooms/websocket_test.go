@@ -46,7 +46,7 @@ func TestWebSocketAuthenticatesAndRoutesToSelectedPeer(t *testing.T) {
 	}
 	defer host.Close()
 	var hostJoined Message
-	if err := host.ReadJSON(&hostJoined); err != nil || hostJoined.ParticipantID != created.ParticipantID {
+	if err := readSignal(host, &hostJoined); err != nil || hostJoined.ParticipantID != created.ParticipantID {
 		t.Fatalf("host joined message = %#v, %v", hostJoined, err)
 	}
 
@@ -67,17 +67,17 @@ func TestWebSocketAuthenticatesAndRoutesToSelectedPeer(t *testing.T) {
 	}
 	defer participant.Close()
 	var self, hostStatus Message
-	if err := participant.ReadJSON(&self); err != nil || self.Status != "joined" {
+	if err := readSignal(participant, &self); err != nil || self.Status != "joined" {
 		t.Fatalf("participant self status = %#v, %v", self, err)
 	}
-	if err := participant.ReadJSON(&hostStatus); err != nil || hostStatus.ParticipantID != created.ParticipantID {
+	if err := readSignal(participant, &hostStatus); err != nil || hostStatus.ParticipantID != created.ParticipantID {
 		t.Fatalf("participant host status = %#v, %v", hostStatus, err)
 	}
 	if err := host.WriteJSON(Message{Type: "offer", To: self.ParticipantID, SDP: "v=0"}); err != nil {
 		t.Fatalf("write offer = %v", err)
 	}
 	var offer Message
-	if err := participant.ReadJSON(&offer); err != nil {
+	if err := readSignal(participant, &offer); err != nil {
 		t.Fatalf("read relayed offer = %v", err)
 	}
 	if offer.From != created.ParticipantID || offer.To != self.ParticipantID || offer.SDP != "v=0" {
@@ -117,7 +117,7 @@ func TestWebSocketRejectsCrossOriginAndConsumesTicketOnce(t *testing.T) {
 	}
 	_ = connection.SetReadDeadline(time.Now().Add(time.Second))
 	var joined Message
-	if err := connection.ReadJSON(&joined); err != nil {
+	if err := readSignal(connection, &joined); err != nil {
 		t.Fatalf("read self status = %v", err)
 	}
 	replayed, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http"), goodOrigin)
@@ -133,4 +133,17 @@ func TestWebSocketRejectsCrossOriginAndConsumesTicketOnce(t *testing.T) {
 	}
 	replayed.Close()
 	connection.Close()
+}
+
+// readSignal reads the next message that is not a pending-list push.
+func readSignal(conn *websocket.Conn, message *Message) error {
+	for {
+		*message = Message{}
+		if err := conn.ReadJSON(message); err != nil {
+			return err
+		}
+		if message.Type != "join_requests" {
+			return nil
+		}
+	}
 }

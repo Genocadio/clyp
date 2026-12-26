@@ -15,6 +15,7 @@ import { LIFETIME_OPTIONS, PIN_PATTERN } from '@/lib/validation'
 import { PairingStage } from './pairing-stage'
 import { useLiveRoom } from './use-live-room'
 import type { ConvertToLinkOptions } from './live-room-panel'
+import { PeerSecurityStrip } from './live-room/peer-security'
 
 interface QuickSendPanelProps {
   roomID: string
@@ -43,7 +44,7 @@ export function QuickSendPanel({
 }: QuickSendPanelProps) {
   const { clearRoomStorageError } = useSessionUi()
   const { self: nearbySelf, peers: nearbyPeers, sendInvite } = useNearby()
-  const { state, disconnect } = useLiveRoom({
+  const { state, disconnect, confirmPeerKey } = useLiveRoom({
     roomID,
     participantToken,
     files,
@@ -264,6 +265,13 @@ export function QuickSendPanel({
             {statusText}
           </p>
         ) : null}
+
+        <PeerSecurityStrip
+          peerIDs={state.participants.filter((id) => id !== state.participantID)}
+          security={state.peerSecurity}
+          onConfirm={confirmPeerKey}
+          label={(id) => state.peerNames[id] ?? 'the other device'}
+        />
 
         {state.upgradeRequestFrom ? (
           <div

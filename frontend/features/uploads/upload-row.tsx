@@ -1,7 +1,11 @@
+'use client'
+
 import { AlertCircle, CheckCircle2, Loader2, RotateCw, X } from 'lucide-react'
 import { ErrorAlert } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
-import { formatBytes, formatPercent } from '@/lib/format'
+import { formatBytes, formatEta, formatPercent, formatSpeed } from '@/lib/format'
+import { estimateRemainingSeconds } from '@/lib/transfer-rate'
+import { useTransferRate } from '@/lib/use-transfer-rate'
 import type { UploadState } from './use-upload-queue'
 
 interface UploadRowProps {
@@ -24,6 +28,8 @@ function StateIcon({ state }: { state: UploadState }) {
 export function UploadRow({ name, size, offset, state, error, onRetry, onAbort }: UploadRowProps) {
   const percent = state === 'completed' ? 100 : formatPercent(offset, size)
   const canAbort = state === 'queued' || state === 'creating' || state === 'uploading' || state === 'failed'
+  const speed = useTransferRate(offset, state === 'uploading')
+  const remainingSeconds = state === 'uploading' ? estimateRemainingSeconds(size, offset, speed) : null
 
   return (
     <li className="flex flex-col gap-3 rounded-2xl bg-surface p-4">
@@ -35,7 +41,10 @@ export function UploadRow({ name, size, offset, state, error, onRetry, onAbort }
           <p className="truncate text-sm font-medium text-foreground" title={name}>
             {name}
           </p>
-          <p className="text-xs text-muted-foreground">{formatBytes(size)}</p>
+          <p className="text-xs text-muted-foreground">
+            {formatBytes(size)}
+            {remainingSeconds !== null ? ` · ${formatSpeed(speed)} · ${formatEta(remainingSeconds)} left` : null}
+          </p>
         </div>
         {state === 'failed' && onRetry ? (
           <Button type="button" variant="outline" size="icon-lg" className="rounded-full" onClick={onRetry} aria-label={`Resume ${name}`} title="Resume">

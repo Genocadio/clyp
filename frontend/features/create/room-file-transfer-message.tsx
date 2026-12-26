@@ -4,6 +4,25 @@ import { useState } from 'react'
 import { FileText, RotateCcw } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { formatBytes, formatEta, formatSpeed, shortenFileName } from '@/lib/format'
+import { estimateRemainingSeconds } from '@/lib/transfer-rate'
+import { useTransferRate } from '@/lib/use-transfer-rate'
+import type { FallbackReason, TransferRoute } from './live-room/types'
+
+const ROUTE_LABELS: Record<TransferRoute, string> = {
+  lan: 'Direct · same network',
+  p2p: 'Direct',
+  turn: 'Via TURN relay',
+  relay: 'Via Clyp relay',
+}
+
+/** Plain-language reason shown when a file could not go directly between the browsers. */
+export const FALLBACK_REASON_TEXT: Record<FallbackReason, string> = {
+  dc_timeout: 'A direct connection did not open in time. A firewall or network may be blocking it.',
+  ice_failed: 'Your network blocks direct connections between these devices.',
+  webrtc_unstable: 'The direct connection kept dropping, so this file switched to the relay.',
+  turn_large_file: 'Large files go through the Clyp relay because it is faster than the TURN relay on this link.',
+  no_direct_link: 'No direct connection was open, so this file went through the relay.',
+}
 
 export interface RoomFileTransferMessageData {
   id: string
@@ -14,6 +33,8 @@ export interface RoomFileTransferMessageData {
   size: number
   bytes: number
   status: 'queued' | 'sending' | 'receiving' | 'verifying' | 'sent' | 'failed'
+  route?: TransferRoute
+  fallbackReason?: FallbackReason
   onRetry?: () => void
 }
 
@@ -33,11 +54,14 @@ export function RoomFileTransferMessage({ transfer }: RoomFileTransferMessagePro
     ? transfer.size
     : transfer.bytes
   const isActive = transfer.status === 'sending' || transfer.status === 'receiving'
-  // Average speed since the start stays steady, unlike a per-tick rate that jumps.
-  const elapsedSeconds = startedAt ? (Date.now() - startedAt) / 1000 : 0
-  const speed = isActive && elapsedSeconds >= 1 && transfer.bytes > 0 ? transfer.bytes / elapsedSeconds : 0
-  const remainingSeconds = speed > 0 ? Math.max(0, transfer.size - transfer.bytes) / speed : 0
-  const rateText = speed > 0 ? ` · ${formatSpeed(speed)} · ${formatEta(remainingSeconds)} left` : ''
+  // A rolling window ignores resumed bytes and old pauses, unlike an average since the start.
+  const speed = useTransferRate(transfer.bytes, isActive)
+  const remainingSeconds = isActive ? estimateRemainingSeconds(transfer.size, transfer.bytes, speed) : null
+  const rateText = remainingSeconds !== null ? ` · ${formatSpeed(speed)} · ${formatEta(remainingSeconds)} left` : ''
+  const routeLabel = transfer.route ? ROUTE_LABELS[transfer.route] : null
+  const fallbackText = transfer.route === 'relay' && transfer.fallbackReason
+    ? FALLBACK_REASON_TEXT[transfer.fallbackReason]
+    : null
   const statusText = transfer.status === 'queued'
     ? 'Waiting to send'
     : transfer.status === 'sent'
@@ -86,6 +110,12 @@ export function RoomFileTransferMessage({ transfer }: RoomFileTransferMessagePro
           <span>{statusText}</span>
           <span>{formatBytes(progressValue)} / {formatBytes(transfer.size)}{rateText}</span>
         </div>
+        {routeLabel ? (
+          <p className="mt-1 text-[0.65rem] leading-4 text-muted-foreground" title={fallbackText ?? undefined}>
+            {routeLabel}
+            {fallbackText ? <span className="block">{fallbackText}</span> : null}
+          </p>
+        ) : null}
         <progress
           className="mt-1 block h-1 w-full accent-primary"
           value={progressValue}

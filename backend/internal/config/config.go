@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -31,7 +32,7 @@ const (
 	DefaultShareLifetime                     = 2 * time.Hour
 	DefaultMaxShareLifetime                  = 24 * time.Hour
 	DefaultUploadWindow                      = time.Hour
-	DefaultCodeLength                        = 6
+	DefaultCodeLength                        = 7
 	DefaultCodeDiscoveryLifetime             = 10 * time.Minute
 	DefaultPendingAccessLifetime             = 5 * time.Minute
 	DefaultMaxConcurrentUploads              = 3
@@ -81,6 +82,19 @@ type Config struct {
 	RateLimits      RateLimits
 	CleanupInterval time.Duration
 	Worker          Worker
+	LAN             LAN
+}
+
+// LAN configures how a local-mode server makes itself reachable from other
+// devices on the same network. Cloud deployments sit behind a reverse proxy and
+// never advertise themselves.
+type LAN struct {
+	// Announce prints the server's LAN URLs and a QR code at startup.
+	Announce bool
+	// MDNS answers multicast DNS queries for MDNSName + ".local" and advertises
+	// an _http._tcp / _https._tcp service, so devices can open http(s)://clyp.local.
+	MDNS     bool
+	MDNSName string
 }
 
 // RateLimits configures short-lived abuse throttling for the public access
@@ -145,6 +159,14 @@ type HTTP struct {
 	IdleTimeout time.Duration
 	// MaxHeaderBytes caps the request header size.
 	MaxHeaderBytes int
+	// TLSCertFile and TLSKeyFile serve HTTPS directly (e.g. an mkcert
+	// certificate). Browsers need HTTPS on a LAN address for the camera,
+	// clipboard, OPFS and crypto.subtle.
+	TLSCertFile string
+	TLSKeyFile  string
+	// TLSSelfSigned (local mode only) serves HTTPS with a self-signed
+	// certificate kept in the data directory. Browsers show a warning once.
+	TLSSelfSigned bool
 }
 
 // Store contains persistence and local storage settings.
@@ -228,6 +250,9 @@ func Load() (Config, error) {
 			WriteTimeout:    l.duration("CLYP_HTTP_WRITE_TIMEOUT", DefaultHTTPWriteTimeout),
 			IdleTimeout:     l.duration("CLYP_HTTP_IDLE_TIMEOUT", DefaultHTTPIdleTimeout),
 			MaxHeaderBytes:  int(l.byteSize("CLYP_HTTP_MAX_HEADER_BYTES", DefaultHTTPMaxHeaderBytes)),
+			TLSCertFile:     strings.TrimSpace(envString("CLYP_TLS_CERT_FILE", "")),
+			TLSKeyFile:      strings.TrimSpace(envString("CLYP_TLS_KEY_FILE", "")),
+			TLSSelfSigned:   l.boolValue("CLYP_TLS_SELF_SIGNED", false),
 		},
 		Store: Store{
 			DataDir:     dataDir,
@@ -261,12 +286,44 @@ func Load() (Config, error) {
 		Worker: Worker{
 			HTTPAddr: l.workerHTTPAddr(),
 		},
+		LAN: l.lan(mode),
 	}
+	l.validateTLS(mode, cfg.HTTP)
 
 	if err := errors.Join(l.errs...); err != nil {
 		return Config{}, err
 	}
 	return cfg, nil
+}
+
+var mdnsNamePattern = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
+
+func (l *loader) lan(mode Mode) LAN {
+	local := mode == ModeLocal
+	lan := LAN{
+		Announce: l.boolValue("CLYP_LAN_ANNOUNCE", local),
+		MDNS:     l.boolValue("CLYP_MDNS", local),
+		MDNSName: strings.ToLower(strings.TrimSpace(envString("CLYP_MDNS_NAME", "clyp"))),
+	}
+	if !local && (lan.Announce || lan.MDNS) {
+		l.errs = append(l.errs, errors.New("CLYP_LAN_ANNOUNCE and CLYP_MDNS are only available in local mode"))
+	}
+	if !mdnsNamePattern.MatchString(lan.MDNSName) {
+		l.errs = append(l.errs, fmt.Errorf("CLYP_MDNS_NAME=%q: must be one DNS label (a-z, 0-9, hyphen)", lan.MDNSName))
+	}
+	return lan
+}
+
+func (l *loader) validateTLS(mode Mode, http HTTP) {
+	if (http.TLSCertFile == "") != (http.TLSKeyFile == "") {
+		l.errs = append(l.errs, errors.New("CLYP_TLS_CERT_FILE and CLYP_TLS_KEY_FILE must be set together"))
+	}
+	if http.TLSSelfSigned && http.TLSCertFile != "" {
+		l.errs = append(l.errs, errors.New("CLYP_TLS_SELF_SIGNED cannot be combined with CLYP_TLS_CERT_FILE"))
+	}
+	if http.TLSSelfSigned && mode != ModeLocal {
+		l.errs = append(l.errs, errors.New("CLYP_TLS_SELF_SIGNED is only available in local mode"))
+	}
 }
 
 func (l *loader) turn() TURN {
@@ -519,11 +576,12 @@ func (l *loader) intValue(key string, fallback int) int {
 
 func (l *loader) codeLength() int {
 	length := l.intValue("CLYP_CODE_LENGTH", DefaultCodeLength)
-	if length != DefaultCodeLength {
-		l.errs = append(l.errs, fmt.Errorf("CLYP_CODE_LENGTH must be %d; room and share codes use the same six-digit format", DefaultCodeLength))
-		return DefaultCodeLength
+	// 6 is the old setting (six random digits); it now means six digits plus a
+	// check digit, so existing deployments keep starting.
+	if length != DefaultCodeLength && length != DefaultCodeLength-1 {
+		l.errs = append(l.errs, fmt.Errorf("CLYP_CODE_LENGTH must be %d; room and share codes use six digits plus a check digit", DefaultCodeLength))
 	}
-	return length
+	return DefaultCodeLength
 }
 
 func (l *loader) byteSize(key string, fallback int64) int64 {

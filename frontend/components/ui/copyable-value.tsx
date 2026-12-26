@@ -3,6 +3,7 @@
 import { useId, useRef, useState, type ReactNode } from 'react'
 import { Check, Copy } from 'lucide-react'
 import { cn } from '@/lib/utils'
+import { formatAccessCode } from '@/lib/damm'
 
 interface CopyableValueProps {
   label: string
@@ -38,7 +39,7 @@ export function CopyableValue({ label, value, copyLabel = 'Copy', mono = true, l
     }
   }
 
-  const shown = large && value.length === 6 ? `${value.slice(0, 3)} ${value.slice(3)}` : value
+  const shown = large ? formatAccessCode(value) : value
 
   return (
     <div className="flex flex-col gap-2">

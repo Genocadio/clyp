@@ -1,6 +1,7 @@
 package rooms
 
 import (
+	"clyp.app/backend/internal/damm"
 	"context"
 	"crypto/rand"
 	"errors"
@@ -10,7 +11,6 @@ import (
 	"sync"
 	"time"
 
-	"clyp.app/backend/internal/access"
 	"clyp.app/backend/internal/capabilities"
 	"clyp.app/backend/internal/id"
 )
@@ -130,6 +130,10 @@ type Hub struct {
 	reserveLife    time.Duration
 	ticketLifetime time.Duration
 	codeInUse      func(context.Context, string) (bool, error)
+	joinWatchers   map[string]map[*joinWatcher]struct{}
+	// pendingWatchers follow a room's pending list before the host has a
+	// signaling socket (reservation stage), keyed by room ID.
+	pendingWatchers map[string]map[*pendingWatcher]struct{}
 }
 
 type Message struct {
@@ -142,6 +146,16 @@ type Message struct {
 	Candidate     *ICECandidate      `json:"candidate,omitempty"`
 	Relay         *RelayMeta         `json:"relay,omitempty"`
 	Telemetry     *TransferTelemetry `json:"telemetry,omitempty"`
+	// Key is the sender's ephemeral ECDH public key (type "key"), used for
+	// end-to-end encryption of relayed files and the emoji check. The server
+	// only forwards it.
+	Key string `json:"key,omitempty"`
+	// Auth is an HMAC of the sender's DTLS fingerprint under the end-to-end
+	// key (offer/answer), binding the direct path to the same keys.
+	Auth string `json:"auth,omitempty"`
+	// Requests is the room's pending join list (type "join_requests", server
+	// to client only).
+	Requests []JoinRequest `json:"requests,omitempty"`
 }
 
 type ICECandidate struct {
@@ -170,14 +184,16 @@ func NewHub(now func() time.Time, options ...Option) *Hub {
 		now = time.Now
 	}
 	hub := &Hub{
-		now:            now,
-		rooms:          make(map[string]*roomState),
-		codes:          make(map[[32]byte]string),
-		relays:         make(map[string]*relayStream),
-		relayWaiters:   make(map[string]chan struct{}),
-		roomLifetime:   defaultRoomLifetime,
-		reserveLife:    defaultReserveLife,
-		ticketLifetime: defaultTicketLife,
+		now:             now,
+		rooms:           make(map[string]*roomState),
+		codes:           make(map[[32]byte]string),
+		relays:          make(map[string]*relayStream),
+		relayWaiters:    make(map[string]chan struct{}),
+		joinWatchers:    make(map[string]map[*joinWatcher]struct{}),
+		pendingWatchers: make(map[string]map[*pendingWatcher]struct{}),
+		roomLifetime:    defaultRoomLifetime,
+		reserveLife:     defaultReserveLife,
+		ticketLifetime:  defaultTicketLife,
 	}
 	for _, option := range options {
 		option(hub)
@@ -201,7 +217,8 @@ func (h *Hub) Create(ctx context.Context) (Created, error) {
 		if err != nil {
 			return Created{}, err
 		}
-		code = fmt.Sprintf("%06d", n)
+		// Six random digits and a Damm check digit, so typos are caught client-side.
+		code, _ = damm.Append(fmt.Sprintf("%06d", n))
 		codeHash = capabilities.HashToken(code)
 		if _, exists := h.codes[codeHash]; exists {
 			code = ""
@@ -301,7 +318,7 @@ func (h *Hub) ActivateWithMode(roomID, participantToken, mode string) (Room, err
 				if member := state.participants[record.participantID]; member != nil {
 					record.request.Status = "approved"
 					record.request.Mode = mode
-					state.requests[requestID] = record
+					h.putRequestLocked(state, requestID, record)
 					member.approved = true
 					member.rejoinApproved = true
 					state.autoApproveFirst = false
@@ -457,7 +474,7 @@ func (h *Hub) SetPINHash(roomID, participantToken, pinHash string) error {
 			continue
 		}
 		record.request.Status = "rejected"
-		state.requests[requestID] = record
+		h.putRequestLocked(state, requestID, record)
 		if member := state.participants[record.participantID]; member != nil && !member.hasJoined {
 			member.close()
 			delete(state.participants, member.id)
@@ -503,7 +520,7 @@ func (h *Hub) BindCodeToLink(roomID, participantToken string) (string, error) {
 			continue
 		}
 		request.request.Status = "rejected"
-		state.requests[requestID] = request
+		h.putRequestLocked(state, requestID, request)
 		member := state.participants[request.participantID]
 		if member != nil && !member.hasJoined {
 			member.close()
@@ -599,7 +616,7 @@ func (h *Hub) Leave(roomID, participantToken string) error {
 	for requestID, record := range state.requests {
 		if record.participantID == member.id && record.request.Status == "pending" {
 			record.request.Status = "rejected"
-			state.requests[requestID] = record
+			h.putRequestLocked(state, requestID, record)
 		}
 	}
 	member.connected = false
@@ -625,6 +642,7 @@ func (h *Hub) Leave(roomID, participantToken string) error {
 				other.close()
 			}
 		}
+		h.roomGoneLocked(state)
 		delete(h.codes, state.codeHash)
 		delete(h.rooms, roomID)
 		return nil
@@ -671,7 +689,7 @@ func (h *Hub) RemoveParticipant(roomID, participantToken, participantID string) 
 	for requestID, record := range state.requests {
 		if record.participantID == participantID && record.request.Status == "pending" {
 			record.request.Status = "rejected"
-			state.requests[requestID] = record
+			h.putRequestLocked(state, requestID, record)
 		}
 	}
 	member.connected = false
@@ -685,268 +703,6 @@ func (h *Hub) RemoveParticipant(roomID, participantToken, participantID string) 
 		}
 	}
 	return nil
-}
-
-func (h *Hub) RequestJoin(code, pin string) (JoinRequest, string, string, error) {
-	return h.RequestJoinWithName(code, pin, "")
-}
-
-func (h *Hub) RequestJoinWithName(code, pin, requesterName string) (JoinRequest, string, string, error) {
-	now := h.now().UTC()
-	code = trimCode(code)
-	requesterName = sanitizeDisplayName(requesterName)
-	h.mu.Lock()
-	h.pruneLocked(now)
-	roomID := h.codes[capabilities.HashToken(code)]
-	state := h.rooms[roomID]
-	if state == nil || state.linkBinding || !now.Before(state.room.ExpiresAt) {
-		h.mu.Unlock()
-		return JoinRequest{}, "", "", ErrNotFound
-	}
-	pinHash := state.pinHash
-	h.mu.Unlock()
-
-	pinVerified := false
-	if pinHash != "" {
-		if pin == "" {
-			return JoinRequest{}, "", "", ErrPINRequired
-		}
-		matches, err := access.VerifyPIN(pin, pinHash)
-		if err != nil {
-			return JoinRequest{}, "", "", fmt.Errorf("rooms: verify PIN: %w", err)
-		}
-		if !matches {
-			return JoinRequest{}, "", "", ErrInvalidPIN
-		}
-		pinVerified = true
-	}
-
-	now = h.now().UTC()
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	h.pruneLocked(now)
-	state = h.rooms[roomID]
-	if state == nil || state.linkBinding || !now.Before(state.room.ExpiresAt) {
-		return JoinRequest{}, "", "", ErrNotFound
-	}
-	if state.pinHash != pinHash {
-		return JoinRequest{}, "", "", ErrPINChanged
-	}
-	return h.newJoinLocked(state, now, nil, requesterName, pinVerified)
-}
-
-func (h *Hub) RequestRejoin(roomID, participantToken string) (JoinRequest, string, error) {
-	now := h.now().UTC()
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	h.pruneLocked(now)
-	state := h.rooms[roomID]
-	if state == nil || !now.Before(state.room.ExpiresAt) {
-		return JoinRequest{}, "", ErrNotFound
-	}
-	member := h.findParticipantLocked(state, participantToken)
-	if member == nil || !member.approved || !member.hasJoined || member.connected {
-		return JoinRequest{}, "", ErrUnauthenticated
-	}
-	// Returning members who were already approved in this room rejoin without re-approval.
-	member.rejoinApproved = true
-	request, statusToken, _, err := h.newJoinLocked(state, now, member, "", false)
-	if err != nil {
-		return JoinRequest{}, "", err
-	}
-	record := state.requests[request.ID]
-	record.request.Status = "approved"
-	state.requests[request.ID] = record
-	return record.request, statusToken, nil
-}
-
-func (h *Hub) newJoinLocked(state *roomState, now time.Time, existing *participant, requesterName string, pinVerified bool) (JoinRequest, string, string, error) {
-	pending := 0
-	for _, record := range state.requests {
-		if record.request.Status == "pending" && now.Before(record.request.ExpiresAt) {
-			pending++
-		}
-	}
-	if pending >= maxPendingJoins {
-		return JoinRequest{}, "", "", ErrCapacity
-	}
-	participantID := ""
-	var participantToken string
-	var participantHash [32]byte
-	if existing != nil {
-		participantID = existing.id
-	} else {
-		if len(state.participants) >= maxParticipants {
-			return JoinRequest{}, "", "", ErrCapacity
-		}
-		var err error
-		participantID, err = id.New("par")
-		if err != nil {
-			return JoinRequest{}, "", "", err
-		}
-		participantToken, participantHash, err = capabilities.GenerateToken()
-		if err != nil {
-			return JoinRequest{}, "", "", err
-		}
-	}
-	requestID, err := id.New("jrn")
-	if err != nil {
-		return JoinRequest{}, "", "", err
-	}
-	statusToken, statusHash, err := capabilities.GenerateToken()
-	if err != nil {
-		return JoinRequest{}, "", "", err
-	}
-	expiresAt := now.Add(2 * time.Minute)
-	if state.room.ExpiresAt.Before(expiresAt) {
-		expiresAt = state.room.ExpiresAt
-	}
-	request := JoinRequest{
-		ID:            requestID,
-		RoomID:        state.room.ID,
-		Status:        "pending",
-		Mode:          state.mode,
-		RequesterName: requesterName,
-		CreatedAt:     now,
-		ExpiresAt:     expiresAt,
-	}
-	if existing == nil {
-		autoApprove := false
-		if state.active && pinVerified {
-			// A correct room PIN replaces sender approval.
-			autoApprove = true
-			request.Status = "approved"
-		} else if state.active && state.mode == "quick_send" {
-			connectedGuests := 0
-			for _, member := range state.participants {
-				if member.id != state.hostID && member.connected {
-					connectedGuests++
-				}
-			}
-			if connectedGuests == 0 {
-				autoApprove = true
-				request.Status = "approved"
-			}
-		} else if state.active && state.autoApproveFirst {
-			approvedGuests := 0
-			for _, member := range state.participants {
-				if member.id != state.hostID && member.approved {
-					approvedGuests++
-				}
-			}
-			if approvedGuests == 0 {
-				autoApprove = true
-				request.Status = "approved"
-				state.autoApproveFirst = false
-			}
-		}
-		state.participants[participantID] = &participant{
-			id:             participantID,
-			tokenHash:      participantHash,
-			approved:       autoApprove,
-			rejoinApproved: autoApprove,
-			outbound:       make(chan Message, outboundBuffer),
-			done:           make(chan struct{}),
-		}
-	}
-	state.requests[requestID] = joinRecord{request: request, participantID: participantID, statusHash: statusHash}
-	return request, statusToken, participantToken, nil
-}
-
-func (h *Hub) GetJoinStatus(requestID, statusToken string) (JoinRequest, error) {
-	now := h.now().UTC()
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	h.pruneLocked(now)
-	for _, state := range h.rooms {
-		record, ok := state.requests[requestID]
-		if !ok {
-			continue
-		}
-		if capabilities.HashToken(statusToken) != record.statusHash {
-			return JoinRequest{}, ErrUnauthenticated
-		}
-		if record.request.Status == "pending" && !now.Before(record.request.ExpiresAt) {
-			record.request.Status = "expired"
-			state.requests[requestID] = record
-		}
-		req := record.request
-		if state.mode != "" {
-			req.Mode = state.mode
-		}
-		return req, nil
-	}
-	return JoinRequest{}, ErrJoinNotFound
-}
-
-func (h *Hub) ListPending(roomID, participantToken string) ([]JoinRequest, error) {
-	now := h.now().UTC()
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	h.pruneLocked(now)
-	state := h.rooms[roomID]
-	if state == nil {
-		return nil, ErrNotFound
-	}
-	approver := h.findParticipantLocked(state, participantToken)
-	if approver == nil || !approver.approved || (state.active && !approver.connected) ||
-		(!state.active && approver.id != state.hostID) {
-		return nil, ErrUnauthenticated
-	}
-	result := make([]JoinRequest, 0)
-	for id, record := range state.requests {
-		if record.request.Status == "pending" && !now.Before(record.request.ExpiresAt) {
-			record.request.Status = "expired"
-			state.requests[id] = record
-		}
-		if record.request.Status == "pending" {
-			result = append(result, record.request)
-		}
-	}
-	return result, nil
-}
-
-func (h *Hub) DecideJoin(roomID, requestID, participantToken string, approve bool) (JoinRequest, error) {
-	now := h.now().UTC()
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	h.pruneLocked(now)
-	state := h.rooms[roomID]
-	if state == nil {
-		return JoinRequest{}, ErrNotFound
-	}
-	approver := h.findParticipantLocked(state, participantToken)
-	if approver == nil || !approver.approved || (state.active && !approver.connected) ||
-		(!state.active && approver.id != state.hostID) {
-		return JoinRequest{}, ErrUnauthenticated
-	}
-	record, ok := state.requests[requestID]
-	if !ok || record.request.Status != "pending" {
-		return JoinRequest{}, ErrJoinNotFound
-	}
-	if !now.Before(record.request.ExpiresAt) {
-		record.request.Status = "expired"
-		state.requests[requestID] = record
-		return record.request, ErrJoinConflict
-	}
-	member := state.participants[record.participantID]
-	if member == nil {
-		return JoinRequest{}, ErrJoinNotFound
-	}
-	if approve {
-		record.request.Status = "approved"
-		member.approved = true
-		member.rejoinApproved = true
-		state.active = true
-		state.room.ExpiresAt = now.Add(h.roomLifetime)
-	} else {
-		record.request.Status = "rejected"
-		if !member.hasJoined {
-			delete(state.participants, member.id)
-		}
-	}
-	state.requests[requestID] = record
-	return record.request, nil
 }
 
 func (h *Hub) ListParticipants(roomID, participantToken string) ([]ParticipantInfo, error) {
@@ -990,158 +746,6 @@ func (h *Hub) GetRoom(roomID, participantToken string) (Room, error) {
 	return room, nil
 }
 
-func (h *Hub) IssueTicket(roomID, participantToken string) (Ticket, error) {
-	now := h.now().UTC()
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	h.pruneLocked(now)
-	state := h.rooms[roomID]
-	if state == nil || !now.Before(state.room.ExpiresAt) {
-		return Ticket{}, ErrNotFound
-	}
-	if !state.active {
-		return Ticket{}, ErrInactive
-	}
-	member := h.findParticipantLocked(state, participantToken)
-	if member == nil || !member.approved {
-		return Ticket{}, ErrUnauthenticated
-	}
-	if member.connected {
-		return Ticket{}, ErrAlreadyConnected
-	}
-	ticketCount := 0
-	for _, ticket := range state.tickets {
-		if ticket.participantID == member.id && now.Before(ticket.expiresAt) {
-			ticketCount++
-		}
-	}
-	if ticketCount >= maxTicketsPerPeer {
-		return Ticket{}, ErrCapacity
-	}
-	token, hash, err := capabilities.GenerateToken()
-	if err != nil {
-		return Ticket{}, err
-	}
-	expiresAt := now.Add(h.ticketLifetime)
-	if state.room.ExpiresAt.Before(expiresAt) {
-		expiresAt = state.room.ExpiresAt
-	}
-	state.tickets[hash] = ticketRecord{participantID: member.id, expiresAt: expiresAt}
-	return Ticket{Token: token, ExpiresAt: expiresAt}, nil
-}
-
-func (h *Hub) join(roomID, token string) (*peer, error) {
-	now := h.now().UTC()
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	h.pruneLocked(now)
-	state := h.rooms[roomID]
-	if state == nil || !now.Before(state.room.ExpiresAt) {
-		return nil, ErrNotFound
-	}
-	hash := capabilities.HashToken(token)
-	record, ok := state.tickets[hash]
-	if !ok || !now.Before(record.expiresAt) {
-		return nil, ErrUnauthenticated
-	}
-	member := state.participants[record.participantID]
-	if member == nil || !member.approved || member.connected {
-		return nil, ErrUnauthenticated
-	}
-	delete(state.tickets, hash)
-	member.connected = true
-	member.hasJoined = true
-	member.rejoinApproved = true
-	p := &peer{roomID: roomID, participantID: member.id, participant: member}
-	member.enqueue(Message{Type: "peer_status", Status: "joined", ParticipantID: member.id})
-	for _, other := range state.participants {
-		if other.id == member.id || !other.connected {
-			continue
-		}
-		member.enqueue(Message{Type: "peer_status", Status: "joined", ParticipantID: other.id})
-		other.enqueue(Message{Type: "peer_status", Status: "joined", ParticipantID: member.id})
-	}
-	return p, nil
-}
-
-func (h *Hub) forward(peer *peer, message Message) error {
-	if message.From != "" || message.To == "" || message.ParticipantID != "" || message.Status != "" ||
-		message.Type == "peer_status" || message.Type == "authenticate" || message.Type == "" {
-		return ErrInvalidSignal
-	}
-	switch message.Type {
-	case "offer", "answer":
-		if message.SDP == "" || len(message.SDP) > 12<<10 || message.Candidate != nil || message.Relay != nil {
-			return ErrInvalidSignal
-		}
-	case "candidate":
-		if message.SDP != "" || message.Candidate == nil || len(message.Candidate.Candidate) > 2048 || message.Relay != nil {
-			return ErrInvalidSignal
-		}
-	case "relay_offer", "relay_ack":
-		if message.SDP != "" || message.Candidate != nil || message.Relay == nil ||
-			!validTransferID(message.Relay.TransferID) || len(message.Relay.Name) > 255 ||
-			len(message.Relay.ContentType) > 128 || len(message.Relay.SHA256) > 128 ||
-			message.Relay.Size < 0 || message.Relay.Size > maxRelayFileBytes || message.Relay.Offset < 0 {
-			return ErrInvalidSignal
-		}
-	default:
-		return ErrInvalidSignal
-	}
-	now := h.now().UTC()
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	state := h.rooms[peer.roomID]
-	if state == nil || !now.Before(state.room.ExpiresAt) {
-		return ErrInactive
-	}
-	sender := state.participants[peer.participantID]
-	target := state.participants[message.To]
-	if sender != peer.participant || !sender.connected || target == nil || !target.connected {
-		return ErrPeerUnavailable
-	}
-	if now.Sub(sender.windowFrom) >= time.Minute || sender.windowFrom.IsZero() {
-		sender.windowFrom = now
-		sender.windowUses = 0
-	}
-	sender.windowUses++
-	if sender.windowUses > maxMessagesMinute {
-		return ErrMessageLimit
-	}
-	message.From = sender.id
-	if !target.enqueue(message) {
-		return ErrBackpressure
-	}
-	return nil
-}
-
-func (h *Hub) detach(peer *peer) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	state := h.rooms[peer.roomID]
-	if state == nil {
-		peer.participant.close()
-		return
-	}
-	member := state.participants[peer.participantID]
-	if member != peer.participant {
-		peer.participant.close()
-		return
-	}
-	member.connected = false
-	member.rejoinApproved = true
-	member.upgradeReconnect = false
-	member.close()
-	member.closeOnce = sync.Once{}
-	member.outbound = make(chan Message, outboundBuffer)
-	member.done = make(chan struct{})
-	for _, other := range state.participants {
-		if other.connected {
-			other.enqueue(Message{Type: "peer_status", Status: "disconnected", ParticipantID: member.id})
-		}
-	}
-}
-
 func (h *Hub) pruneLocked(now time.Time) {
 	for id, state := range h.rooms {
 		if !now.Before(state.room.ExpiresAt) {
@@ -1158,7 +762,7 @@ func (h *Hub) pruneLocked(now time.Time) {
 				continue
 			}
 			record.request.Status = "expired"
-			state.requests[requestID] = record
+			h.putRequestLocked(state, requestID, record)
 			member := state.participants[record.participantID]
 			if member != nil && !member.hasJoined {
 				member.close()
@@ -1169,6 +773,7 @@ func (h *Hub) pruneLocked(now time.Time) {
 }
 
 func (h *Hub) deleteRoomLocked(id string, state *roomState) {
+	h.roomGoneLocked(state)
 	h.closeRoomRelaysLocked(id)
 	for _, member := range state.participants {
 		member.close()
@@ -1223,17 +828,16 @@ func cryptographicCode() (int, error) {
 	return int(n.Int64()) + 100000, nil
 }
 
+// trimCode returns code when it is a room code (seven digits, valid check digit).
 func trimCode(code string) string {
-	if len(code) != 6 {
+	if len(code) != RoomCodeLength || !damm.Valid(code) {
 		return ""
-	}
-	for _, r := range code {
-		if r < '0' || r > '9' {
-			return ""
-		}
 	}
 	return code
 }
+
+// RoomCodeLength is six random digits plus a Damm check digit.
+const RoomCodeLength = 7
 
 func sanitizeDisplayName(raw string) string {
 	cleaned := make([]rune, 0, 48)

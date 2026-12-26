@@ -3,6 +3,7 @@ import { IBM_Plex_Mono, IBM_Plex_Sans } from 'next/font/google'
 import { Providers } from '@/components/providers'
 import { SiteHeader } from '@/components/layout/site-header'
 import { HoverLabel } from '@/components/ui/hover-label'
+import { APP_BASE_PATH } from '@/lib/config/runtime-config'
 import { THEME_INIT_SCRIPT } from '@/lib/theme'
 import './globals.css'
 
@@ -23,7 +24,7 @@ const plexMono = IBM_Plex_Mono({
 const SITE_URL = 'https://clyp.app'
 const SITE_TITLE = 'Clyp: share files and notes without an account'
 const SITE_DESCRIPTION =
-  'Share files and notes directly peer-to-peer or via short-lived links with a 6-digit code. No account required.'
+  'Share files and notes directly peer-to-peer or via short-lived links with a short code. No account required.'
 
 export const metadata: Metadata = {
   metadataBase: new URL(SITE_URL),
@@ -38,15 +39,6 @@ export const metadata: Metadata = {
   publisher: 'Geno Yves Cadiot',
   alternates: {
     canonical: '/',
-  },
-  manifest: '/site.webmanifest',
-  icons: {
-    icon: [
-      { url: '/favicon.svg?v=2', type: 'image/svg+xml' },
-      { url: '/favicon.ico', sizes: '32x32', media: '(prefers-color-scheme: light)' },
-      { url: '/favicon-dark.ico', sizes: '32x32', media: '(prefers-color-scheme: dark)' },
-    ],
-    apple: [{ url: '/apple-touch-icon.png', sizes: '180x180', type: 'image/png' }],
   },
   appleWebApp: {
     capable: true,
@@ -94,6 +86,15 @@ export default function RootLayout({
 }>) {
   return (
     <html lang="en" suppressHydrationWarning className={`${plexSans.variable} ${plexMono.variable} bg-background`}>
+      <head>
+        {/* Rendered by hand so every link carries the /clyp/ mount path. The manifest's
+            relative start_url, scope and share_target resolve against its URL. */}
+        <link rel="manifest" href={`${APP_BASE_PATH}/site.webmanifest`} />
+        <link rel="icon" href={`${APP_BASE_PATH}/favicon.svg?v=2`} type="image/svg+xml" />
+        <link rel="icon" href={`${APP_BASE_PATH}/favicon.ico`} sizes="32x32" media="(prefers-color-scheme: light)" />
+        <link rel="icon" href={`${APP_BASE_PATH}/favicon-dark.ico`} sizes="32x32" media="(prefers-color-scheme: dark)" />
+        <link rel="apple-touch-icon" href={`${APP_BASE_PATH}/apple-touch-icon.png`} sizes="180x180" type="image/png" />
+      </head>
       <body className="fixed inset-0 flex flex-col overflow-hidden font-sans antialiased">
         <script dangerouslySetInnerHTML={{ __html: THEME_INIT_SCRIPT }} />
         <Providers>

@@ -1,6 +1,7 @@
 package config
 
 import (
+	"strings"
 	"testing"
 	"time"
 )
@@ -39,6 +40,12 @@ var envKeys = []string{
 	"CLYP_TURN_URLS",
 	"CLYP_TURN_SHARED_SECRET",
 	"CLYP_TURN_CREDENTIAL_LIFETIME",
+	"CLYP_TLS_CERT_FILE",
+	"CLYP_TLS_KEY_FILE",
+	"CLYP_TLS_SELF_SIGNED",
+	"CLYP_LAN_ANNOUNCE",
+	"CLYP_MDNS",
+	"CLYP_MDNS_NAME",
 }
 
 func clearEnv(t *testing.T) {
@@ -81,8 +88,8 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.Storage.Driver != "filesystem" {
 		t.Errorf("Storage.Driver = %q, want filesystem", cfg.Storage.Driver)
 	}
-	if cfg.Limits.CodeLength != 6 {
-		t.Errorf("CodeLength = %d, want 6", cfg.Limits.CodeLength)
+	if cfg.Limits.CodeLength != 7 {
+		t.Errorf("CodeLength = %d, want 7", cfg.Limits.CodeLength)
 	}
 	if cfg.Limits.MaxFileSize != DefaultMaxFileSize {
 		t.Errorf("MaxFileSize = %d, want %d", cfg.Limits.MaxFileSize, DefaultMaxFileSize)
@@ -103,7 +110,19 @@ func TestLoadRejectsNonSixDigitCodeLength(t *testing.T) {
 	t.Setenv("CLYP_CODE_LENGTH", "8")
 
 	if _, err := Load(); err == nil {
-		t.Fatal("Load() error = nil, want rejection of non-six-digit codes")
+		t.Fatal("Load() error = nil, want rejection of other code lengths")
+	}
+}
+
+func TestLoadReadsLegacySixAsSevenDigitCodes(t *testing.T) {
+	clearEnv(t)
+	t.Setenv("CLYP_CODE_LENGTH", "6")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.Limits.CodeLength != 7 {
+		t.Fatalf("CodeLength = %d, want 7 (six digits plus a check digit)", cfg.Limits.CodeLength)
 	}
 }
 
@@ -235,5 +254,79 @@ func TestParseByteSize(t *testing.T) {
 
 	if _, err := parseByteSize("-1MB"); err == nil {
 		t.Error("parseByteSize(-1MB) error = nil, want error")
+	}
+}
+
+func TestLoadLANDefaultsOnInLocalMode(t *testing.T) {
+	clearEnv(t)
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.LAN.Announce || !cfg.LAN.MDNS || cfg.LAN.MDNSName != "clyp" {
+		t.Fatalf("LAN = %+v, want announce and mDNS on as clyp", cfg.LAN)
+	}
+	if cfg.HTTP.TLSSelfSigned || cfg.HTTP.TLSCertFile != "" {
+		t.Fatalf("TLS must be off by default: %+v", cfg.HTTP)
+	}
+}
+
+// validCloudEnv is the minimum environment for a cloud config that loads.
+func validCloudEnv() map[string]string {
+	return map[string]string{
+		"CLYP_MODE": "cloud", "CLYP_DATABASE_URL": "postgres://x",
+		"CLYP_S3_ENDPOINT": "http://minio:9000", "CLYP_S3_BUCKET": "b", "CLYP_S3_ACCESS_KEY": "a", "CLYP_S3_SECRET_KEY": "s",
+		"CLYP_CODE_HMAC_KEY": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+	}
+}
+
+func withEnv(base map[string]string, extra map[string]string) map[string]string {
+	out := map[string]string{}
+	for k, v := range base {
+		out[k] = v
+	}
+	for k, v := range extra {
+		out[k] = v
+	}
+	return out
+}
+
+func TestLoadLANSettingsAreValidated(t *testing.T) {
+	cases := map[string]struct {
+		env  map[string]string
+		want string
+	}{
+		"bad mDNS name":             {map[string]string{"CLYP_MDNS_NAME": "my clyp.local"}, "CLYP_MDNS_NAME"},
+		"cert without key":          {map[string]string{"CLYP_TLS_CERT_FILE": "cert.pem"}, "must be set together"},
+		"self-signed with files":    {map[string]string{"CLYP_TLS_SELF_SIGNED": "true", "CLYP_TLS_CERT_FILE": "c.pem", "CLYP_TLS_KEY_FILE": "k.pem"}, "cannot be combined"},
+		"mDNS in cloud mode":        {withEnv(validCloudEnv(), map[string]string{"CLYP_MDNS": "true"}), "only available in local mode"},
+		"self-signed in cloud mode": {withEnv(validCloudEnv(), map[string]string{"CLYP_TLS_SELF_SIGNED": "true"}), "only available in local mode"},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			clearEnv(t)
+			t.Setenv("CLYP_CODE_HMAC_KEY", "")
+			for key, value := range tc.env {
+				t.Setenv(key, value)
+			}
+			_, err := Load()
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err = %v, want it to mention %q", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestLoadCloudLeavesLANOff(t *testing.T) {
+	clearEnv(t)
+	for key, value := range validCloudEnv() {
+		t.Setenv(key, value)
+	}
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.LAN.Announce || cfg.LAN.MDNS {
+		t.Fatalf("cloud LAN = %+v, want off", cfg.LAN)
 	}
 }

@@ -7,6 +7,7 @@ package access
 
 import (
 	"bytes"
+	"clyp.app/backend/internal/damm"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
@@ -74,9 +75,10 @@ func (m *CodeManager) CurrentVersion() int {
 }
 
 // Generate creates a new random numeric code and its lookup value under the
-// current key version.
+// current key version. The last digit is a Damm check digit, so clients can
+// catch a mistyped code before asking the server.
 func (m *CodeManager) Generate() (string, Lookup, error) {
-	code := make([]byte, m.length)
+	code := make([]byte, m.length-1)
 	for i := range code {
 		n, err := rand.Int(rand.Reader, big.NewInt(10))
 		if err != nil {
@@ -85,15 +87,18 @@ func (m *CodeManager) Generate() (string, Lookup, error) {
 		code[i] = byte('0' + n.Int64())
 	}
 
-	value := string(code)
+	value, ok := damm.Append(string(code))
+	if !ok {
+		return "", Lookup{}, ErrInvalidCode
+	}
 	return value, m.lookup(value, m.current), nil
 }
 
 // Lookups returns the HMAC lookup values for every retained key version,
-// current version first. It accepts both the configured length and the six-digit
-// room-code length so reserved sender codes can become share access codes.
-// Eight-digit values remain accepted for resolving codes issued before the
-// service adopted a shared six-digit format.
+// current version first. It accepts codes of the configured length with a
+// valid check digit (room codes become share access codes, so both use it).
+// Six- and eight-digit values remain accepted for codes issued before the
+// check digit.
 func (m *CodeManager) Lookups(code string) ([]Lookup, error) {
 	code = strings.TrimSpace(code)
 	if !m.validCode(code) && !validSixDigitCode(code) && !validEightDigitCode(code) {
@@ -121,10 +126,10 @@ func (m *CodeManager) Lookups(code string) ([]Lookup, error) {
 	return lookups, nil
 }
 
-// LookupValue derives the current-version lookup for a reserved six-digit code.
+// LookupValue derives the current-version lookup for a reserved room code.
 func (m *CodeManager) LookupValue(code string) (Lookup, error) {
 	code = strings.TrimSpace(code)
-	if !validSixDigitCode(code) {
+	if !m.validCode(code) {
 		return Lookup{}, ErrInvalidCode
 	}
 	return m.lookup(code, m.current), nil
@@ -140,15 +145,7 @@ func (m *CodeManager) lookup(code string, version int) Lookup {
 }
 
 func (m *CodeManager) validCode(code string) bool {
-	if len(code) != m.length {
-		return false
-	}
-	for i := 0; i < len(code); i++ {
-		if code[i] < '0' || code[i] > '9' {
-			return false
-		}
-	}
-	return true
+	return len(code) == m.length && damm.Valid(code)
 }
 
 func validSixDigitCode(code string) bool {

@@ -10,6 +10,7 @@ import { Switch } from '@/components/ui/switch'
 import { TextField } from '@/components/ui/field'
 import { formatBytes } from '@/lib/format'
 import { appPath } from '@/lib/config/runtime-config'
+import { takeSharedContent } from '@/lib/share-target'
 import type { RoomJoinRequest } from '@/lib/api/types'
 import { useNearby, type NearbyDevice } from '@/lib/nearby/nearby-context'
 import { useSessionUi } from '@/lib/session/session-ui-context'
@@ -105,6 +106,7 @@ export function ComposeForm({
   const linkPressTimer = useRef<number | null>(null)
   const suppressSubmitTimer = useRef<number | null>(null)
   const linkTriggeredByHold = useRef(false)
+  const sharedHandled = useRef(false)
   const [mode, setMode] = useState<SendMode>('files')
   const [files, setFiles] = useState<File[]>([])
   const [noteText, setNoteText] = useState('')
@@ -128,6 +130,39 @@ export function ComposeForm({
   useEffect(() => {
     setHasComposeContent(hasContent)
   }, [hasContent, setHasComposeContent])
+
+  // Files or text shared to the installed app from another app (see public/sw.js).
+  useEffect(() => {
+    if (sharedHandled.current) return
+    sharedHandled.current = true
+    const params = new URLSearchParams(window.location.search)
+    const shared = params.get('shared')
+    if (!shared) return
+    params.delete('shared')
+    const query = params.toString()
+    window.history.replaceState(
+      window.history.state,
+      '',
+      `${window.location.pathname}${query ? `?${query}` : ''}${window.location.hash}`,
+    )
+    if (shared === 'failed') {
+      setErrors({ content: 'The shared items could not be received. Try sharing again.' })
+      return
+    }
+    void takeSharedContent()
+      .then((content) => {
+        if (!content) return
+        if (content.files.length > 0) {
+          // Files mode hides the note, so shared text travels as a visible .txt file.
+          const extra = content.text ? [new File([content.text], 'Shared text.txt', { type: 'text/plain' })] : []
+          setFiles((current) => [...current, ...content.files, ...extra])
+        } else if (content.text) {
+          setNoteText((current) => (current ? `${current}\n${content.text}` : content.text))
+          setMode('note')
+        }
+      })
+      .catch(() => undefined)
+  }, [])
 
   useEffect(() => () => {
     setHasComposeContent(false)

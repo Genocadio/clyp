@@ -3,6 +3,7 @@ package rooms
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -27,8 +28,14 @@ func TestRoomJoinRequiresApprovalAndRelaysBetweenMultipleParticipants(t *testing
 	if err != nil {
 		t.Fatalf("Create() error = %v", err)
 	}
-	if len(created.Room.Code) != 6 {
-		t.Fatalf("room code length = %d, want 6", len(created.Room.Code))
+	if len(created.Room.Code) != RoomCodeLength || trimCode(created.Room.Code) == "" {
+		t.Fatalf("room code = %q, want six digits plus a valid check digit", created.Room.Code)
+	}
+	// A typo in the code (one digit off, or two swapped) never reaches a room.
+	typo := []byte(created.Room.Code)
+	typo[2] = '0' + (typo[2]-'0'+1)%10
+	if _, _, _, err := hub.RequestJoin(string(typo), ""); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("RequestJoin(typo) error = %v, want ErrNotFound", err)
 	}
 	if _, err := hub.Activate(created.Room.ID, created.ParticipantToken); err != nil {
 		t.Fatalf("Activate() error = %v", err)
@@ -95,6 +102,41 @@ func TestRoomJoinRequiresApprovalAndRelaysBetweenMultipleParticipants(t *testing
 	}
 	if err := hub.forward(host, Message{Type: "offer", To: participant.participantID, From: "forged", SDP: "v=0"}); !errors.Is(err, ErrInvalidSignal) {
 		t.Fatalf("forward(spoofed sender) error = %v, want ErrInvalidSignal", err)
+	}
+
+	// End-to-end key exchange and DTLS binding pass through untouched.
+	key := "BL" + strings.Repeat("A", 85)
+	if err := hub.forward(host, Message{Type: "key", To: participant.participantID, Key: key}); err != nil {
+		t.Fatalf("forward(key) error = %v", err)
+	}
+	if got := <-participant.participant.outbound; got.Type != "key" || got.Key != key || got.From != host.participantID {
+		t.Fatalf("participant received %#v", got)
+	}
+	if err := hub.forward(host, Message{Type: "offer", To: participant.participantID, SDP: "v=0", Auth: "tag_-1"}); err != nil {
+		t.Fatalf("forward(offer with auth) error = %v", err)
+	}
+	if got := <-participant.participant.outbound; got.Auth != "tag_-1" {
+		t.Fatalf("participant received %#v", got)
+	}
+	sealed := &RelayMeta{TransferID: "transfer-1", Size: 10, Sealed: "c2VhbGVk"}
+	if err := hub.forward(host, Message{Type: "relay_offer", To: participant.participantID, Relay: sealed}); err != nil {
+		t.Fatalf("forward(sealed relay offer) error = %v", err)
+	}
+	<-participant.participant.outbound
+	for name, bad := range map[string]Message{
+		"empty key":          {Type: "key", To: participant.participantID},
+		"long key":           {Type: "key", To: participant.participantID, Key: strings.Repeat("A", maxKeyChars+1)},
+		"key with newline":   {Type: "key", To: participant.participantID, Key: "AAAA\nBBBB"},
+		"key with sdp":       {Type: "key", To: participant.participantID, Key: key, SDP: "v=0"},
+		"key on candidate":   {Type: "candidate", To: participant.participantID, Candidate: &ICECandidate{Candidate: "c"}, Key: key},
+		"auth on candidate":  {Type: "candidate", To: participant.participantID, Candidate: &ICECandidate{Candidate: "c"}, Auth: "x"},
+		"auth with bad char": {Type: "offer", To: participant.participantID, SDP: "v=0", Auth: "a+b"},
+		"sealed too long": {Type: "relay_offer", To: participant.participantID,
+			Relay: &RelayMeta{TransferID: "transfer-1", Sealed: strings.Repeat("A", maxSealedChars+1)}},
+	} {
+		if err := hub.forward(host, bad); !errors.Is(err, ErrInvalidSignal) {
+			t.Errorf("forward(%s) error = %v, want ErrInvalidSignal", name, err)
+		}
 	}
 }
 

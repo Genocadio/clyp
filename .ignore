@@ -1,0 +1,59 @@
+# Agent context filter — read by ripgrep (Claude Code, OpenCode, Freebuff, Codex)
+# Complements .gitignore by hiding tracked lockfiles, build outputs, media, and secrets.
+
+# --- Build, Cache & Dependencies ---
+frontend/node_modules/
+frontend/.next/
+frontend/out/
+frontend/dist/
+frontend/coverage/
+frontend/playwright-report/
+frontend/test-results/
+backend/bin/
+backend/dist/
+**/node_modules/
+**/.next/
+**/coverage/
+**/.cache/
+
+# --- IDE, VCS & Local Agent State ---
+.git/
+.idea/
+.vscode/
+.freebuff/
+**/.DS_Store
+
+# --- Lockfiles & Build Info ---
+**/*.lock
+frontend/bun.lock
+backend/go.sum
+**/*.tsbuildinfo
+**/*.min.js
+**/*.min.css
+**/*.map
+
+# --- Local DBs & Binary Assets ---
+**/*.db
+**/*.sqlite
+**/*.sqlite3
+**/*.png
+**/*.jpg
+**/*.jpeg
+**/*.webp
+**/*.gif
+**/*.ico
+**/*.pdf
+**/*.zip
+**/*.woff
+**/*.woff2
+**/*.ttf
+
+# --- Secrets ---
+**/.env
+**/.env.*
+!**/.env.example
+!**/.env.prod.example
+**/*.pem
+**/*.key
+**/*.p12
+**/*.jks

@@ -9,6 +9,7 @@ import { useApi } from '@/lib/api/api-context'
 import { ApiError } from '@/lib/api/client'
 import type { RecipientSession } from '@/lib/api/types'
 import { formatShortDateTime } from '@/lib/format'
+import { DownloadAllButton } from './download-all-button'
 import { DownloadItem } from './download-item'
 
 const ENDED_CODES = new Set(['session_expired', 'invalid_credentials', 'missing_credentials', 'share_unavailable'])
@@ -49,6 +50,8 @@ export function RecipientItems({ session, onEnd }: RecipientItemsProps) {
           ) : null}
         </div>
       ) : null}
+
+      {data && data.items.length > 1 ? <DownloadAllButton items={data.items} token={token} /> : null}
 
       {data && data.items.length > 0 ? (
         <ul aria-label="Shared items" className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto">

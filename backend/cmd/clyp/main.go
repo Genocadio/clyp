@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -227,7 +228,7 @@ func run() error {
 		Logger:       logger,
 		Web:          webHandler,
 		StorageProxy: storageProxy,
-		Health: handlers.Health(),
+		Health:       handlers.Health(),
 		Ready: handlers.Ready(logger, 0,
 			handlers.Check{Name: "database", Probe: store.Ping},
 			handlers.Check{Name: "storage", Probe: func(ctx context.Context) error {
@@ -312,6 +313,8 @@ func run() error {
 		RequestRoomJoin:         roomHandlers.RequestJoin,
 		RequestRoomJoinThrottle: throttle.PerIP("rooms.join", perMinute(cfg.RateLimits.RoomJoinsPerMinute)),
 		RoomJoinStatus:          roomHandlers.JoinStatus,
+		RoomJoinEvents:          roomHandlers.JoinEvents,
+		RoomPendingEvents:       roomHandlers.PendingEvents,
 		RequestRoomRejoin:       roomHandlers.RequestRejoin,
 		ListRoomJoins:           roomHandlers.ListPending,
 		ApproveRoomJoin:         roomHandlers.DecideJoin(true),
@@ -330,8 +333,13 @@ func run() error {
 	// Deadlines bound how long one client can hold a connection, so a slow or
 	// stalled peer cannot exhaust the server. WebSocket transfers are upgraded
 	// and use their own read and write deadlines after the handshake.
+	lanSrv, err := prepareLAN(cfg, logger)
+	if err != nil {
+		return err
+	}
 	server := &http.Server{
 		Addr:              cfg.HTTP.Addr,
+		TLSConfig:         lanSrv.tlsConfig,
 		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       cfg.HTTP.ReadTimeout,
@@ -343,10 +351,21 @@ func run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	// Listen before announcing LAN URLs, so a port in use fails first.
+	listener, err := net.Listen("tcp", cfg.HTTP.Addr)
+	if err != nil {
+		return err
+	}
 	errCh := make(chan error, 1)
 	go func() {
-		logger.Info("http server listening", "addr", cfg.HTTP.Addr, "mode", cfg.Mode)
-		errCh <- server.ListenAndServe()
+		logger.Info("http server listening", "addr", cfg.HTTP.Addr, "mode", cfg.Mode, "scheme", lanSrv.scheme)
+		errCh <- lanSrv.serve(server, listener)
+	}()
+	waitLAN := startLAN(ctx, cfg, lanSrv, logger)
+	// Cancel first so the mDNS goodbye is sent, then give it a moment to leave.
+	defer func() {
+		stop()
+		waitLAN()
 	}()
 
 	select {

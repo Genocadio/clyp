@@ -2,6 +2,7 @@ package service_test
 
 import (
 	"bytes"
+	"clyp.app/backend/internal/damm"
 	"context"
 	"errors"
 	"path/filepath"
@@ -40,7 +41,7 @@ func newHarnessWith(t *testing.T, limits accessservice.Limits) (dbpkg.Store, *ac
 		}
 	})
 
-	manager, err := access.NewCodeManager(6, 1, map[int][]byte{1: bytes.Repeat([]byte{0x11}, 32)})
+	manager, err := access.NewCodeManager(7, 1, map[int][]byte{1: bytes.Repeat([]byte{0x11}, 32)})
 	if err != nil {
 		t.Fatalf("NewCodeManager() error = %v", err)
 	}
@@ -98,8 +99,8 @@ func TestIssueAndResolveCode(t *testing.T) {
 	if err != nil {
 		t.Fatalf("IssueCode() error = %v", err)
 	}
-	if len(issued.Plaintext) != 6 {
-		t.Fatalf("code length = %d, want 6", len(issued.Plaintext))
+	if len(issued.Plaintext) != 7 || !damm.Valid(issued.Plaintext) {
+		t.Fatalf("code = %q, want six digits plus a valid check digit", issued.Plaintext)
 	}
 	for _, r := range issued.Plaintext {
 		if r < '0' || r > '9' {
@@ -131,32 +132,43 @@ func TestIssueAndResolveCode(t *testing.T) {
 	}
 }
 
-func TestReservedSixDigitCodeCanBeBoundAndReusedAfterExpiry(t *testing.T) {
+func TestReservedRoomCodeCanBeBoundAndReusedAfterExpiry(t *testing.T) {
 	ctx := context.Background()
 	store, svc, now := newHarness(t)
 	share := newActiveShare(t, ctx, store, *now)
 
-	issued, err := svc.IssueCodeWithPlaintext(ctx, share.ID, "123456")
+	issued, err := svc.IssueCodeWithPlaintext(ctx, share.ID, "1234566")
 	if err != nil {
 		t.Fatalf("IssueCodeWithPlaintext() error = %v", err)
 	}
-	if issued.Plaintext != "123456" {
-		t.Fatalf("issued code = %q, want 123456", issued.Plaintext)
+	if issued.Plaintext != "1234566" {
+		t.Fatalf("issued code = %q, want 1234566", issued.Plaintext)
 	}
-	resolved, err := svc.Resolve(ctx, "123456", "client")
+	resolved, err := svc.Resolve(ctx, "1234566", "client")
 	if err != nil || resolved.Share.ID != share.ID {
 		t.Fatalf("Resolve(bound code) = %#v, %v", resolved, err)
 	}
-	if inUse, err := svc.CodeInUse(ctx, "123456"); err != nil || !inUse {
+	if inUse, err := svc.CodeInUse(ctx, "1234566"); err != nil || !inUse {
 		t.Fatalf("CodeInUse(active) = %v, %v; want true", inUse, err)
 	}
 
 	*now = now.Add(11 * time.Minute)
-	if inUse, err := svc.CodeInUse(ctx, "123456"); err != nil || inUse {
+	if inUse, err := svc.CodeInUse(ctx, "1234566"); err != nil || inUse {
 		t.Fatalf("CodeInUse(expired) = %v, %v; want false", inUse, err)
 	}
 	if _, err := store.Access().GetCodeByID(ctx, issued.Code.ID); !errors.Is(err, access.ErrNotFound) {
 		t.Fatalf("expired code lookup error = %v, want access.ErrNotFound", err)
+	}
+}
+
+func TestReservedCodeNeedsValidCheckDigit(t *testing.T) {
+	ctx := context.Background()
+	store, svc, now := newHarness(t)
+	share := newActiveShare(t, ctx, store, *now)
+	for _, bad := range []string{"123456", "1234567", "1234656"} { // legacy length, wrong check digit, transposition
+		if _, err := svc.IssueCodeWithPlaintext(ctx, share.ID, bad); err == nil {
+			t.Errorf("IssueCodeWithPlaintext(%q) error = nil, want rejection", bad)
+		}
 	}
 }
 

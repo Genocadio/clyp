@@ -81,6 +81,25 @@ The default mode is `local`: SQLite at `data/clyp.db` and filesystem objects
 under `data/`. Cloud mode defaults to S3-compatible storage and requires
 `CLYP_DATABASE_URL`, `CLYP_CODE_HMAC_KEY`, and the S3 settings below.
 
+### Using local mode from other devices on the same network
+
+At startup, local mode prints the machine's LAN URLs and a QR code (when run in a
+terminal), and answers mDNS for `clyp.local`. A phone on the same Wi-Fi can scan
+the code and use the laptop as its Clyp server with no internet connection.
+
+Browsers only allow the camera (QR scanning), clipboard and OPFS on HTTPS or
+`localhost`, so serve HTTPS for other devices:
+
+```sh
+CLYP_TLS_SELF_SIGNED=true CLYP_WEB_DIR=../frontend/out go run ./cmd/clyp
+```
+
+Each device shows a certificate warning once; compare the SHA-256 fingerprint the
+server prints. To avoid the warning, use a certificate the devices trust (e.g.
+`mkcert clyp.local 192.168.1.23`, with the mkcert root installed on the phone) via
+`CLYP_TLS_CERT_FILE` and `CLYP_TLS_KEY_FILE`. Guest and hotspot networks that
+isolate clients block all of this.
+
 ## Configuration
 
 | Variable | Default | Notes |
@@ -90,6 +109,11 @@ under `data/`. Cloud mode defaults to S3-compatible storage and requires
 | `CLYP_HTTP_SHUTDOWN_TIMEOUT` | `10s` | Graceful shutdown timeout |
 | `CLYP_HTTP_READ_TIMEOUT` | `5m` | Bound on reading one request, body included |
 | `CLYP_HTTP_WRITE_TIMEOUT` | `5m` | Bound on writing one response, streamed downloads included |
+| `CLYP_TLS_CERT_FILE` / `CLYP_TLS_KEY_FILE` | — | Serve HTTPS directly with this certificate (e.g. from mkcert); set both |
+| `CLYP_TLS_SELF_SIGNED` | `false` | Local mode only: serve HTTPS with a self-signed certificate kept in `$CLYP_DATA_DIR/tls/`, renewed when LAN addresses change |
+| `CLYP_LAN_ANNOUNCE` | `true` in local mode | Print LAN URLs and a QR code at startup (local mode only) |
+| `CLYP_MDNS` | `true` in local mode | Answer mDNS for `<CLYP_MDNS_NAME>.local` and advertise `_http._tcp`/`_https._tcp` (local mode only) |
+| `CLYP_MDNS_NAME` | `clyp` | mDNS host label; pick another when two servers share a network |
 | `CLYP_HTTP_IDLE_TIMEOUT` | `2m` | Bound on an idle kept-alive connection |
 | `CLYP_HTTP_MAX_HEADER_BYTES` | `64KB` | Request header size cap; larger requests get `431` |
 | `CLYP_DATA_DIR` | `data` | Local data directory |
@@ -108,7 +132,7 @@ under `data/`. Cloud mode defaults to S3-compatible storage and requires
 | `CLYP_DEFAULT_SHARE_LIFETIME` | `2h` | Default expiration |
 | `CLYP_MAX_SHARE_LIFETIME` | `24h` | Hard maximum |
 | `CLYP_UPLOAD_WINDOW` | `1h` | Pending-upload deadline |
-| `CLYP_CODE_LENGTH` | `6` | Room and share codes use six digits; other values are rejected |
+| `CLYP_CODE_LENGTH` | `7` | Room and share codes are six random digits plus a Damm check digit, which catches any single mistyped digit or swapped neighbours before a request is sent. `6` (the old setting) is read as `7`; other values are rejected. Six-digit codes issued earlier still resolve until their shares expire |
 | `CLYP_CODE_DISCOVERY_LIFETIME` | `10m` | Code discovery window |
 | `CLYP_PENDING_ACCESS_LIFETIME` | `5m` | Pending approval window |
 | `CLYP_MAX_CONCURRENT_UPLOADS` | `3` | Per share |

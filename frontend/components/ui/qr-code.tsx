@@ -7,12 +7,15 @@ interface QrCodeProps {
   value: string
   alt: string
   size?: number
+  /** Error correction; long codes (offline connection codes) scan better at 'L'. */
+  level?: 'L' | 'M' | 'Q' | 'H'
 }
 
 /** Dark modules on a light card so the code scans reliably in dark mode. */
-export function QrCode({ value, alt, size = 208 }: QrCodeProps) {
-  const { data, error } = useSWR(['qr-code', value, size] as const, ([, text, pixels]) =>
+export function QrCode({ value, alt, size = 208, level = 'M' }: QrCodeProps) {
+  const { data, error } = useSWR(['qr-code', value, size, level] as const, ([, text, pixels, ecl]) =>
     QRCode.toDataURL(text, {
+      errorCorrectionLevel: ecl,
       margin: 0,
       width: pixels,
       color: { dark: '#0a0e13', light: '#f5f8f7' },

@@ -14,9 +14,6 @@ const nextConfig = {
   trailingSlash: true,
   basePath,
   allowedDevOrigins,
-  typescript: {
-    ignoreBuildErrors: true,
-  },
   images: {
     unoptimized: true,
   },

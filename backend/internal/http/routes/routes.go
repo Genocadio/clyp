@@ -113,6 +113,8 @@ type Deps struct {
 	RequestRoomJoin         http.HandlerFunc
 	RequestRoomJoinThrottle func(http.Handler) http.Handler
 	RoomJoinStatus          http.HandlerFunc
+	RoomJoinEvents          http.HandlerFunc
+	RoomPendingEvents       http.HandlerFunc
 	RequestRoomRejoin       http.HandlerFunc
 	ListRoomJoins           http.HandlerFunc
 	ApproveRoomJoin         http.HandlerFunc
@@ -347,11 +349,17 @@ func New(d Deps) http.Handler {
 		if d.RoomJoinStatus != nil {
 			r.Get("/rooms/join-requests/{requestID}", d.RoomJoinStatus)
 		}
+		if d.RoomJoinEvents != nil {
+			r.Get("/rooms/join-requests/{requestID}/events", d.RoomJoinEvents)
+		}
 		if d.RequestRoomRejoin != nil {
 			r.Post("/rooms/{roomID}/rejoin-requests", d.RequestRoomRejoin)
 		}
 		if d.ListRoomJoins != nil {
 			r.Get("/rooms/{roomID}/join-requests", d.ListRoomJoins)
+		}
+		if d.RoomPendingEvents != nil {
+			r.Get("/rooms/{roomID}/join-requests/events", d.RoomPendingEvents)
 		}
 		if d.ApproveRoomJoin != nil {
 			r.Post("/rooms/{roomID}/join-requests/{requestID}/approve", d.ApproveRoomJoin)

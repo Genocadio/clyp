@@ -8,6 +8,7 @@ import { formatBytes } from '@/lib/format'
 import { clearRoomFiles } from '@/lib/session/room-file-storage'
 import { useSessionUi } from '@/lib/session/session-ui-context'
 import { useLiveRoom, type ReceivedLiveFile } from '@/features/create/use-live-room'
+import { PeerSecurityStrip } from '@/features/create/live-room/peer-security'
 
 interface QuickReceivePanelProps {
   roomID: string
@@ -34,7 +35,7 @@ export function QuickReceivePanel({
   onDone,
 }: QuickReceivePanelProps) {
   const { clearRoomStorageError } = useSessionUi()
-  const { state, disconnect } = useLiveRoom({
+  const { state, disconnect, confirmPeerKey } = useLiveRoom({
     roomID,
     participantToken,
     files: [],
@@ -199,6 +200,13 @@ export function QuickReceivePanel({
           {statusText}
         </h2>
       </div>
+
+      <PeerSecurityStrip
+        peerIDs={state.participants.filter((id) => id !== state.participantID)}
+        security={state.peerSecurity}
+        onConfirm={confirmPeerKey}
+        label={(id) => state.peerNames[id] ?? 'the other device'}
+      />
 
       {state.upgradeRequestFrom && !transferFinished ? (
         <div

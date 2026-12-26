@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"bytes"
+	"clyp.app/backend/internal/damm"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -31,8 +32,8 @@ func TestSenderCodeReservationAndReceiverApprovalAPI(t *testing.T) {
 	if err := json.Unmarshal(create.Body.Bytes(), &created); err != nil {
 		t.Fatalf("decode created reservation: %v", err)
 	}
-	if len(created.Room.Code) != 6 {
-		t.Fatalf("reserved code = %q, want six digits", created.Room.Code)
+	if len(created.Room.Code) != 7 || !damm.Valid(created.Room.Code) {
+		t.Fatalf("reserved code = %q, want six digits plus a check digit", created.Room.Code)
 	}
 
 	body, _ := json.Marshal(map[string]string{"code": created.Room.Code})

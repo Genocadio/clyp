@@ -27,6 +27,7 @@ import {
 import { useNearby } from '@/lib/nearby/nearby-context'
 import { useSessionUi } from '@/lib/session/session-ui-context'
 import { useLiveRoom, type IncomingFileProgress, type LiveFileProgress, type ReceivedLiveFile } from './use-live-room'
+import { PeerSecurityStrip } from './live-room/peer-security'
 import { ReceivedRoomFile } from './received-room-file'
 import { RoomNoteMessage, type RoomNoteMessageData } from './room-note-message'
 import { RoomFileTransferMessage, type RoomFileTransferMessageData } from './room-file-transfer-message'
@@ -88,7 +89,7 @@ export function LiveRoomPanel({
 }: LiveRoomPanelProps) {
   const { clearRoomStorageError, roomStorageError } = useSessionUi()
   const { self: nearbySelf, setSoloRoomCode } = useNearby()
-  const { state, decideJoin, retryFile, disconnect } = useLiveRoom({
+  const { state, decideJoin, retryFile, disconnect, confirmPeerKey } = useLiveRoom({
     roomID,
     participantToken,
     files,
@@ -111,6 +112,8 @@ export function LiveRoomPanel({
   const [roomCodeCopied, setRoomCodeCopied] = useState(false)
   const [showRoomQr, setShowRoomQr] = useState(false)
   const [peersExpanded, setPeersExpanded] = useState(false)
+  // Security emoji stay hidden until the members (or the strip) are tapped.
+  const [securityShown, setSecurityShown] = useState(false)
   const [removingPeer, setRemovingPeer] = useState<string | null>(null)
   const [convertDialogOpen, setConvertDialogOpen] = useState(false)
   const [convertingToLink, setConvertingToLink] = useState(false)
@@ -251,6 +254,8 @@ export function LiveRoomPanel({
         size: file.size,
         bytes: file.sentBytes,
         status: file.status,
+        route: file.route,
+        fallbackReason: file.fallbackReason,
         onRetry: file.status === 'failed' && canSend ? () => retryFile(file.id, file.peerID) : undefined,
       },
     })),
@@ -267,6 +272,7 @@ export function LiveRoomPanel({
         size: file.size,
         bytes: file.receivedBytes,
         status: file.status,
+        route: file.route,
       },
     })),
     ...receivedFiles.map((file) => ({
@@ -699,7 +705,10 @@ export function LiveRoomPanel({
                   aria-label="Collapse participant avatars"
                   title="Collapse"
                   className="rounded-full"
-                  onClick={() => setPeersExpanded(false)}
+                  onClick={() => {
+                    setPeersExpanded(false)
+                    setSecurityShown(false)
+                  }}
                 >
                   <ChevronUp className="size-4" aria-hidden />
                 </Button>
@@ -712,7 +721,10 @@ export function LiveRoomPanel({
                     aria-label={`Expand avatars for ${participantCount} participants`}
                     aria-expanded="false"
                     className="flex items-center -space-x-3 rounded-full focus-visible:ring-2 focus-visible:ring-ring"
-                    onClick={() => setPeersExpanded(true)}
+                    onClick={() => {
+                      setPeersExpanded(true)
+                      setSecurityShown(true)
+                    }}
                   >
                     <span
                       title={selfAvatarTitle}
@@ -739,7 +751,14 @@ export function LiveRoomPanel({
                     ) : null}
                   </button>
                 ) : (
-                  <>
+                  <button
+                    type="button"
+                    aria-label={securityShown ? 'Hide security emoji' : 'Show security emoji'}
+                    aria-expanded={securityShown}
+                    disabled={peerIDs.length === 0}
+                    className="flex items-center -space-x-3 rounded-full focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-default"
+                    onClick={() => setSecurityShown((shown) => !shown)}
+                  >
                     <span
                       title={selfAvatarTitle}
                       className={`grid size-11 place-items-center rounded-full border-4 border-background transition-all neu-raised ${selfAvatarClass}`}
@@ -766,10 +785,19 @@ export function LiveRoomPanel({
                         <UserRound className="size-5" aria-hidden />
                       </span>
                     ) : null}
-                  </>
+                  </button>
                 )}
               </div>
             )}
+
+            <PeerSecurityStrip
+              peerIDs={peerIDs}
+              security={state.peerSecurity}
+              label={peerLabel}
+              onConfirm={confirmPeerKey}
+              open={securityShown}
+              onOpenChange={setSecurityShown}
+            />
 
             {state.pendingJoins.length > 0 ? (
               <div className="flex flex-wrap items-center justify-center gap-2">

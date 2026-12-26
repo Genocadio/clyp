@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"clyp.app/backend/internal/damm"
 	"context"
 	"errors"
 	"log/slog"
@@ -38,6 +39,8 @@ type roomHub interface {
 	GetRoom(string, string) (rooms.Room, error)
 	IssueTicket(string, string) (rooms.Ticket, error)
 	ServeSignal(http.ResponseWriter, *http.Request, string)
+	ServeJoinEvents(http.ResponseWriter, *http.Request, string)
+	ServePendingEvents(http.ResponseWriter, *http.Request, string)
 	ServeRelayUpload(http.ResponseWriter, *http.Request, string, string, string)
 	ServeRelayDownload(http.ResponseWriter, *http.Request, string, string, string)
 	ServeRelayStatus(http.ResponseWriter, *http.Request, string, string, string)
@@ -284,15 +287,7 @@ func (h *RoomHandlers) RequestJoin(w http.ResponseWriter, r *http.Request) {
 }
 
 func validRoomCode(code string) bool {
-	if len(code) != 6 {
-		return false
-	}
-	for _, digit := range code {
-		if digit < '0' || digit > '9' {
-			return false
-		}
-	}
-	return true
+	return len(code) == rooms.RoomCodeLength && damm.Valid(code)
 }
 
 func (h *RoomHandlers) RequestRejoin(w http.ResponseWriter, r *http.Request) {
@@ -393,6 +388,16 @@ func (h *RoomHandlers) ICECredentials(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, struct {
 		ICEServers []turn.ICEServer `json:"ice_servers"`
 	}{servers})
+}
+
+// JoinEvents pushes a join request's status to the waiting joiner (WebSocket).
+func (h *RoomHandlers) JoinEvents(w http.ResponseWriter, r *http.Request) {
+	h.hub.ServeJoinEvents(w, r, chi.URLParam(r, "requestID"))
+}
+
+// PendingEvents pushes a room's pending join list to its host (WebSocket).
+func (h *RoomHandlers) PendingEvents(w http.ResponseWriter, r *http.Request) {
+	h.hub.ServePendingEvents(w, r, chi.URLParam(r, "roomID"))
 }
 
 func (h *RoomHandlers) Signal(w http.ResponseWriter, r *http.Request) {

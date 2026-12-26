@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { useRouter } from 'next/navigation'
 import { Alert, ErrorAlert } from '@/components/ui/alert'
 import { useApi } from '@/lib/api/api-context'
+import { followPendingRequests } from '@/lib/room-join-events'
 import { ApiError } from '@/lib/api/client'
 import type { CodeIssue, RoomCreatedResponse, RoomJoinRequest, Share } from '@/lib/api/types'
 import { useManagementKeys } from '@/lib/auth/management-key-context'
@@ -382,7 +383,7 @@ export function CreateShareFlow() {
 
   function saveReservation(created: RoomCreatedResponse): RoomReservation {
     const roomCode = created.room.code
-    if (!roomCode) throw new Error('The server did not allocate a six-digit code.')
+    if (!roomCode) throw new Error('The server did not allocate a room code.')
     const next = {
       roomID: created.room.id,
       roomCode,
@@ -414,43 +415,46 @@ export function CreateShareFlow() {
 
   useEffect(() => {
     if (step !== 'compose' || !reservation) return
-    let activeEffect = true
-    let timer = 0
-    async function poll() {
+    // The server pushes the pending join list (and the room's expiry) over a
+    // WebSocket while the code is reserved; no polling.
+    const controller = new AbortController()
+    const lostConnection = new Error('Lost the connection to the server. Reconnecting…')
+    async function renewReservation() {
+      window.sessionStorage.removeItem(ROOM_RESERVATION_KEY)
+      setPendingRoomRequests([])
+      setCreateError(null)
       try {
-        const result = await api.listRoomJoinRequests(reservation!.roomID, reservation!.participantToken)
-        if (!activeEffect) return
-        setPendingRoomRequests(result.requests)
-        timer = window.setTimeout(() => void poll(), 1200)
-      } catch (error) {
-        if (!activeEffect) return
-        if (
-          error instanceof ApiError &&
-          (error.status === 404 ||
-            error.status === 410 ||
-            error.code === 'room_expired' ||
-            error.code === 'room_unavailable')
-        ) {
-          window.sessionStorage.removeItem(ROOM_RESERVATION_KEY)
-          setPendingRoomRequests([])
-          setCreateError(null)
-          try {
-            const fresh = await reserveRoom()
-            if (activeEffect) saveReservation(fresh)
-          } catch (reserveError) {
-            if (activeEffect) setCreateError(reserveError)
-          }
-          return
-        }
-        setCreateError(error)
-        timer = window.setTimeout(() => void poll(), 3000)
+        const fresh = await reserveRoom()
+        if (!controller.signal.aborted) saveReservation(fresh)
+      } catch (reserveError) {
+        if (!controller.signal.aborted) setCreateError(reserveError)
       }
     }
-    void poll()
-    return () => {
-      activeEffect = false
-      window.clearTimeout(timer)
-    }
+    followPendingRequests({
+      url: api.roomPendingEventsUrl(reservation.roomID),
+      participantToken: reservation.participantToken,
+      signal: controller.signal,
+      onRequests: setPendingRoomRequests,
+      onGone: () => void renewReservation(),
+      // Only an error, as before: the room may be mid-activation by this page.
+      onForbidden: () => setCreateError(new Error('This code can no longer be managed from this page. Reload to get a new one.')),
+      checkOnce: async () => {
+        try {
+          return (await api.listRoomJoinRequests(reservation.roomID, reservation.participantToken)).requests
+        } catch (error) {
+          if (
+            error instanceof ApiError &&
+            (error.status === 404 || error.status === 410 || error.code === 'room_expired' || error.code === 'room_unavailable')
+          ) {
+            throw new Error('room_unavailable')
+          }
+          throw error
+        }
+      },
+      onConnectionProblem: (problem) =>
+        setCreateError((current: unknown) => (problem ? current ?? lostConnection : current === lostConnection ? null : current)),
+    })
+    return () => controller.abort()
   }, [api, reservation, step])
 
   async function createLink(next: ComposeDraft) {

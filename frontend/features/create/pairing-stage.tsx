@@ -6,6 +6,7 @@ import { NearbyOrbit } from '@/components/ui/nearby-orbit'
 import { RadarRings } from '@/components/ui/radar'
 import { QrMark } from '@/components/ui/qr-mark'
 import type { NearbyDevice } from '@/lib/nearby/nearby-context'
+import { formatAccessCode } from '@/lib/damm'
 
 const HOTSPOT_KNOCKOUT_RADIUS = 0.16
 
@@ -19,7 +20,7 @@ interface PairingStageProps {
 }
 
 function formatCode(code: string): string {
-  return `${code.slice(0, 3)} ${code.slice(3)}`
+  return formatAccessCode(code)
 }
 
 function selectText(node: HTMLElement | null) {

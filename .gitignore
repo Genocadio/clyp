@@ -21,3 +21,9 @@
 /backend/*.db-wal
 /backend/coverage.out
 /backend/.env
+
+# Local AI-agent handoff, commit message & push config
+AI_CONTEXT/CURRENT_WORK.md
+AI_CONTEXT/COMMIT_MSG.md
+.push.yml
+push.yml

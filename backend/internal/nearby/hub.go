@@ -2,6 +2,7 @@ package nearby
 
 import (
 	"bytes"
+	"clyp.app/backend/internal/damm"
 	"context"
 	"crypto/rand"
 	"encoding/json"
@@ -538,16 +539,9 @@ func randIndex(limit int) int {
 	return int(v.Int64())
 }
 
+// validCode accepts a room code: six digits plus a Damm check digit.
 func validCode(code string) bool {
-	if len(code) != 6 {
-		return false
-	}
-	for _, r := range code {
-		if r < '0' || r > '9' {
-			return false
-		}
-	}
-	return true
+	return len(code) == 7 && damm.Valid(code)
 }
 
 func decodeJSON(payload []byte, target any) error {

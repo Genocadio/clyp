@@ -46,6 +46,9 @@ type RelayMeta struct {
 	SHA256      string `json:"sha256,omitempty"`
 	Offset      int64  `json:"offset,omitempty"`
 	Status      string `json:"status,omitempty"`
+	// Sealed holds name, content type and SHA-256 encrypted end to end; the
+	// plain fields are then empty, so the server never learns them.
+	Sealed string `json:"sealed,omitempty"`
 }
 
 // RelayStatus is the state of one live relay transfer. Both peers can read it

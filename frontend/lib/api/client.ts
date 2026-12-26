@@ -227,6 +227,24 @@ export function createApiClient(apiBasePath: string, transport: Transport) {
       url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:'
       return url.toString()
     },
+    /** WebSocket that pushes one join request's status to the waiting joiner. */
+    roomJoinEventsUrl: (requestId: string) => {
+      const baseURL = process.env.NODE_ENV === 'development'
+        ? process.env.NEXT_PUBLIC_CLYP_DEV_API_ORIGIN ?? window.location.href
+        : window.location.href
+      const url = new URL(`${apiBasePath}/v1/rooms/join-requests/${encodeURIComponent(requestId)}/events`, baseURL)
+      url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:'
+      return url.toString()
+    },
+    /** WebSocket that pushes a reserved room's pending join list to its host. */
+    roomPendingEventsUrl: (roomId: string) => {
+      const baseURL = process.env.NODE_ENV === 'development'
+        ? process.env.NEXT_PUBLIC_CLYP_DEV_API_ORIGIN ?? window.location.href
+        : window.location.href
+      const url = new URL(`${apiBasePath}/v1/rooms/${encodeURIComponent(roomId)}/join-requests/events`, baseURL)
+      url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:'
+      return url.toString()
+    },
     roomRelayUrl: (roomId: string, transferId: string, params?: { to?: string; size?: number; offset?: number }) => {
       const baseURL = process.env.NODE_ENV === 'development'
         ? process.env.NEXT_PUBLIC_CLYP_DEV_API_ORIGIN ?? window.location.href

@@ -67,7 +67,7 @@ func TestNearbyPresenceBusyStatusAndInviteFlow(t *testing.T) {
 	}
 
 	// Device A tries to invite busy Device B -> rejected with invite_error.
-	hub.handleMessage(devA, ClientMessage{Type: "invite", To: devB.info.ID, Mode: "quick_send", Code: "123456", FileCount: 1})
+	hub.handleMessage(devA, ClientMessage{Type: "invite", To: devB.info.ID, Mode: "quick_send", Code: "1234566", FileCount: 1})
 	errMsg := <-devA.outbound
 	if errMsg.Type != "invite_error" || errMsg.To != devB.info.ID {
 		t.Fatalf("devA received %#v, want invite_error for busy target", errMsg)
@@ -76,9 +76,9 @@ func TestNearbyPresenceBusyStatusAndInviteFlow(t *testing.T) {
 	// Device B becomes available again -> invite succeeds and response relays back.
 	hub.handleMessage(devB, ClientMessage{Type: "status", Status: "available"})
 	<-devA.outbound // peers update
-	hub.handleMessage(devA, ClientMessage{Type: "invite", To: devB.info.ID, Mode: "quick_send", Code: "123456", FileCount: 2})
+	hub.handleMessage(devA, ClientMessage{Type: "invite", To: devB.info.ID, Mode: "quick_send", Code: "1234566", FileCount: 2})
 	inv := <-devB.outbound
-	if inv.Type != "invite" || inv.From != devA.info.ID || inv.Code != "123456" || inv.FileCount != 2 {
+	if inv.Type != "invite" || inv.From != devA.info.ID || inv.Code != "1234566" || inv.FileCount != 2 {
 		t.Fatalf("devB received %#v, want invite from A", inv)
 	}
 

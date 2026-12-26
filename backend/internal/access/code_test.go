@@ -1,6 +1,7 @@
 package access
 
 import (
+	"clyp.app/backend/internal/damm"
 	"errors"
 	"strings"
 	"testing"
@@ -155,5 +156,35 @@ func TestCodeLookupDoesNotContainRawCode(t *testing.T) {
 	}
 	if strings.Contains(lookup.Hash, code) {
 		t.Error("lookup hash contains the raw code")
+	}
+}
+
+func TestSevenDigitCodesCarryACheckDigit(t *testing.T) {
+	manager, err := NewCodeManager(7, 1, testKeys())
+	if err != nil {
+		t.Fatalf("NewCodeManager() error = %v", err)
+	}
+	for i := 0; i < 50; i++ {
+		code, lookup, err := manager.Generate()
+		if err != nil || len(code) != 7 || !damm.Valid(code) {
+			t.Fatalf("Generate() = %q, %v; want seven digits with a valid check digit", code, err)
+		}
+		lookups, err := manager.Lookups(code)
+		if err != nil || lookups[0] != lookup {
+			t.Fatalf("Lookups(%q) = %v, %v", code, lookups, err)
+		}
+	}
+	// A seven-digit code with a wrong check digit is a typo, not a code.
+	if _, err := manager.Lookups("1234567"); !errors.Is(err, ErrInvalidCode) {
+		t.Fatalf("Lookups(bad check digit) error = %v, want ErrInvalidCode", err)
+	}
+	// Codes issued before the check digit still resolve.
+	for _, legacy := range []string{"123456", "12345678"} {
+		if _, err := manager.Lookups(legacy); err != nil {
+			t.Fatalf("Lookups(legacy %q) error = %v", legacy, err)
+		}
+	}
+	if _, err := manager.LookupValue("123456"); !errors.Is(err, ErrInvalidCode) {
+		t.Fatal("LookupValue accepted a code without a check digit")
 	}
 }

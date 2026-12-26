@@ -17,6 +17,8 @@ func TestStaticExportRoutes(t *testing.T) {
 		"404.html":            {Data: []byte("not found")},
 		"clyp-config.json":    {Data: []byte(`{"apiBasePath":""}`)},
 		"_next/static/app.js": {Data: []byte("asset")},
+		"sw.js":               {Data: []byte("worker")},
+		"site.webmanifest":    {Data: []byte("{}")},
 	})
 	tests := []struct {
 		path   string
@@ -29,6 +31,8 @@ func TestStaticExportRoutes(t *testing.T) {
 		{path: "/s/shr_abcdefghijkl", status: http.StatusOK, body: "share shell", cache: "no-cache"},
 		{path: "/manage/shr_abcdefghijkl", status: http.StatusOK, body: "manage shell", cache: "no-cache"},
 		{path: "/clyp-config.json", status: http.StatusOK, body: `{"apiBasePath":""}`, cache: "no-cache"},
+		{path: "/sw.js", status: http.StatusOK, body: "worker", cache: "no-cache"},
+		{path: "/site.webmanifest", status: http.StatusOK, body: "{}", cache: "no-cache"},
 		{path: "/_next/static/app.js", status: http.StatusOK, body: "asset", cache: "public, max-age=31536000, immutable"},
 		{path: "/missing", status: http.StatusNotFound, body: "not found", cache: "no-cache"},
 		{path: "/v1/missing", status: http.StatusNotFound},
@@ -60,5 +64,23 @@ func TestStaticExportRejectsUnsupportedMethods(t *testing.T) {
 	}
 	if got := response.Header().Get("Allow"); got != "GET, HEAD" {
 		t.Errorf("Allow = %q, want GET, HEAD", got)
+	}
+}
+
+func TestStaticExportRedirectsShareTargetWithoutServiceWorker(t *testing.T) {
+	handler := New(fstest.MapFS{"index.html": {Data: []byte("home")}})
+	// Both resolve to <mount>/create/ in the browser.
+	for target, want := range map[string]string{
+		"/share-target/": "../create/?shared=failed",
+		"/share-target":  "create/?shared=failed",
+	} {
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, httptest.NewRequest(http.MethodPost, target, nil))
+		if response.Code != http.StatusSeeOther {
+			t.Fatalf("%s: status = %d, want %d", target, response.Code, http.StatusSeeOther)
+		}
+		if got := response.Header().Get("Location"); got != want {
+			t.Errorf("%s: Location = %q, want %q", target, got, want)
+		}
 	}
 }

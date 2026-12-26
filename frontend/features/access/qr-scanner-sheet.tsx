@@ -54,11 +54,11 @@ export function shareIdFromScan(value: string): string | null {
 export function scanTargetFromValue(value: string): ScanTarget | null {
   const shareId = shareIdFromScan(value)
   if (shareId) return { shareId }
-  const directCode = /^\d{6}$/.exec(value.trim())?.[0]
+  const directCode = /^\d{6,7}$/.exec(value.trim())?.[0]
   if (directCode) return { roomCode: directCode }
   try {
     const url = new URL(value)
-    const roomCode = /^#code=(\d{6})$/.exec(url.hash)?.[1]
+    const roomCode = /^#code=(\d{6,7})$/.exec(url.hash)?.[1]
     return roomCode ? { roomCode } : null
   } catch {
     return null
@@ -68,10 +68,13 @@ export function scanTargetFromValue(value: string): ScanTarget | null {
 interface QrScannerSheetProps {
   open: boolean
   onClose: () => void
-  onScan: (target: ScanTarget) => void
+  onScan?: (target: ScanTarget) => void
+  /** Takes the raw text of any scanned code; return true to accept it and stop scanning. */
+  onScanText?: (text: string) => boolean
+  title?: string
 }
 
-export function QrScannerSheet({ open, onClose, onScan }: QrScannerSheetProps) {
+export function QrScannerSheet({ open, onClose, onScan, onScanText, title = 'Scan QR code' }: QrScannerSheetProps) {
   const videoRef = useRef<HTMLVideoElement>(null)
   const [status, setStatus] = useState<ScanStatus>('starting')
   const [attempt, setAttempt] = useState(0)
@@ -96,11 +99,18 @@ export function QrScannerSheet({ open, onClose, onScan }: QrScannerSheetProps) {
       if (stopped || !video) return
       try {
         const [first] = await detector.detect(video)
-        const target = first ? scanTargetFromValue(first.rawValue) : null
-        if (target) {
-          stopped = true
-          onScan(target)
-          return
+        if (first && onScanText) {
+          if (onScanText(first.rawValue)) {
+            stopped = true
+            return
+          }
+        } else {
+          const target = first ? scanTargetFromValue(first.rawValue) : null
+          if (target && onScan) {
+            stopped = true
+            onScan(target)
+            return
+          }
         }
       } catch {
         // A frame that fails to decode is skipped; the next frame is tried.
@@ -138,10 +148,10 @@ export function QrScannerSheet({ open, onClose, onScan }: QrScannerSheetProps) {
       cancelAnimationFrame(frame)
       stream?.getTracks().forEach((track) => track.stop())
     }
-  }, [open, onScan, attempt])
+  }, [open, onScan, onScanText, attempt])
 
   return (
-    <Sheet open={open} onClose={onClose} title="Scan QR code">
+    <Sheet open={open} onClose={onClose} title={title}>
       <div className="flex flex-col items-center gap-4">
         <div className="relative aspect-square w-full overflow-hidden rounded-3xl bg-muted">
           <video ref={videoRef} muted playsInline aria-label="Camera preview" className="size-full object-cover" />

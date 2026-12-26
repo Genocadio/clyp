@@ -6,6 +6,9 @@ import { Alert } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import { ApiError, type ApiClient } from '@/lib/api/client'
 import type { RoomJoinRequest } from '@/lib/api/types'
+import { JoinWatchAborted, watchJoinRequest } from '@/lib/room-join-events'
+
+const GONE_CODES = ['join_not_found', 'room_unavailable', 'room_expired', 'forbidden']
 
 interface RoomApprovalWaitProps {
   api: ApiClient
@@ -24,38 +27,33 @@ export function RoomApprovalWait({ api, request, statusToken, onApproved, onReje
   onRejectedRef.current = onRejected
 
   useEffect(() => {
-    let active = true
-    let timer = 0
-    async function poll() {
-      try {
-        const result = await api.getRoomJoinStatus(request.id, statusToken)
-        if (!active) return
-        if (result.request.status === 'approved') {
-          onApprovedRef.current(result.request)
-          return
+    // The server pushes the decision over a WebSocket; no polling.
+    const controller = new AbortController()
+    void watchJoinRequest({
+      url: api.roomJoinEventsUrl(request.id),
+      statusToken,
+      signal: controller.signal,
+      checkOnce: async () => {
+        try {
+          return (await api.getRoomJoinStatus(request.id, statusToken)).request
+        } catch (caught) {
+          if (caught instanceof ApiError && GONE_CODES.includes(caught.code)) throw new Error(caught.code)
+          throw caught
         }
-        if (result.request.status === 'rejected' || result.request.status === 'expired') {
-          onRejectedRef.current(
-            result.request.status === 'rejected' ? 'Your join request was rejected.' : 'Your join request expired.',
-          )
-          return
-        }
-        timer = window.setTimeout(() => void poll(), 1500)
-      } catch (caught) {
-        if (!active) return
-        if (caught instanceof ApiError && ['join_not_found', 'room_unavailable', 'room_expired', 'forbidden'].includes(caught.code)) {
-          onRejectedRef.current('This room is no longer available.')
-          return
-        }
-        setError('Could not check room approval. Reconnecting…')
-        timer = window.setTimeout(() => void poll(), 2500)
-      }
-    }
-    void poll()
-    return () => {
-      active = false
-      window.clearTimeout(timer)
-    }
+      },
+      onConnectionProblem: (problem) => setError(problem ? 'Connection to the room was lost. Reconnecting…' : ''),
+    }).then(
+      (outcome) => {
+        if (outcome.kind === 'approved') onApprovedRef.current(outcome.request)
+        else if (outcome.kind === 'rejected') onRejectedRef.current('Your join request was rejected.')
+        else if (outcome.kind === 'expired') onRejectedRef.current('Your join request expired.')
+        else onRejectedRef.current('This room is no longer available.')
+      },
+      (caught: unknown) => {
+        if (!(caught instanceof JoinWatchAborted)) setError('Could not check room approval. Reload to try again.')
+      },
+    )
+    return () => controller.abort()
   }, [api, request.id, statusToken])
 
   return (

@@ -23,11 +23,12 @@ import { useUploadQueue } from '@/features/uploads/use-upload-queue'
 import { UploadRow } from '@/features/uploads/upload-row'
 import { ResumeUploadsSection } from '@/features/manage/resume-uploads-section'
 import { ShareOptionsSheet } from './share-options-sheet'
+import { formatAccessCode } from '@/lib/damm'
 
 const HOTSPOT_KNOCKOUT_RADIUS = 0.16
 
 function formatCode(code: string): string {
-  return code.length === 6 ? `${code.slice(0, 3)} ${code.slice(3)}` : code
+  return formatAccessCode(code)
 }
 
 interface NoteDraft {

@@ -30,6 +30,19 @@ func NewDir(directory string) (http.Handler, error) {
 }
 
 func (h *staticHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	// The installed app's share target POSTs shared files here. The service
+	// worker normally handles it in the browser; a share that arrives before the
+	// worker is active is sent to the send page, which asks to share again. The
+	// relative Location keeps any reverse-proxy mount path such as /clyp/.
+	if r.Method == http.MethodPost && path.Clean("/"+r.URL.Path) == "/share-target" {
+		location := "create/?shared=failed"
+		if strings.HasSuffix(r.URL.Path, "/") {
+			location = "../" + location
+		}
+		w.Header().Set("Location", location)
+		w.WriteHeader(http.StatusSeeOther)
+		return
+	}
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		w.Header().Set("Allow", "GET, HEAD")
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -60,7 +73,8 @@ func (h *staticHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if name == "clyp-config.json" || strings.HasSuffix(name, ".html") {
+	// The service worker and manifest must update promptly, like the runtime config.
+	if name == "clyp-config.json" || name == "sw.js" || name == "site.webmanifest" || strings.HasSuffix(name, ".html") {
 		w.Header().Set("Cache-Control", "no-cache")
 	} else if strings.HasPrefix(name, "_next/static/") {
 		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")

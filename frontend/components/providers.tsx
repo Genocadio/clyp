@@ -5,10 +5,12 @@ import { ApiProvider } from '@/lib/api/api-context'
 import { ManagementKeyProvider } from '@/lib/auth/management-key-context'
 import { NearbyProvider } from '@/lib/nearby/nearby-context'
 import { SessionUiProvider } from '@/lib/session/session-ui-context'
+import { ServiceWorkerRegistrar } from './service-worker-registrar'
 
 export function Providers({ children }: { children: ReactNode }) {
   return (
     <SessionUiProvider>
+      <ServiceWorkerRegistrar />
       <ApiProvider>
         <NearbyProvider>
           <ManagementKeyProvider>{children}</ManagementKeyProvider>
