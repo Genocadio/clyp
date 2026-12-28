@@ -236,8 +236,9 @@ test('discovers a PIN-protected room from its QR URL, transfers directly, and re
 
     await pair.sender.reload()
     await expect(pair.sender.getByRole('button', { name: 'Add member' })).toBeVisible()
-    await expect(pair.sender.getByRole('button', { name: 'Attach files' })).toBeDisabled()
-    await expect(pair.sender.getByRole('button', { name: 'Write a note' })).toBeDisabled()
+    await expect(pair.sender.getByText('2 participants connected')).toBeVisible()
+    await expect(pair.sender.getByRole('button', { name: 'Attach files' })).toBeEnabled()
+    await expect(pair.sender.getByRole('button', { name: 'Write a note' })).toBeEnabled()
     await pair.sender.getByRole('button', { name: 'Add member' }).click()
     await expect(pair.sender.getByText(pair.roomCode, { exact: true })).toBeVisible()
     const qrDialog = pair.sender.getByRole('dialog', { name: 'Scan to join this room' })
@@ -415,7 +416,7 @@ test('room host can disconnect a peer from the expanded avatar stack', async ({ 
 test('returns to compose with a fresh room QR when the active room is unavailable', async ({ browser }) => {
   const pair = await createRoomPair(browser)
   try {
-    await pair.sender.route('**/v1/rooms/*/ice-servers', (route) => route.fulfill({
+    await pair.sender.route('**/v1/rooms/*/ticket', (route) => route.fulfill({
       status: 404,
       contentType: 'application/json',
       body: JSON.stringify({ error: { code: 'room_unavailable', message: 'room is unavailable' } }),
@@ -502,7 +503,7 @@ test('converts a direct transfer into a PIN-protected share and downloads it', a
 
     await expect(pair.sender.getByRole('heading', { name: 'Your files' })).toBeVisible()
     const accessDetails = pair.sender.getByRole('button', { name: 'Share details; hold to copy access code' })
-    await expect(accessDetails.locator('code')).toHaveText(/^\d{3} ?\d{3}$/)
+    await expect(accessDetails.locator('code')).toHaveText(/^\d{3} ?\d{4}$/)
     const shareCode = (await accessDetails.locator('code').innerText()).replace(/\s/g, '')
     const shareId = await pair.sender.evaluate(() => {
       const raw = window.localStorage.getItem('clyp.active-share-session.v1')
