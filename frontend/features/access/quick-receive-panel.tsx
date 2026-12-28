@@ -243,20 +243,25 @@ export function QuickReceivePanel({
       {hasActivity ? (
         <ul aria-label="Received items" className="flex min-h-0 flex-col gap-2 overflow-y-auto">
           {state.incomingFiles.map((file) => {
-            const ratio = file.size > 0 ? Math.min(100, Math.round((file.receivedBytes / file.size) * 100)) : 0
+            const ratio =
+              file.size > 0
+                ? file.receivedBytes >= file.size
+                  ? 100
+                  : Math.min(99, Math.floor((file.receivedBytes / file.size) * 100))
+                : 0
             return (
               <li key={file.id} className="flex flex-col gap-1.5 rounded-2xl bg-surface p-3">
                 <div className="flex items-center gap-3">
                   <span className="min-w-0 flex-1 truncate text-sm text-foreground" title={file.name}>
                     {file.name}
                   </span>
-                  <span className="shrink-0 text-xs text-muted-foreground">
+                  <span className="shrink-0 text-xs tabular-nums text-muted-foreground">
                     {file.status === 'verifying' ? 'Verifying…' : `${ratio}%`}
                   </span>
                 </div>
                 <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted">
                   <div
-                    className="h-full rounded-full bg-primary transition-[width] duration-150"
+                    className="h-full rounded-full bg-primary transition-[width] duration-150 ease-out"
                     style={{ width: `${file.status === 'verifying' ? 100 : ratio}%` }}
                   />
                 </div>

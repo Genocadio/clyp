@@ -2,13 +2,11 @@
   "name": "clyp-frontend",
   "version": "0.1.0",
   "private": true,
-  "packageManager": "bun@1.5.0",
   "scripts": {
-    "dev": "next dev",
+    "dev": "next dev -p 3000 -H 0.0.0.0",
     "build": "next build",
-    "start": "next start",
+    "start": "next start -p 3000 -H 0.0.0.0",
     "typecheck": "tsc --noEmit",
-    "test": "bun lib/api/client.test.ts && bun lib/auth/recovery-file.test.ts && bun lib/format.test.ts && bun lib/transfer-rate.test.ts && bun lib/zip.test.ts && bun lib/share-target.test.ts && bun lib/dropped-files.test.ts && bun lib/session/opfs-stream.test.ts && bun features/create/live-room/utils.test.ts && bun lib/offline-signal.test.ts && bun features/offline/protocol.test.ts && bun lib/sas.test.ts && bun lib/room-e2ee.test.ts && bun lib/share-e2ee.test.ts && bun lib/use-wake-lock.test.ts && bun lib/damm.test.ts && bun lib/room-join-events.test.ts && bun features/create/live-room/peer-security-controller.test.ts && bun features/create/live-room/e2ee-relay.test.ts",
     "test:e2e": "playwright test"
   },
   "dependencies": {

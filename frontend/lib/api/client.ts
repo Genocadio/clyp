@@ -258,12 +258,13 @@ export function createApiClient(apiBasePath: string, transport: Transport) {
       if (typeof params?.offset === 'number' && params.offset > 0) url.searchParams.set('offset', String(params.offset))
       return url.toString()
     },
-    nearbyWsUrl: (preferredName?: string) => {
+    nearbyWsUrl: (preferredName?: string, clientId?: string) => {
       const baseURL = process.env.NODE_ENV === 'development'
         ? process.env.NEXT_PUBLIC_CLYP_DEV_API_ORIGIN ?? window.location.href
         : window.location.href
       const url = new URL(`${apiBasePath}/v1/nearby/ws`, baseURL)
       if (preferredName) url.searchParams.set('name', preferredName)
+      if (clientId) url.searchParams.set('client', clientId)
       url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:'
       return url.toString()
     },

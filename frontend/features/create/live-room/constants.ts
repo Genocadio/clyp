@@ -8,8 +8,12 @@ export const CHUNK_GROWTH_BYTES = 2 * 1024 * 1024 // Clean send bytes needed bef
 export const HASH_SLICE_BYTES = 8 * 1024 * 1024 // File hashing reads slices, never the whole file at once
 export const STALL_TIMEOUT_MS = 20_000 // No buffer drain for this long means the link is dead
 export const SLAB_BYTES = 2 * 1024 * 1024
-export const BUFFER_HIGH = 1024 * 1024
-export const BUFFER_LOW = 256 * 1024
+export const BUFFER_HIGH = 2 * 1024 * 1024
+export const BUFFER_LOW = 512 * 1024
+export const OPFS_WRITE_BATCH_BYTES = 512 * 1024 // Batch small incoming chunks before writing to OPFS
+export const PROGRESS_UPDATE_INTERVAL_MS = 80 // Smooth UI progress refresh cadence (~12fps)
+export const PEER_PROGRESS_ACK_INTERVAL_MS = 120 // Receiver-to-sender progress sync over DataChannel
+export const RELAY_PROGRESS_ACK_INTERVAL_MS = 750 // Receiver-to-sender progress sync over signaling (well under rate limit)
 export const OPFS_STREAM_THRESHOLD_BYTES = 16 * 1024 * 1024 // Stream to OPFS above 16 MiB for mobile resume
 export const HTTP_RELAY_TURN_THRESHOLD_BYTES = 4 * 1024 * 1024 // Auto-switch TURN relays >= 4 MiB to HTTP/2 stream
 export const HTTP_RELAY_FALLBACK_DELAY_MS = 6000

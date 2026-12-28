@@ -53,6 +53,13 @@ export function RoomFileTransferMessage({ transfer }: RoomFileTransferMessagePro
   const progressValue = transfer.status === 'sent' || transfer.status === 'verifying'
     ? transfer.size
     : transfer.bytes
+  const progressPercent = transfer.status === 'sent' || transfer.status === 'verifying'
+    ? 100
+    : transfer.size > 0
+      ? progressValue >= transfer.size
+        ? 100
+        : Math.min(99, Math.floor((progressValue / transfer.size) * 100))
+      : 0
   const isActive = transfer.status === 'sending' || transfer.status === 'receiving'
   // A rolling window ignores resumed bytes and old pauses, unlike an average since the start.
   const speed = useTransferRate(transfer.bytes, isActive)
@@ -108,7 +115,11 @@ export function RoomFileTransferMessage({ transfer }: RoomFileTransferMessagePro
         </div>
         <div className="mt-1 flex items-center justify-between gap-3 text-[0.65rem] leading-4 text-muted-foreground">
           <span>{statusText}</span>
-          <span>{formatBytes(progressValue)} / {formatBytes(transfer.size)}{rateText}</span>
+          <span className="tabular-nums">
+            {isActive ? `${progressPercent}% · ` : ''}
+            {formatBytes(progressValue)} / {formatBytes(transfer.size)}
+            {rateText}
+          </span>
         </div>
         {routeLabel ? (
           <p className="mt-1 text-[0.65rem] leading-4 text-muted-foreground" title={fallbackText ?? undefined}>
@@ -116,12 +127,19 @@ export function RoomFileTransferMessage({ transfer }: RoomFileTransferMessagePro
             {fallbackText ? <span className="block">{fallbackText}</span> : null}
           </p>
         ) : null}
-        <progress
-          className="mt-1 block h-1 w-full accent-primary"
-          value={progressValue}
-          max={Math.max(transfer.size, 1)}
+        <div
+          role="progressbar"
+          aria-valuenow={progressPercent}
+          aria-valuemin={0}
+          aria-valuemax={100}
           aria-label={`${isSent ? 'Sending' : 'Receiving'} ${transfer.name} ${isSent ? 'to' : 'from'} ${transfer.peerLabel}`}
-        />
+          className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-muted"
+        >
+          <div
+            className="h-full rounded-full bg-primary transition-[width] duration-150 ease-out"
+            style={{ width: `${progressPercent}%` }}
+          />
+        </div>
       </article>
     </li>
   )

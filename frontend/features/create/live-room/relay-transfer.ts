@@ -29,6 +29,9 @@ import {
 import {
   ENCRYPTION_SETUP_ERROR,
   OPFS_STREAM_THRESHOLD_BYTES,
+  OPFS_WRITE_BATCH_BYTES,
+  PROGRESS_UPDATE_INTERVAL_MS,
+  RELAY_PROGRESS_ACK_INTERVAL_MS,
   RELAY_READER_RETRY_DELAY_MS,
   RELAY_UPGRADE_MIN_REMAINING_BYTES,
 } from './constants'
@@ -83,6 +86,7 @@ export interface SendRelayFileParams {
   relayAbort: AbortController
   security: PeerSecurityController
   relayUploadsByPeer: Map<string, ActiveRelayUpload>
+  relayProgressHandlers: Map<string, (receivedBytes: number) => void>
   sendSignal: (signal: Omit<RoomSignal, 'from'>) => void
   waitForRelayReady: (transferID: string) => Promise<number | null>
   waitForRelayComplete: (transferID: string) => Promise<boolean>
@@ -109,6 +113,7 @@ export async function sendFileOverRelay({
   relayAbort,
   security,
   relayUploadsByPeer,
+  relayProgressHandlers,
   sendSignal,
   waitForRelayReady,
   waitForRelayComplete,
@@ -160,45 +165,71 @@ export async function sendFileOverRelay({
   relayUploadsByPeer.set(participantID, relayUpload)
   onUploadTracked(relayUpload)
   const payload = clampedOffset > 0 ? file.slice(clampedOffset) : file
-  const onRelayProgress = (loaded: number) => {
-    const sentBytes = Math.min(clampedOffset + loaded, file.size)
-    relayUpload.sent = sentBytes
+  let reportedBytes = clampedOffset
+  let receiverConfirmedBytes = -1
+
+  const emitRelayProgress = (candidateBytes: number, allowComplete: boolean) => {
+    const ceiling = allowComplete || file.size === 0 ? file.size : Math.max(clampedOffset, file.size - 1)
+    const nextBytes = Math.max(reportedBytes, Math.min(candidateBytes, ceiling))
+    relayUpload.sent = Math.max(relayUpload.sent, nextBytes)
     const now = Date.now()
-    if (now - lastProgressUpdateAt >= 100 || sentBytes === file.size) {
+    if (allowComplete || (nextBytes > reportedBytes && now - lastProgressUpdateAt >= PROGRESS_UPDATE_INTERVAL_MS)) {
       lastProgressUpdateAt = now
-      updateProgress(setState, progressID, { sentBytes })
+      reportedBytes = nextBytes
+      updateProgress(setState, progressID, { sentBytes: nextBytes })
     }
   }
-  if (session) {
-    // Offsets and sizes on the server are ciphertext ones.
-    const startCipher = cipherOffset(clampedOffset, file.size)
-    const relayUrl = api.roomRelayUrl(roomID, transferID, {
-      to: participantID,
-      size: cipherSize(file.size) - startCipher,
-      offset: startCipher,
-    })
-    const key = await e2eeTransferKey(session, transferID, true)
-    await uploadSealedRelay(
-      relayUrl,
-      participantToken,
-      file,
-      key,
-      clampedOffset >= file.size ? frameCount(file.size) : clampedOffset / E2EE_FRAME_BYTES,
-      (cipherLoaded) => onRelayProgress(plainBytesFor(cipherLoaded)),
-      relayAbort.signal,
-    )
-  } else {
-    const relayUrl = api.roomRelayUrl(roomID, transferID, {
-      to: participantID,
-      size: payload.size,
-      // The server checks this offset against the receiver's resume point.
-      offset: clampedOffset,
-    })
-    await uploadViaHttpRelay(relayUrl, participantToken, payload, onRelayProgress, relayAbort.signal)
+
+  const onRelayProgress = (loaded: number) => {
+    const uploadedBytes = Math.min(clampedOffset + loaded, file.size)
+    // When receiver progress ACKs are arriving, keep sender tightly coupled to what the receiver
+    // actually downloaded instead of racing ahead into OS socket buffers.
+    const targetBytes =
+      receiverConfirmedBytes >= 0
+        ? Math.min(uploadedBytes, receiverConfirmedBytes + 512 * 1024)
+        : uploadedBytes
+    emitRelayProgress(targetBytes, false)
   }
-  updateProgress(setState, progressID, { status: 'verifying', sentBytes: file.size })
-  const ok = await completePromise
-  if (!ok) throw new Error('Receiver could not verify relayed file.')
+
+  relayProgressHandlers.set(transferID, (receivedBytes) => {
+    receiverConfirmedBytes = Math.max(receiverConfirmedBytes, Math.min(file.size, receivedBytes))
+    emitRelayProgress(receiverConfirmedBytes, receiverConfirmedBytes >= file.size)
+  })
+
+  try {
+    if (session) {
+      // Offsets and sizes on the server are ciphertext ones.
+      const startCipher = cipherOffset(clampedOffset, file.size)
+      const relayUrl = api.roomRelayUrl(roomID, transferID, {
+        to: participantID,
+        size: cipherSize(file.size) - startCipher,
+        offset: startCipher,
+      })
+      const key = await e2eeTransferKey(session, transferID, true)
+      await uploadSealedRelay(
+        relayUrl,
+        participantToken,
+        file,
+        key,
+        clampedOffset >= file.size ? frameCount(file.size) : clampedOffset / E2EE_FRAME_BYTES,
+        (cipherLoaded) => onRelayProgress(plainBytesFor(cipherLoaded)),
+        relayAbort.signal,
+      )
+    } else {
+      const relayUrl = api.roomRelayUrl(roomID, transferID, {
+        to: participantID,
+        size: payload.size,
+        // The server checks this offset against the receiver's resume point.
+        offset: clampedOffset,
+      })
+      await uploadViaHttpRelay(relayUrl, participantToken, payload, onRelayProgress, relayAbort.signal)
+    }
+    updateProgress(setState, progressID, { status: 'verifying', sentBytes: file.size })
+    const ok = await completePromise
+    if (!ok) throw new Error('Receiver could not verify relayed file.')
+  } finally {
+    relayProgressHandlers.delete(transferID)
+  }
   reportTransferEvent({
     event: 'completed',
     mode: 'http_relay',
@@ -393,6 +424,28 @@ export async function receiveFileOverRelay({
     }
     const reader = response.body.getReader()
     let lastProgressAt = 0
+    let lastRelayAckAt = 0
+    const opfsBatch: ArrayBuffer[] = []
+    let opfsBatchBytes = 0
+    const flushRelayOpfs = async () => {
+      if (!opfsWriter || opfsBatch.length === 0) return
+      const pending = opfsBatch.splice(0, opfsBatch.length)
+      const total = opfsBatchBytes
+      opfsBatchBytes = 0
+      if (pending.length === 1) {
+        await opfsWriter.write(pending[0])
+        return
+      }
+      const merged = new Uint8Array(total)
+      let pos = 0
+      for (const part of pending) {
+        const view = new Uint8Array(part)
+        merged.set(view, pos)
+        pos += view.byteLength
+      }
+      await opfsWriter.write(merged.buffer)
+    }
+
     while (true) {
       const { done, value } = await reader.read()
       if (done) break
@@ -403,19 +456,33 @@ export async function receiveFileOverRelay({
           piece.buffer.byteLength === piece.byteLength ? (piece.buffer as ArrayBuffer) : piece.slice().buffer
         hasher?.update(new Uint8Array(buf))
         if (opfsWriter) {
-          await opfsWriter.write(buf)
+          opfsBatch.push(buf)
+          opfsBatchBytes += buf.byteLength
+          if (opfsBatchBytes >= OPFS_WRITE_BATCH_BYTES) {
+            await flushRelayOpfs()
+          }
         } else if (!duplicate) {
           chunks.push(buf)
         }
         received += buf.byteLength
       }
       const now = Date.now()
-      if (!duplicate && (now - lastProgressAt >= 100 || received >= size)) {
+      const clampedReceived = Math.min(received, size)
+      if (!duplicate && (now - lastProgressAt >= PROGRESS_UPDATE_INTERVAL_MS || clampedReceived >= size)) {
         lastProgressAt = now
-        updateIncomingProgress(setState, partialKey, { receivedBytes: Math.min(received, size) })
+        updateIncomingProgress(setState, partialKey, { receivedBytes: clampedReceived })
+      }
+      if (!duplicate && clampedReceived < size && now - lastRelayAckAt >= RELAY_PROGRESS_ACK_INTERVAL_MS) {
+        lastRelayAckAt = now
+        sendSignal({
+          type: 'relay_ack',
+          to: fromID,
+          relay: { transfer_id: transferID, offset: clampedReceived, status: 'progress' },
+        })
       }
     }
 
+    await flushRelayOpfs()
     if (received !== size || (opener && !opener.complete)) {
       throw new Error('Relayed file stream was incomplete.')
     }

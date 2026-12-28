@@ -136,7 +136,9 @@ export function useLiveRoom({
     const transferPeerFileKeys = new Map<string, string>()
     const pausedIncoming = new Map<string, PausedIncoming>()
     const resumeWaiters = new Map<string, (offset: number) => void>()
+    const peerProgressHandlers = new Map<string, (receivedBytes: number) => void>()
     const relayReadyWaiters = new Map<string, (offset: number) => void>()
+    const relayProgressHandlers = new Map<string, (receivedBytes: number) => void>()
     const relayCompleteWaiters = new Map<string, (ok: boolean) => void>()
     const activeRelayDownloads = new Set<string>()
     const sendingParticipants = new Set<string>()
@@ -447,6 +449,7 @@ export function useLiveRoom({
                 relayAbort,
                 security,
                 relayUploadsByPeer,
+                relayProgressHandlers,
                 sendSignal,
                 waitForRelayReady,
                 waitForRelayComplete,
@@ -475,6 +478,7 @@ export function useLiveRoom({
               activeMode,
               transferStartedAt,
               isActive: () => active,
+              peerProgressHandlers,
               waitForResumeOffset,
               reportTransferEvent,
               setState,
@@ -543,6 +547,7 @@ export function useLiveRoom({
         pausedIncoming,
         pausePromises,
         resumeWaiters,
+        peerProgressHandlers,
         setState,
         setConnection,
         updateDataPeer,
@@ -681,6 +686,10 @@ export function useLiveRoom({
         if (status === 'ready') {
           const resolver = relayReadyWaiters.get(transferID)
           if (resolver) resolver(typeof offset === 'number' && offset > 0 ? Math.floor(offset) : 0)
+        } else if (status === 'progress') {
+          if (typeof offset === 'number' && Number.isFinite(offset) && offset >= 0) {
+            relayProgressHandlers.get(transferID)?.(Math.floor(offset))
+          }
         } else if (status === 'complete' || status === 'error') {
           const resolver = relayCompleteWaiters.get(transferID)
           if (resolver) resolver(status === 'complete')

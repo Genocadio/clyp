@@ -106,6 +106,8 @@ export interface IncomingTransfer {
   startedAt: number
   chunks: ArrayBuffer[]
   opfsWriter: OpfsTransferWriter | null
+  opfsPendingChunks: ArrayBuffer[]
+  opfsPendingBytes: number
   received: number
   sequence: number
   expectingBinary: boolean

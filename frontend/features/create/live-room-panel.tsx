@@ -188,27 +188,42 @@ export function LiveRoomPanel({
   }, [activityItemIDs, activityItems.length])
 
   async function leave() {
+    if (leaving) return
     setLeaving(true)
+    setSoloRoomCode(null)
+    disconnect()
     try {
       if (!roomClosed.current) {
+        const endRequest =
+          isHost && peerIDs.length === 0
+            ? api.closeRoom(roomID, participantToken)
+            : api.leaveRoom(roomID, participantToken)
         try {
-          await api.leaveRoom(roomID, participantToken)
+          await endRequest
         } catch (error) {
-          if (!(error instanceof ApiError) || !['forbidden', 'room_expired', 'room_unavailable'].includes(error.code)) {
-            throw error
+          if (
+            !(error instanceof ApiError) ||
+            !['forbidden', 'room_expired', 'room_unavailable', 'not_found'].includes(error.code)
+          ) {
+            if (isHost && peerIDs.length > 0) {
+              await api.closeRoom(roomID, participantToken).catch(() => undefined)
+            }
           }
         }
         roomClosed.current = true
       }
-      disconnect()
-      await clearRoomFiles(roomID)
-      clearRoomStorageError()
-    } catch (error) {
-      showToast(error instanceof Error ? error.message : 'Could not leave the session or clear its local files. Try again.')
-      setLeaving(false)
-      return
+    } finally {
+      try {
+        await Promise.race([
+          clearRoomFiles(roomID),
+          new Promise<void>((resolve) => window.setTimeout(resolve, 1500)),
+        ])
+        clearRoomStorageError()
+      } catch {
+        // Best-effort local storage cleanup; never block ending the session.
+      }
+      onLeave()
     }
-    onLeave()
   }
 
   async function disconnectPeer(participantID: string) {

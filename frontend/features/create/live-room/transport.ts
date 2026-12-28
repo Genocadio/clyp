@@ -5,15 +5,24 @@ import type { PeerTransportPath, TransferRoute, TransferTelemetry } from './type
  * Waits until the DataChannel buffer drains below the limit.
  * Returns false when the buffer does not drain in time: the link is stalled.
  */
-export function waitForBufferLow(channel: RTCDataChannel, limit: number, timeoutMs: number): Promise<boolean> {
+export function waitForBufferLow(
+  channel: RTCDataChannel,
+  limit: number,
+  timeoutMs: number,
+  onProgress?: () => void,
+): Promise<boolean> {
   if (channel.readyState !== 'open' || channel.bufferedAmount <= limit) {
+    onProgress?.()
     return Promise.resolve(true)
   }
   return new Promise((resolve) => {
     let pollTimer: number | null = null
     let timeoutTimer: number | null = null
     let settled = false
-    const onDrained = () => settle(true)
+    const onDrained = () => {
+      onProgress?.()
+      settle(true)
+    }
     // A closed or failed channel is handled by the caller's readyState check.
     const onInterrupted = () => settle(true)
     function settle(drained: boolean) {
@@ -36,8 +45,10 @@ export function waitForBufferLow(channel: RTCDataChannel, limit: number, timeout
     channel.addEventListener('close', onInterrupted)
     channel.addEventListener('error', onInterrupted)
     timeoutTimer = window.setTimeout(() => settle(false), timeoutMs)
-    // Fallback poll guards against browsers (notably Firefox) occasionally missing bufferedamountlow.
+    // Fallback poll guards against browsers (notably Firefox) occasionally missing bufferedamountlow,
+    // and keeps sender progress gliding smoothly while the SCTP buffer drains.
     pollTimer = window.setInterval(() => {
+      onProgress?.()
       if (channel.readyState !== 'open' || channel.bufferedAmount <= limit) {
         settle(true)
       }

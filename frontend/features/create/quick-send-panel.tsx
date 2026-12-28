@@ -140,19 +140,17 @@ export function QuickSendPanel({
     finishing.current = true
     setBusy(true)
     setError(null)
-    try {
-      await api.leaveRoom(roomID, participantToken)
-    } catch (err) {
-      if (!(err instanceof ApiError) || !['forbidden', 'room_expired', 'room_unavailable'].includes(err.code)) {
-        setError(err instanceof Error ? err.message : 'Could not cancel the transfer.')
-        finishing.current = false
-        setBusy(false)
-        return
-      }
-    }
     disconnect()
     try {
-      await clearRoomFiles(roomID)
+      await api.leaveRoom(roomID, participantToken)
+    } catch {
+      // Best-effort cleanup on cancel; never trap the user in a canceled quick send.
+    }
+    try {
+      await Promise.race([
+        clearRoomFiles(roomID),
+        new Promise<void>((resolve) => window.setTimeout(resolve, 1500)),
+      ])
       clearRoomStorageError()
     } catch {
       // Ignore cleanup error on cancel.
@@ -311,14 +309,19 @@ export function QuickSendPanel({
               state.sentFiles[index]?.name === file.name && state.sentFiles[index]?.size === file.size
                 ? state.sentFiles[index]
                 : state.sentFiles.find((entry) => entry.name === file.name && entry.size === file.size)
-            const ratio = progress && progress.size > 0 ? Math.min(100, Math.round((progress.sentBytes / progress.size) * 100)) : 0
+            const ratio =
+              progress && progress.size > 0
+                ? progress.sentBytes >= progress.size
+                  ? 100
+                  : Math.min(99, Math.floor((progress.sentBytes / progress.size) * 100))
+                : 0
             return (
               <li key={`${file.name}-${index}`} className="flex flex-col gap-1.5 rounded-2xl bg-surface p-3">
                 <div className="flex items-center gap-3">
                   <span className="min-w-0 flex-1 truncate text-sm text-foreground" title={file.name}>
                     {file.name}
                   </span>
-                  <span className="shrink-0 text-xs text-muted-foreground">
+                  <span className="shrink-0 text-xs tabular-nums text-muted-foreground">
                     {progress?.status === 'sent' ? (
                       <span className="inline-flex items-center gap-1 font-medium text-success">
                         <Check className="size-3.5" aria-hidden /> Sent
@@ -337,7 +340,7 @@ export function QuickSendPanel({
                 {progress && (progress.status === 'sending' || progress.status === 'verifying') ? (
                   <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted">
                     <div
-                      className="h-full rounded-full bg-primary transition-[width] duration-150"
+                      className="h-full rounded-full bg-primary transition-[width] duration-150 ease-out"
                       style={{ width: `${progress.status === 'verifying' ? 100 : ratio}%` }}
                     />
                   </div>

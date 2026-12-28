@@ -1,0 +1,20 @@
+{
+  "name": "clyp",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "frontend"
+  ],
+  "scripts": {
+    "dev": "(test -f frontend/out/index.html || npm run build:frontend) && node server.mjs",
+    "build:frontend": "npm run build --workspace=clyp-frontend",
+    "build": "npm run build:frontend",
+    "start": "node server.mjs",
+    "lint": "npm run typecheck --workspace=clyp-frontend"
+  },
+  "dependencies": {
+    "express": "^5.1.0",
+    "ws": "^8.18.0"
+  }
+}

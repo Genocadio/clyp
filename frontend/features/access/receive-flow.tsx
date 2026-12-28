@@ -43,6 +43,7 @@ interface ResolvedCode {
 interface PersistedRoomSession {
   phase?: string
   mode?: 'quick_send' | 'session'
+  isHost?: boolean
   code?: string
   roomID?: string
   participantToken?: string
@@ -70,6 +71,7 @@ export function ReceiveFlow({ expectedShareId }: ReceiveFlowProps) {
     roomID: string
     roomCode: string
     participantToken: string
+    isHost?: boolean
     files: File[]
     receivedFiles: ReceivedLiveFile[]
   } | null>(null)
@@ -209,6 +211,7 @@ export function ReceiveFlow({ expectedShareId }: ReceiveFlowProps) {
               roomID: record.roomID,
               roomCode: record.code,
               participantToken: record.participantToken,
+              isHost: Boolean(record.isHost),
               files,
               receivedFiles,
             })
@@ -303,11 +306,13 @@ export function ReceiveFlow({ expectedShareId }: ReceiveFlowProps) {
         roomID: created.room.id,
         roomCode,
         participantToken: created.participant_token,
+        isHost: true,
         files: [],
         receivedFiles: [],
       }
       persistReceiveRoom({
         phase: 'active',
+        isHost: true,
         code: room.roomCode,
         roomID: room.roomID,
         participantToken: room.participantToken,
@@ -346,7 +351,7 @@ export function ReceiveFlow({ expectedShareId }: ReceiveFlowProps) {
     setSessionPersistenceError(null)
     clearReceiveRoomSession()
     publishSessionState(null)
-  }, [])
+  }, [clearReceiveRoomSession])
 
   const exitLiveRoom = useCallback(() => {
     const room = liveRoom
@@ -416,6 +421,7 @@ export function ReceiveFlow({ expectedShareId }: ReceiveFlowProps) {
           roomID={liveRoom.roomID}
           roomCode={liveRoom.roomCode}
           participantToken={liveRoom.participantToken}
+          isHost={Boolean(liveRoom.isHost)}
           files={liveRoom.files}
           initialReceivedFiles={liveRoom.receivedFiles}
           api={api}

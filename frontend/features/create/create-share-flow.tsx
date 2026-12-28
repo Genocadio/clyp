@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useRouter } from 'next/navigation'
 import { Alert, ErrorAlert } from '@/components/ui/alert'
+import { Button } from '@/components/ui/button'
 import { useApi } from '@/lib/api/api-context'
 import { ApiError } from '@/lib/api/client'
 import type { CodeIssue, RoomCreatedResponse, RoomJoinRequest, Share } from '@/lib/api/types'
@@ -60,6 +61,7 @@ export function CreateShareFlow() {
   const [reservation, setReservation] = useState<RoomReservation | null>(null)
   const [linkReservation, setLinkReservation] = useState<RoomReservation | null>(null)
   const [pendingRoomRequests, setPendingRoomRequests] = useState<RoomJoinRequest[]>([])
+  const [reconnecting, setReconnecting] = useState(false)
   const reservationPromise = useRef<Promise<RoomCreatedResponse> | null>(null)
   const codeIssueInFlight = useRef(false)
   const codeIssueCompleted = useRef(false)
@@ -201,7 +203,10 @@ export function CreateShareFlow() {
             if (activeEffect) setReservation(record)
             return
           } catch (error) {
-            if (error instanceof ApiError && (error.status === 404 || error.status === 410)) {
+            if (
+              error instanceof ApiError &&
+              (error.status === 403 || error.status === 404 || error.status === 410 || error.code === 'network_error')
+            ) {
               window.sessionStorage.removeItem(ROOM_RESERVATION_KEY)
             } else {
               throw error
@@ -209,8 +214,8 @@ export function CreateShareFlow() {
           }
         }
 
-        const created = await reserveRoom()
-        if (activeEffect) saveReservation(created)
+        const created = await reserveRoomWithRetry(() => activeEffect)
+        if (activeEffect && created) saveReservation(created)
       } catch (error) {
         if (activeEffect) {
           if (resumeShareId && SHARE_ID_PATTERN.test(resumeShareId)) {
@@ -251,6 +256,23 @@ export function CreateShareFlow() {
     return reservationPromise.current
   }
 
+  async function reserveRoomWithRetry(isActive: () => boolean = () => true): Promise<RoomCreatedResponse | null> {
+    const delays = [1000, 2000, 4000]
+    let lastError: unknown = null
+    for (let attempt = 0; attempt <= delays.length; attempt++) {
+      if (!isActive()) return null
+      try {
+        return await reserveRoom()
+      } catch (error) {
+        lastError = error
+        const transient = error instanceof ApiError && (error.code === 'network_error' || error.status >= 500)
+        if (!transient || attempt === delays.length) throw error
+        await new Promise((resolve) => window.setTimeout(resolve, delays[attempt]))
+      }
+    }
+    throw lastError
+  }
+
   async function setRoomPIN(pin: string) {
     if (!reservation) throw new Error('Your code is not ready yet.')
     await api.setRoomPIN(reservation.roomID, reservation.participantToken, pin)
@@ -260,16 +282,41 @@ export function CreateShareFlow() {
   }
 
   useEffect(() => {
-    if (step !== 'compose' || !reservation) return
+    if (step !== 'compose' || reservation) return
+    let activeEffect = true
+    const tryRecover = () => {
+      if (!activeEffect || document.hidden) return
+      void reserveRoomWithRetry(() => activeEffect)
+        .then((fresh) => {
+          if (activeEffect && fresh) saveReservation(fresh)
+        })
+        .catch((error) => {
+          if (activeEffect) setCreateError(error)
+        })
+    }
+    window.addEventListener('online', tryRecover)
+    document.addEventListener('visibilitychange', tryRecover)
+    return () => {
+      activeEffect = false
+      window.removeEventListener('online', tryRecover)
+      document.removeEventListener('visibilitychange', tryRecover)
+    }
+  }, [reservation, step])
+
+  useEffect(() => {
+    if (step !== 'compose' || !reservation) {
+      setReconnecting(false)
+      return
+    }
     const controller = new AbortController()
-    const lostConnection = new Error('Lost the connection to the server. Reconnecting…')
     async function renewReservation() {
       window.sessionStorage.removeItem(ROOM_RESERVATION_KEY)
       setPendingRoomRequests([])
       setCreateError(null)
+      setReconnecting(false)
       try {
-        const fresh = await reserveRoom()
-        if (!controller.signal.aborted) saveReservation(fresh)
+        const fresh = await reserveRoomWithRetry(() => !controller.signal.aborted)
+        if (!controller.signal.aborted && fresh) saveReservation(fresh)
       } catch (reserveError) {
         if (!controller.signal.aborted) setCreateError(reserveError)
       }
@@ -280,7 +327,7 @@ export function CreateShareFlow() {
       signal: controller.signal,
       onRequests: setPendingRoomRequests,
       onGone: () => void renewReservation(),
-      onForbidden: () => setCreateError(new Error('This code can no longer be managed from this page. Reload to get a new one.')),
+      onForbidden: () => void renewReservation(),
       checkOnce: async () => {
         try {
           return (await api.listRoomJoinRequests(reservation.roomID, reservation.participantToken)).requests
@@ -294,10 +341,12 @@ export function CreateShareFlow() {
           throw error
         }
       },
-      onConnectionProblem: (problem) =>
-        setCreateError((current: unknown) => (problem ? current ?? lostConnection : current === lostConnection ? null : current)),
+      onConnectionProblem: (problem) => setReconnecting(problem),
     })
-    return () => controller.abort()
+    return () => {
+      controller.abort()
+      setReconnecting(false)
+    }
   }, [api, reservation, step])
 
   async function createLink(next: ComposeDraft) {
@@ -372,6 +421,7 @@ export function CreateShareFlow() {
         throw error
       }
       const room: ActiveRoom = { ...reservation, files, receivedFiles: [] }
+      window.sessionStorage.removeItem(ROOM_RESERVATION_KEY)
       persistRoomSession(reservation, 'quick_send')
       setReservation(null)
       setPendingRoomRequests([])
@@ -401,6 +451,7 @@ export function CreateShareFlow() {
     try {
       await api.activateRoom(reservation.roomID, reservation.participantToken, 'direct_session')
       const room: ActiveRoom = { ...reservation, files: [], receivedFiles: [] }
+      window.sessionStorage.removeItem(ROOM_RESERVATION_KEY)
       persistRoomSession(reservation, 'session')
       setReservation(null)
       setPendingRoomRequests([])
@@ -435,6 +486,7 @@ export function CreateShareFlow() {
         throw error
       }
       const room: ActiveRoom = { ...reservation, files, receivedFiles: [] }
+      window.sessionStorage.removeItem(ROOM_RESERVATION_KEY)
       persistRoomSession(reservation, isQuickSend ? 'quick_send' : 'session')
       setReservation(null)
       setPendingRoomRequests([])
@@ -591,15 +643,22 @@ export function CreateShareFlow() {
   }
 
   function leaveRoom() {
+    window.sessionStorage.removeItem(ROOM_RESERVATION_KEY)
     clearPersistedSession(ROOM_SESSION_KEY)
     releaseRoomOwner()
     publishSessionState(null)
     setActiveRoom(null)
+    setReservation(null)
+    setPendingRoomRequests([])
     setCreateError(null)
     setSessionPersistenceError(null)
     setSessionWarning(null)
     setStep('compose')
-    void reserveRoom().then(saveReservation).catch(setCreateError)
+    void reserveRoomWithRetry()
+      .then((fresh) => {
+        if (fresh) saveReservation(fresh)
+      })
+      .catch(setCreateError)
   }
 
   function exitLiveRoom() {
@@ -637,7 +696,11 @@ export function CreateShareFlow() {
     codeIssueInFlight.current = false
     codeIssueCompleted.current = false
     setStep('compose')
-    void reserveRoom().then(saveReservation).catch(setCreateError)
+    void reserveRoomWithRetry()
+      .then((fresh) => {
+        if (fresh) saveReservation(fresh)
+      })
+      .catch(setCreateError)
   }
 
   async function leaveShareActive(recoveryGenerated: boolean) {
@@ -715,6 +778,16 @@ export function CreateShareFlow() {
   }
 
   const unknownOutcome = createError instanceof ApiError && createError.code === 'network_error'
+  const retryReservation = !reservation
+    ? () => {
+        setCreateError(null)
+        void reserveRoomWithRetry()
+          .then((fresh) => {
+            if (fresh) saveReservation(fresh)
+          })
+          .catch(setCreateError)
+      }
+    : undefined
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
@@ -727,15 +800,21 @@ export function CreateShareFlow() {
           error={
             createError ? (
               unknownOutcome ? (
-                <Alert tone="danger" role="alert">
-                  Connection lost.
+                <Alert tone="warning" role="alert" title="Connection interrupted">
+                  <p>Could not reach the server. Check your connection and try again.</p>
+                  {retryReservation ? (
+                    <Button variant="outline" size="lg" className="mt-3 h-11 px-4" onClick={retryReservation}>
+                      Try again
+                    </Button>
+                  ) : null}
                 </Alert>
               ) : (
-                <ErrorAlert
-                  error={createError}
-                  onRetry={!reservation ? () => void reserveRoom().then(saveReservation).catch(setCreateError) : undefined}
-                />
+                <ErrorAlert error={createError} onRetry={retryReservation} />
               )
+            ) : reconnecting ? (
+              <Alert tone="warning" role="status">
+                Reconnecting to server…
+              </Alert>
             ) : null
           }
           onSubmit={startDirect}

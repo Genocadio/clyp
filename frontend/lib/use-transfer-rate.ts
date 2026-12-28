@@ -30,7 +30,7 @@ export function useTransferRate(bytes: number, active: boolean): number {
     const timer = window.setInterval(() => {
       const meter = meterRef.current
       if (meter) setRate(meter.rate(Date.now()))
-    }, 1000)
+    }, 500)
     return () => window.clearInterval(timer)
   }, [active])
 

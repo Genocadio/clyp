@@ -240,7 +240,15 @@ const GENERIC_COPY: ErrorCopy = {
 }
 
 export function describeError(error: unknown): ErrorCopy {
-  if (!(error instanceof ApiError)) return GENERIC_COPY
+  if (!(error instanceof ApiError)) {
+    if (error instanceof Error && error.name === 'Error') {
+      const message = error.message.trim()
+      if (message && message.length <= 200) {
+        return { title: 'Action needed', message, retryable: true }
+      }
+    }
+    return GENERIC_COPY
+  }
   const byCode = COPY_BY_CODE[error.code]
   if (byCode) return byCode
   if (error.status >= 500) return SERVER_ERROR_COPY

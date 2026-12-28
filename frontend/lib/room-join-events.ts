@@ -37,6 +37,8 @@ export interface WatchJoinOptions {
   checkOnce?: () => Promise<RoomJoinRequest>
   /** Called with true while the socket is down and retrying, false once it is back. */
   onConnectionProblem?: (problem: boolean) => void
+  /** Consecutive disconnects before reporting a connection problem. Defaults to 1. */
+  reportAfterFailures?: number
   createSocket?: (url: string) => SocketLike
   /** Backoff between reconnects, in ms (tests shorten it). */
   retryDelays?: number[]
@@ -60,6 +62,10 @@ export function outcomeFor(request: RoomJoinRequest): JoinOutcome | null {
   return null
 }
 
+function isDocumentHidden(): boolean {
+  return typeof document !== 'undefined' && document.hidden
+}
+
 interface PushSocketOptions {
   url: string
   /** The first message, sent as soon as the socket opens. */
@@ -67,11 +73,12 @@ interface PushSocketOptions {
   signal?: AbortSignal
   createSocket?: (url: string) => SocketLike
   retryDelays?: number[]
+  reportAfterFailures?: number
   onConnectionProblem?: (problem: boolean) => void
   /** Handles one parsed message. Call healthy() once the server answered properly. */
   onMessage: (message: unknown, healthy: () => void) => void
-  /** Runs before each reconnect, with the number of failures so far. */
-  beforeRetry?: (failures: number) => Promise<void> | void
+  /** Runs before each reconnect, with the number of failures so far and a healthy() callback for HTTP reachability. */
+  beforeRetry?: (failures: number, healthy: () => void) => Promise<void> | void
 }
 
 /**
@@ -81,16 +88,49 @@ interface PushSocketOptions {
 function openPushSocket(options: PushSocketOptions): { stop: () => void } {
   const createSocket = options.createSocket ?? ((url: string) => new WebSocket(url) as unknown as SocketLike)
   const delays = options.retryDelays ?? DEFAULT_RETRY_DELAYS
+  const reportThreshold = Math.max(1, options.reportAfterFailures ?? 1)
   let socket: SocketLike | null = null
   let retryTimer: ReturnType<typeof setTimeout> | null = null
   let failures = 0
+  let reportedProblem = false
   let stopped = false
+
+  const clearRetryTimer = () => {
+    if (retryTimer !== null) {
+      clearTimeout(retryTimer)
+      retryTimer = null
+    }
+  }
+
+  const reportProblem = () => {
+    if (stopped || reportedProblem || isDocumentHidden()) return
+    reportedProblem = true
+    options.onConnectionProblem?.(true)
+  }
+
+  const healthy = () => {
+    failures = 0
+    if (!reportedProblem) return
+    reportedProblem = false
+    options.onConnectionProblem?.(false)
+  }
+
+  const wakeReconnect = () => {
+    if (stopped || isDocumentHidden()) return
+    if (socket !== null) return
+    if (retryTimer !== null) {
+      clearRetryTimer()
+      open()
+    }
+  }
 
   const stop = () => {
     if (stopped) return
     stopped = true
-    if (retryTimer !== null) clearTimeout(retryTimer)
+    clearRetryTimer()
     options.signal?.removeEventListener('abort', stop)
+    if (typeof window !== 'undefined') window.removeEventListener('online', wakeReconnect)
+    if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', wakeReconnect)
     const current = socket
     socket = null
     if (current) {
@@ -100,24 +140,24 @@ function openPushSocket(options: PushSocketOptions): { stop: () => void } {
       current.close()
     }
   }
-  const healthy = () => {
-    if (failures === 0) return
-    failures = 0
-    options.onConnectionProblem?.(false)
-  }
+
   const scheduleRetry = () => {
     if (stopped) return
-    options.onConnectionProblem?.(true)
     const delay = delays[Math.min(failures, delays.length - 1)]
     failures++
+    if (failures >= reportThreshold) {
+      reportProblem()
+    }
+    clearRetryTimer()
     retryTimer = setTimeout(() => {
       retryTimer = null
       void (async () => {
-        await options.beforeRetry?.(failures)
+        await options.beforeRetry?.(failures, healthy)
         open()
       })()
     }, delay)
   }
+
   const open = () => {
     if (stopped) return
     let next: SocketLike
@@ -150,6 +190,8 @@ function openPushSocket(options: PushSocketOptions): { stop: () => void } {
     stopped = true
   } else {
     options.signal?.addEventListener('abort', stop, { once: true })
+    if (typeof window !== 'undefined') window.addEventListener('online', wakeReconnect)
+    if (typeof document !== 'undefined') document.addEventListener('visibilitychange', wakeReconnect)
     open()
   }
   return { stop }
@@ -179,6 +221,7 @@ export function watchJoinRequest(options: WatchJoinOptions): Promise<JoinOutcome
       auth: { type: 'authenticate', status_token: options.statusToken },
       createSocket: options.createSocket,
       retryDelays: options.retryDelays,
+      reportAfterFailures: options.reportAfterFailures ?? 1,
       onConnectionProblem: options.onConnectionProblem,
       onMessage: (raw, healthy) => {
         const message = raw as JoinStatusEvent
@@ -193,10 +236,12 @@ export function watchJoinRequest(options: WatchJoinOptions): Promise<JoinOutcome
         if (outcome) finish(outcome)
       },
       // After a couple of failed sockets, also ask over HTTP: WebSockets may be blocked.
-      beforeRetry: async (failures) => {
+      beforeRetry: async (failures, healthy) => {
         if (failures < 2 || !options.checkOnce || settled) return
         try {
-          const outcome = outcomeFor(await options.checkOnce())
+          const current = await options.checkOnce()
+          healthy()
+          const outcome = outcomeFor(current)
           if (outcome) finish(outcome)
         } catch (error) {
           finish({ kind: 'unavailable', reason: error instanceof Error ? error.message : 'unavailable' })
@@ -225,6 +270,8 @@ export interface FollowPendingOptions {
   /** One HTTP read of the list when sockets keep failing; throw 'room_unavailable' when gone. */
   checkOnce?: () => Promise<RoomJoinRequest[]>
   onConnectionProblem?: (problem: boolean) => void
+  /** Consecutive disconnects before reporting a connection problem. Defaults to 3 for silent background recovery. */
+  reportAfterFailures?: number
   createSocket?: (url: string) => SocketLike
   retryDelays?: number[]
 }
@@ -248,6 +295,7 @@ export function followPendingRequests(options: FollowPendingOptions): void {
     signal: options.signal,
     createSocket: options.createSocket,
     retryDelays: options.retryDelays,
+    reportAfterFailures: options.reportAfterFailures ?? 3,
     onConnectionProblem: options.onConnectionProblem,
     onMessage: (raw, healthy) => {
       const message = raw as PendingListEvent
@@ -258,11 +306,14 @@ export function followPendingRequests(options: FollowPendingOptions): void {
       healthy()
       options.onRequests(Array.isArray(message.requests) ? message.requests : [])
     },
-    beforeRetry: async (failures) => {
+    beforeRetry: async (failures, healthy) => {
       if (failures < 2 || !options.checkOnce || done || options.signal.aborted) return
       try {
         const requests = await options.checkOnce()
-        if (!done && !options.signal.aborted) options.onRequests(requests)
+        if (!done && !options.signal.aborted) {
+          healthy()
+          options.onRequests(requests)
+        }
       } catch (error) {
         if (error instanceof Error && error.message === 'room_unavailable' && !options.signal.aborted) end(options.onGone)
         // Anything else: keep trying the socket.
