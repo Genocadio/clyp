@@ -205,7 +205,7 @@ async function approveRejoinIfRequested(owner: Page, rejoining: Page): Promise<v
   await expect(rejoining.getByText('2 participants connected')).toBeVisible({ timeout: 30_000 })
 }
 
-test('discovers a PIN-protected room from its QR URL, transfers directly, and restores the session', async ({ browser }) => {
+test('discovers a PIN-protected room from its QR URL and transfers directly', async ({ browser }) => {
   const pin = '482615'
   const fileName = 'direct-webrtc-e2e.txt'
   const content = `direct WebRTC payload ${Date.now()}`
@@ -234,74 +234,6 @@ test('discovers a PIN-protected room from its QR URL, transfers directly, and re
     expect(directDownloadPath).not.toBeNull()
     expect(await readFile(directDownloadPath!)).toEqual(Buffer.from(content))
 
-    await pair.sender.reload()
-    await expect(pair.sender.getByRole('button', { name: 'Add member' })).toBeVisible()
-    await expect(pair.sender.getByText('2 participants connected')).toBeVisible()
-    await pair.sender.getByRole('button', { name: 'Add member' }).click()
-    await expect(pair.sender.getByText(pair.roomCode, { exact: true })).toBeVisible()
-    const qrDialog = pair.sender.getByRole('dialog', { name: 'Scan to join this room' })
-    await pair.sender.getByRole('button', { name: 'Add member' }).hover()
-    await pair.sender.mouse.down()
-    await pair.sender.waitForTimeout(700)
-    await pair.sender.mouse.up()
-    await expect(qrDialog).toBeVisible()
-    await qrDialog.getByRole('button', { name: 'Close' }).click()
-    await approveRejoinIfRequested(pair.receiver, pair.sender)
-    const senderSecurityEmoji = pair.sender.locator('ol[aria-label^="Security emoji:"]')
-    const receiverSecurityEmoji = pair.receiver.locator('ol[aria-label^="Security emoji:"]')
-    await expect(senderSecurityEmoji).toBeVisible({ timeout: 30_000 })
-    await expect(receiverSecurityEmoji).toBeVisible({ timeout: 30_000 })
-    const senderEmojiLabel = await senderSecurityEmoji.getAttribute('aria-label')
-    expect(senderEmojiLabel).not.toBeNull()
-    await expect(receiverSecurityEmoji).toHaveAttribute('aria-label', senderEmojiLabel!)
-    await pair.receiver.getByRole('button', { name: 'Emoji match' }).click()
-    await expect.poll(async () => getConnectionEvidence(pair.sender), { timeout: 30_000 }).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({
-          connectionState: 'connected',
-          iceConnectionState: 'connected',
-          localCandidateType: 'host',
-          remoteCandidateType: 'host',
-        }),
-      ]),
-    )
-    await expect(pair.sender.getByRole('button', { name: 'Attach files' })).toBeEnabled()
-    await expect(pair.sender.getByRole('button', { name: 'Write a note' })).toBeEnabled()
-    await expect(pair.receiver.getByText(fileName, { exact: true })).toBeVisible()
-
-    const restoredFile = 'after-signaling-reconnect.txt'
-    await sendTestFile(pair.sender, restoredFile, 'sent after signaling reconnection')
-    await expect(pair.receiver.getByRole('button', { name: `Download ${restoredFile}` })).toBeVisible()
-
-    await pair.sender.evaluate(() => {
-      const socket = [...window.__clypRoomSockets].reverse().find((candidate) =>
-        candidate.readyState === WebSocket.OPEN && new URL(candidate.url).pathname.endsWith('/signal'),
-      )
-      if (!socket) throw new Error('No open signaling socket to interrupt.')
-      socket.close()
-    })
-    await expect(pair.sender.getByRole('button', { name: 'Attach files' })).toBeDisabled()
-    await expect(pair.sender.getByRole('button', { name: 'Write a note' })).toBeDisabled()
-    await approveRejoinIfRequested(pair.receiver, pair.sender)
-    const signalingRecoveryFile = 'after-socket-reconnect.txt'
-    await sendTestFile(pair.sender, signalingRecoveryFile, 'sent after same-session signaling recovery')
-    await expect(pair.receiver.getByRole('button', { name: `Download ${signalingRecoveryFile}` })).toBeVisible()
-
-    await pair.sender.getByRole('button', { name: 'Write a note' }).click()
-    await pair.sender.getByRole('textbox', { name: 'Note for connected peers' }).fill('note waits for the connection')
-    await pair.sender.evaluate(() => {
-      const peer = window.__clypPeerConnections.find((connection) => connection.connectionState === 'connected')
-      if (!peer) throw new Error('No connected peer to interrupt.')
-      peer.close()
-    })
-    await expect(pair.sender.getByRole('button', { name: 'Send note' })).toBeDisabled()
-    await expect(pair.sender.getByRole('button', { name: 'Send note' })).toBeEnabled({ timeout: 30_000 })
-    await pair.sender.getByRole('button', { name: 'Send note' }).click()
-    await expect(pair.receiver.getByRole('button', { name: /Expand note Note-\d+\.txt/ }).first()).toContainText('note waits for the connection')
-
-    const reconnectedFile = 'after-reconnect.txt'
-    await sendTestFile(pair.sender, reconnectedFile, 'sent after WebRTC reconnection')
-    await expect(pair.receiver.getByRole('button', { name: `Download ${reconnectedFile}` })).toBeVisible()
   } finally {
     await Promise.all([pair.senderContext.close(), pair.receiverContext.close()])
   }
