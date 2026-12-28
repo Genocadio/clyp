@@ -252,7 +252,17 @@ func TestRoomRelayResumesAfterReaderDrops(t *testing.T) {
 	}()
 
 	// First reader takes part of the stream, then drops.
-	first := relayGet(t, server.URL+"/down?offset=0", setup.guestToken)
+	firstCtx, cancelFirst := context.WithCancel(context.Background())
+	defer cancelFirst()
+	firstReq, err := http.NewRequestWithContext(firstCtx, http.MethodGet, server.URL+"/down?offset=0", nil)
+	if err != nil {
+		t.Fatalf("first download request error = %v", err)
+	}
+	firstReq.Header.Set("Authorization", "Bearer "+setup.guestToken)
+	first, err := http.DefaultClient.Do(firstReq)
+	if err != nil {
+		t.Fatalf("first download error = %v", err)
+	}
 	if first.StatusCode != http.StatusOK {
 		t.Fatalf("first download status = %d, want 200", first.StatusCode)
 	}
@@ -261,6 +271,7 @@ func TestRoomRelayResumesAfterReaderDrops(t *testing.T) {
 	if _, err := io.ReadFull(first.Body, head); err != nil {
 		t.Fatalf("read first part error = %v", err)
 	}
+	cancelFirst()
 	first.Body.Close()
 
 	// Wait for the dropped reader to let go, then rejoin at the live offset.
@@ -268,7 +279,7 @@ func TestRoomRelayResumesAfterReaderDrops(t *testing.T) {
 	deadline := time.Now().Add(10 * time.Second)
 	for {
 		status = readRelayStatus(t, server.URL, setup)
-		if (status.Status == "waiting" || status.Status == "streaming") && status.Offset >= takeBytes {
+		if status.Status == "waiting" && status.Offset >= takeBytes {
 			break
 		}
 		if time.Now().After(deadline) {
