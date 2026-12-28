@@ -85,6 +85,15 @@ async function toApiError(response: Response): Promise<ApiError> {
   })
 }
 
+export type ChunkedRelaySupport = 'unknown' | 'supported' | 'unsupported'
+
+let chunkedRelaySupport: ChunkedRelaySupport = 'unknown'
+
+/** Reports whether the active backend advertised multi-PUT chunked relay uploads. */
+export function getChunkedRelaySupport(): ChunkedRelaySupport {
+  return chunkedRelaySupport
+}
+
 /**
  * Typed endpoint functions for the Clyp HTTP API.
  */
@@ -115,6 +124,9 @@ export function createApiClient(apiBasePath: string, transport: Transport) {
     }
 
     if (!response.ok) throw await toApiError(response)
+    if (path.startsWith('/v1/rooms')) {
+      chunkedRelaySupport = response.headers.get('X-Clyp-Relay-Chunked') === '1' ? 'supported' : 'unsupported'
+    }
     return response
   }
 

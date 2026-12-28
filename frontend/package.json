@@ -2,11 +2,13 @@
   "name": "clyp-frontend",
   "version": "0.1.0",
   "private": true,
+  "packageManager": "bun@1.4.5",
   "scripts": {
     "dev": "next dev -p 3000 -H 0.0.0.0",
     "build": "next build",
     "start": "next start -p 3000 -H 0.0.0.0",
     "typecheck": "tsc --noEmit",
+    "test": "bun scripts/run-tests.ts",
     "test:e2e": "playwright test"
   },
   "dependencies": {

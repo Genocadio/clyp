@@ -10,6 +10,11 @@ export const STALL_TIMEOUT_MS = 20_000 // No buffer drain for this long means th
 export const SLAB_BYTES = 2 * 1024 * 1024
 export const BUFFER_HIGH = 2 * 1024 * 1024
 export const BUFFER_LOW = 512 * 1024
+export const STRIPE_CHANNEL_COUNT = 3 // Additional parallel DataChannels (4 total with primary)
+export const STRIPE_CHANNEL_PREFIX = 'clyp-stripe-'
+export const STRIPE_THRESHOLD_BYTES = 4 * 1024 * 1024 // Stripe files >= 4 MiB across parallel channels
+export const STRIPE_HEADER_BYTES = 12 // 4-byte magic + 8-byte byte offset
+export const STRIPE_MAGIC = 0x434c5950 // 'CLYP'
 export const OPFS_WRITE_BATCH_BYTES = 512 * 1024 // Batch small incoming chunks before writing to OPFS
 export const PROGRESS_UPDATE_INTERVAL_MS = 80 // Smooth UI progress refresh cadence (~12fps)
 export const PEER_PROGRESS_ACK_INTERVAL_MS = 120 // Receiver-to-sender progress sync over DataChannel

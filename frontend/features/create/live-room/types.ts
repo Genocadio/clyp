@@ -71,9 +71,16 @@ export interface LiveRoomState {
 
 export type PeerTransportPath = 'unknown' | 'lan' | 'p2p' | 'turn'
 
+export interface ResumeAckInfo {
+  offset: number
+  striped: boolean
+}
+
 export interface PeerState {
   connection: RTCPeerConnection
   channel?: RTCDataChannel
+  stripeChannels: RTCDataChannel[]
+  stripeIncomingHandler?: (data: ArrayBuffer | Blob) => void
   candidates: RTCIceCandidateInit[]
   sendLock: boolean
   disconnectTimer?: number
@@ -108,6 +115,12 @@ export interface IncomingTransfer {
   opfsWriter: OpfsTransferWriter | null
   opfsPendingChunks: ArrayBuffer[]
   opfsPendingBytes: number
+  striped: boolean
+  stripedBuffer: Uint8Array | null
+  contiguousOffset: number
+  pendingRanges: Map<number, number>
+  endReceived: boolean
+  endTimer?: number
   received: number
   sequence: number
   expectingBinary: boolean

@@ -3,6 +3,8 @@ import {
   ICE_RESTART_DELAY_MS,
   PEER_DISCONNECT_GRACE_MS,
   POLL_INTERVAL_MS,
+  STRIPE_CHANNEL_COUNT,
+  STRIPE_CHANNEL_PREFIX,
 } from './constants'
 import type { PeerSecurityController } from './peer-security-controller'
 import { webrtcModeLabel } from './transport'
@@ -47,6 +49,15 @@ export class PeerConnectionManager {
     if (peer.disconnectTimer !== undefined) window.clearTimeout(peer.disconnectTimer)
     if (peer.relayFallbackTimer !== undefined) window.clearTimeout(peer.relayFallbackTimer)
     this.opts.onDataPeerChange(participantID, false)
+    peer.stripeIncomingHandler = undefined
+    for (const stripe of peer.stripeChannels) {
+      try {
+        stripe.close()
+      } catch {
+        // Ignore close errors on already-closed channels.
+      }
+    }
+    peer.stripeChannels = []
     peer.channel?.close()
     peer.connection.close()
   }
@@ -110,6 +121,7 @@ export class PeerConnectionManager {
     const connection = new RTCPeerConnection({ iceServers: this.opts.getIceServers() })
     const peer: PeerState = {
       connection,
+      stripeChannels: [],
       candidates: [],
       sendLock: false,
       httpRelayFallback: false,
@@ -205,6 +217,10 @@ export class PeerConnectionManager {
     if (selfID < participantID) {
       const channel = connection.createDataChannel('clyp-transfer', { ordered: true })
       this.opts.onSetupDataChannel(participantID, peer, channel)
+      for (let i = 0; i < STRIPE_CHANNEL_COUNT; i++) {
+        const stripe = connection.createDataChannel(`${STRIPE_CHANNEL_PREFIX}${i}`, { ordered: true })
+        this.opts.onSetupDataChannel(participantID, peer, stripe)
+      }
       void connection
         .createOffer()
         .then((offer) => connection.setLocalDescription(offer))

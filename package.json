@@ -7,11 +7,12 @@
     "frontend"
   ],
   "scripts": {
-    "dev": "(test -f frontend/out/index.html || npm run build:frontend) && node server.mjs",
+    "dev": "node server.mjs",
     "build:frontend": "npm run build --workspace=clyp-frontend",
     "build": "npm run build:frontend",
     "start": "node server.mjs",
-    "lint": "npm run typecheck --workspace=clyp-frontend"
+    "lint": "npm run typecheck --workspace=clyp-frontend",
+    "test": "npm run test --workspace=clyp-frontend"
   },
   "dependencies": {
     "express": "^5.1.0",

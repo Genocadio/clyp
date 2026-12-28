@@ -27,11 +27,99 @@ import {
   PROGRESS_UPDATE_INTERVAL_MS,
   SLAB_BYTES,
   STALL_TIMEOUT_MS,
+  STRIPE_CHANNEL_PREFIX,
+  STRIPE_HEADER_BYTES,
+  STRIPE_MAGIC,
+  STRIPE_THRESHOLD_BYTES,
 } from './constants'
 import { updateIncomingProgress, updateProgress, upsertIncomingProgress } from './progress'
-import { detectTransportPath, routeForPath, waitForBufferLow, webrtcModeLabel } from './transport'
-import type { IncomingTransfer, LiveRoomState, PausedIncoming, PeerState, TransferTelemetry } from './types'
+import {
+  detectTransportPath,
+  routeForPath,
+  waitForAllBuffersDrained,
+  waitForAnyBufferLow,
+  waitForBufferLow,
+  webrtcModeLabel,
+} from './transport'
+import type {
+  IncomingTransfer,
+  LiveRoomState,
+  PausedIncoming,
+  PeerState,
+  ResumeAckInfo,
+  TransferTelemetry,
+} from './types'
 import { digest, makeFileKey, makeOpfsKey } from './utils'
+
+/** Frames one striped chunk with a 12-byte big-endian header: magic (4B) + uint64 offset (8B). */
+export function encodeStripeFrame(offset: number, payload: Uint8Array): Uint8Array {
+  const frame = new Uint8Array(STRIPE_HEADER_BYTES + payload.byteLength)
+  const view = new DataView(frame.buffer, frame.byteOffset, STRIPE_HEADER_BYTES)
+  view.setUint32(0, STRIPE_MAGIC, false)
+  const hi = Math.floor(offset / 0x100000000) >>> 0
+  const lo = offset >>> 0
+  view.setUint32(4, hi, false)
+  view.setUint32(8, lo, false)
+  frame.set(payload, STRIPE_HEADER_BYTES)
+  return frame
+}
+
+/** Decodes a 12-byte striped chunk frame. Returns null if malformed. */
+export function decodeStripeFrame(buffer: ArrayBuffer): { offset: number; payload: ArrayBuffer } | null {
+  if (buffer.byteLength < STRIPE_HEADER_BYTES) return null
+  const view = new DataView(buffer, 0, STRIPE_HEADER_BYTES)
+  if (view.getUint32(0, false) !== STRIPE_MAGIC) return null
+  const hi = view.getUint32(4, false)
+  const lo = view.getUint32(8, false)
+  const offset = hi * 0x100000000 + lo
+  if (!Number.isSafeInteger(offset) || offset < 0) return null
+  return { offset, payload: buffer.slice(STRIPE_HEADER_BYTES) }
+}
+
+/**
+ * Records a received byte range [offset, offset + length) and advances the gap-free
+ * contiguousOffset watermark. Returns the number of newly covered bytes.
+ */
+export function recordReceivedRange(
+  state: { contiguousOffset: number; pendingRanges: Map<number, number> },
+  offset: number,
+  length: number,
+): number {
+  if (length <= 0) return 0
+  const rawEnd = offset + length
+  if (rawEnd <= state.contiguousOffset) return 0
+
+  let newStart = Math.max(offset, state.contiguousOffset)
+  let newEnd = rawEnd
+  let coveredByExisting = 0
+
+  for (const [s, e] of Array.from(state.pendingRanges.entries())) {
+    if (e < newStart || s > newEnd) continue
+    const overlapStart = Math.max(s, newStart)
+    const overlapEnd = Math.min(e, newEnd)
+    if (overlapEnd > overlapStart) coveredByExisting += overlapEnd - overlapStart
+    newStart = Math.min(newStart, s)
+    newEnd = Math.max(newEnd, e)
+    state.pendingRanges.delete(s)
+  }
+
+  const newlyAdded = Math.max(0, rawEnd - Math.max(offset, state.contiguousOffset) - coveredByExisting)
+
+  if (newStart <= state.contiguousOffset) {
+    state.contiguousOffset = Math.max(state.contiguousOffset, newEnd)
+    // Drain any adjacent ranges that now touch contiguousOffset.
+    while (true) {
+      const nextEnd = state.pendingRanges.get(state.contiguousOffset)
+      if (nextEnd === undefined) break
+      state.pendingRanges.delete(state.contiguousOffset)
+      state.contiguousOffset = Math.max(state.contiguousOffset, nextEnd)
+    }
+  } else {
+    state.pendingRanges.set(newStart, newEnd)
+  }
+
+  return newlyAdded
+}
 
 async function flushOpfsPending(transfer: IncomingTransfer): Promise<void> {
   if (!transfer.opfsWriter || transfer.opfsPendingChunks.length === 0) return
@@ -64,12 +152,15 @@ export interface SendDataChannelFileParams {
   transferStartedAt: number
   isActive: () => boolean
   peerProgressHandlers: Map<string, (receivedBytes: number) => void>
-  waitForResumeOffset: (transferID: string) => Promise<number | null>
+  waitForResumeOffset: (transferID: string) => Promise<ResumeAckInfo | null>
   reportTransferEvent: (telemetry: TransferTelemetry) => void
   setState: Dispatch<SetStateAction<LiveRoomState>>
 }
 
-/** Streams one file over an open WebRTC DataChannel with adaptive chunking and OPFS resume. */
+/**
+ * Streams one file over an open WebRTC DataChannel with adaptive chunking,
+ * parallel striped channels for large files, and OPFS resume.
+ */
 export async function sendFileOverDataChannel({
   file,
   sha256,
@@ -91,8 +182,12 @@ export async function sendFileOverDataChannel({
   if (!activeChannel || activeChannel.readyState !== 'open') {
     throw new Error('Connection interrupted.')
   }
-  const resumePromise: Promise<number | null> =
-    file.size >= OPFS_STREAM_THRESHOLD_BYTES ? waitForResumeOffset(transferID) : Promise.resolve(0)
+  const openStripes = peer.stripeChannels.filter((ch) => ch.readyState === 'open')
+  const wantStripe = file.size >= STRIPE_THRESHOLD_BYTES && openStripes.length > 0
+  const needsHandshake = file.size >= OPFS_STREAM_THRESHOLD_BYTES || wantStripe
+  const resumePromise: Promise<ResumeAckInfo | null> = needsHandshake
+    ? waitForResumeOffset(transferID)
+    : Promise.resolve({ offset: 0, striped: false })
   activeChannel.send(
     JSON.stringify({
       type: 'file_start',
@@ -102,11 +197,17 @@ export async function sendFileOverDataChannel({
       content_type: file.type || 'application/octet-stream',
       sha256,
       supports_resume: file.size >= OPFS_STREAM_THRESHOLD_BYTES,
+      supports_stripe: wantStripe,
     }),
   )
-  const confirmedOffset = await resumePromise
-  if (confirmedOffset === null) throw new Error('Receiver did not confirm the resume offset.')
-  const resumeOffset = Math.max(0, Math.min(confirmedOffset, file.size))
+  const confirmed = await resumePromise
+  if (confirmed === null) throw new Error('Receiver did not confirm the resume offset.')
+  const resumeOffset = Math.max(0, Math.min(confirmed.offset, file.size))
+  const useStriped = wantStripe && confirmed.striped
+  const sendChannels: RTCDataChannel[] = useStriped
+    ? [activeChannel, ...peer.stripeChannels.filter((ch) => ch.readyState === 'open')]
+    : [activeChannel]
+
   reportTransferEvent({
     event: resumeOffset > 0 ? 'resumed' : 'started',
     mode: activeMode,
@@ -119,12 +220,16 @@ export async function sendFileOverDataChannel({
   let reportedBytes = resumeOffset
   let peerConfirmedBytes = -1
 
+  const getTotalBuffered = () =>
+    sendChannels.reduce((sum, ch) => sum + (ch.readyState === 'open' ? ch.bufferedAmount : 0), 0)
+
   const emitProgress = (force = false) => {
-    const stillInFlight = queuedBytes < file.size || activeChannel.bufferedAmount > 0
+    const totalBuffered = getTotalBuffered()
+    const stillInFlight = queuedBytes < file.size || totalBuffered > 0
     const rawTarget =
       peerConfirmedBytes >= 0
         ? Math.min(file.size, peerConfirmedBytes)
-        : Math.max(resumeOffset, Math.min(file.size, queuedBytes - activeChannel.bufferedAmount))
+        : Math.max(resumeOffset, Math.min(file.size, queuedBytes - totalBuffered))
     const cappedTarget =
       stillInFlight && peerConfirmedBytes < file.size && file.size > 0
         ? Math.min(rawTarget, file.size - 1)
@@ -146,14 +251,18 @@ export async function sendFileOverDataChannel({
 
   try {
     updateProgress(setState, progressID, { sentBytes: resumeOffset })
-    activeChannel.bufferedAmountLowThreshold = BUFFER_LOW
+    for (const ch of sendChannels) {
+      ch.bufferedAmountLowThreshold = BUFFER_LOW
+    }
     const negotiatedMax = peer.connection.sctp?.maxMessageSize
+    const frameOverhead = useStriped ? STRIPE_HEADER_BYTES : 0
     // Grow toward the negotiated message size, but never past the receiver's limit.
-    const maxChunkBytes =
+    const maxMessageBytes =
       typeof negotiatedMax === 'number' && Number.isFinite(negotiatedMax) && negotiatedMax >= MIN_CHUNK_BYTES
         ? Math.min(MAX_CHUNK_BYTES, Math.floor(negotiatedMax))
         : CHUNK_BYTES
-    let chunkBytes = Math.min(CHUNK_BYTES, maxChunkBytes)
+    const maxPayloadBytes = Math.max(MIN_CHUNK_BYTES, maxMessageBytes - frameOverhead)
+    let chunkBytes = Math.min(CHUNK_BYTES - frameOverhead, maxPayloadBytes)
     let unthrottledBytes = 0
     let slowDrains = 0
 
@@ -162,6 +271,19 @@ export async function sendFileOverDataChannel({
       nextSlabOffset < file.size
         ? file.slice(nextSlabOffset, Math.min(nextSlabOffset + SLAB_BYTES, file.size)).arrayBuffer()
         : null
+
+    const pickBestChannel = (): RTCDataChannel | null => {
+      let best: RTCDataChannel | null = null
+      let bestBuffered = Number.POSITIVE_INFINITY
+      for (const ch of sendChannels) {
+        if (ch.readyState !== 'open') continue
+        if (ch.bufferedAmount < bestBuffered) {
+          bestBuffered = ch.bufferedAmount
+          best = ch
+        }
+      }
+      return best
+    }
 
     while (nextSlabPromise) {
       if (!isActive() || activeChannel.readyState !== 'open') throw new Error('Connection interrupted.')
@@ -175,10 +297,15 @@ export async function sendFileOverDataChannel({
           : null
 
       for (let sub = 0; sub < slab.byteLength; sub += chunkBytes) {
-        if (activeChannel.bufferedAmount > BUFFER_HIGH) {
+        let targetChannel = pickBestChannel()
+        if (!targetChannel) throw new Error('Connection interrupted.')
+        if (targetChannel.bufferedAmount > BUFFER_HIGH) {
           const drainStartedAt = Date.now()
-          const drained = await waitForBufferLow(activeChannel, BUFFER_LOW, STALL_TIMEOUT_MS, () => emitProgress())
-          // The buffer stopped draining: treat the link as stalled and resume later.
+          const drained =
+            sendChannels.length > 1
+              ? await waitForAnyBufferLow(sendChannels, BUFFER_LOW, STALL_TIMEOUT_MS, () => emitProgress())
+              : await waitForBufferLow(activeChannel, BUFFER_LOW, STALL_TIMEOUT_MS, () => emitProgress())
+          // Every active channel stopped draining: treat the link as stalled and resume later.
           if (!drained) throw new Error('Transfer stalled.')
           const drainMs = Date.now() - drainStartedAt
           if (drainMs >= 1500) {
@@ -192,26 +319,42 @@ export async function sendFileOverDataChannel({
           } else if (drainMs < 400) {
             slowDrains = 0
           }
+          targetChannel = pickBestChannel()
         }
-        if (!isActive() || activeChannel.readyState !== 'open') throw new Error('Connection interrupted.')
+        if (!isActive() || activeChannel.readyState !== 'open' || !targetChannel) {
+          throw new Error('Connection interrupted.')
+        }
         const end = Math.min(sub + chunkBytes, slab.byteLength)
-        activeChannel.send(new Uint8Array(slab, sub, end - sub))
+        const payload = new Uint8Array(slab, sub, end - sub)
+        if (useStriped) {
+          const frame = encodeStripeFrame(slabOffset + sub, payload)
+          targetChannel.send(frame)
+        } else {
+          activeChannel.send(payload)
+        }
         queuedBytes = Math.min(slabOffset + end, file.size)
         unthrottledBytes += end - sub
         if (unthrottledBytes >= CHUNK_GROWTH_BYTES) {
           unthrottledBytes = 0
           slowDrains = 0
-          if (chunkBytes < maxChunkBytes) chunkBytes = Math.min(maxChunkBytes, chunkBytes * 2)
+          if (chunkBytes < maxPayloadBytes) chunkBytes = Math.min(maxPayloadBytes, chunkBytes * 2)
         }
         emitProgress()
       }
     }
 
-    // Drain the SCTP send buffer before signaling file_end so sender progress finishes smoothly
-    // instead of jumping early to "Verifying…" while megabytes are still buffered locally.
-    activeChannel.bufferedAmountLowThreshold = 0
-    const drainedAll = await waitForBufferLow(activeChannel, 0, STALL_TIMEOUT_MS, () => emitProgress())
-    activeChannel.bufferedAmountLowThreshold = BUFFER_LOW
+    // Drain every channel's SCTP send buffer before signaling file_end so sender progress finishes
+    // smoothly instead of jumping early to "Verifying…" while megabytes are still buffered locally.
+    for (const ch of sendChannels) {
+      if (ch.readyState === 'open') ch.bufferedAmountLowThreshold = 0
+    }
+    const drainedAll =
+      sendChannels.length > 1
+        ? await waitForAllBuffersDrained(sendChannels, STALL_TIMEOUT_MS, () => emitProgress())
+        : await waitForBufferLow(activeChannel, 0, STALL_TIMEOUT_MS, () => emitProgress())
+    for (const ch of sendChannels) {
+      if (ch.readyState === 'open') ch.bufferedAmountLowThreshold = BUFFER_LOW
+    }
     if (!drainedAll) throw new Error('Transfer stalled.')
     if (!isActive() || activeChannel.readyState !== 'open') throw new Error('Connection interrupted.')
 
@@ -249,7 +392,7 @@ export interface DataChannelAttachmentContext {
   inFlightModes: Map<string, 'webrtc' | 'http_relay'>
   pausedIncoming: Map<string, PausedIncoming>
   pausePromises: Map<string, Promise<void>>
-  resumeWaiters: Map<string, (offset: number) => void>
+  resumeWaiters: Map<string, (info: ResumeAckInfo) => void>
   peerProgressHandlers: Map<string, (receivedBytes: number) => void>
   setState: Dispatch<SetStateAction<LiveRoomState>>
   setConnection: (connection: LiveRoomState['connection'], error?: string) => void
@@ -302,12 +445,167 @@ export function attachDataChannelHandlers(ctx: DataChannelAttachmentContext): vo
     finishIncoming,
   } = ctx
 
+  // Secondary parallel stripe channels carry framed binary chunks only and do not own lifecycle.
+  if (channel.label.startsWith(STRIPE_CHANNEL_PREFIX)) {
+    channel.binaryType = 'arraybuffer'
+    channel.bufferedAmountLowThreshold = BUFFER_LOW
+    peer.stripeChannels = peer.stripeChannels.filter((existing) => existing.label !== channel.label)
+    peer.stripeChannels.push(channel)
+    channel.onmessage = (event: MessageEvent<ArrayBuffer | Blob | string>) => {
+      if (typeof event.data === 'string') return
+      peer.stripeIncomingHandler?.(event.data)
+    }
+    channel.onclose = () => {
+      peer.stripeChannels = peer.stripeChannels.filter((existing) => existing !== channel)
+    }
+    return
+  }
+
   peer.channel = channel
   channel.binaryType = 'arraybuffer'
   let incoming: IncomingTransfer | null = null
   let receiveChain = Promise.resolve()
   let lastIncomingProgressAt = 0
   let lastPeerProgressAckAt = 0
+
+  const failIncoming = (error: unknown) => {
+    if (incoming) {
+      if (incoming.endTimer !== undefined) {
+        window.clearTimeout(incoming.endTimer)
+        incoming.endTimer = undefined
+      }
+      if (incoming.opfsWriter) void incoming.opfsWriter.abort()
+      pausedIncoming.delete(incoming.partialKey)
+      if (!incoming.discard) {
+        receivedBytesRef.current -= incoming.size
+        receivedCountRef.current--
+        scheduleIncomingRemoval(incoming.partialKey)
+      }
+    }
+    incoming = null
+    setConnection('connected', error instanceof Error ? error.message : 'File transfer failed.')
+    channel.close()
+  }
+
+  const finalizeIncoming = async (transfer: IncomingTransfer) => {
+    if (transfer.endTimer !== undefined) {
+      window.clearTimeout(transfer.endTimer)
+      transfer.endTimer = undefined
+    }
+    if (!transfer.discard) {
+      updateIncomingProgress(setState, transfer.partialKey, { status: 'verifying', receivedBytes: transfer.received })
+    }
+    await flushOpfsPending(transfer)
+    const blob: Blob = transfer.opfsWriter
+      ? await transfer.opfsWriter.finish()
+      : transfer.stripedBuffer
+        ? new Blob([transfer.stripedBuffer.buffer as ArrayBuffer], { type: transfer.contentType })
+        : new Blob(transfer.chunks, { type: transfer.contentType })
+    const valid =
+      transfer.discard || !transfer.sha256
+        ? true
+        : transfer.hasher
+          ? transfer.hasher.hex() === transfer.sha256
+          : (await digest(blob)) === transfer.sha256
+    if (!valid) {
+      if (!transfer.discard) {
+        receivedBytesRef.current -= transfer.size
+        receivedCountRef.current--
+      }
+      if (!transfer.discard) finishIncoming(transfer.partialKey)
+      pausedIncoming.delete(transfer.partialKey)
+      incoming = null
+      channel.send(JSON.stringify({ type: 'file_error', transfer_id: transfer.id }))
+      return
+    }
+    if (transfer.discard) {
+      incoming = null
+      channel.send(JSON.stringify({ type: 'file_complete', transfer_id: transfer.id }))
+      return
+    }
+    pausedIncoming.delete(transfer.partialKey)
+    const receivedFile = {
+      id: transfer.id,
+      name: transfer.name,
+      fromID: participantID,
+      blob,
+      sha256: transfer.sha256,
+      receivedAt: transfer.startedAt,
+    }
+    // Track the identity even without a hash; a late resend must not add a second receipt.
+    receivedFileKeysRef.current.add(makeFileKey(transfer.name, transfer.size, transfer.sha256))
+    cancelIncomingRemoval(transfer.partialKey)
+    setState((current) => ({
+      ...current,
+      incomingFiles: current.incomingFiles.filter((file) => file.id !== transfer.partialKey),
+      receivedFiles: [...current.receivedFiles, receivedFile],
+    }))
+    incoming = null
+    channel.send(JSON.stringify({ type: 'file_complete', transfer_id: transfer.id }))
+    if (transfer.size <= MAX_IN_MEMORY_DIRECT_BYTES) {
+      void saveReceivedRoomFile(roomID, receivedFile).catch(() => {
+        // Best-effort local persistence; do not block live delivery or ACK.
+      })
+    }
+  }
+
+  const reportIncomingProgress = (transfer: IncomingTransfer) => {
+    const now = Date.now()
+    const reachedEnd = transfer.received >= transfer.size
+    if (!transfer.discard && (now - lastIncomingProgressAt >= PROGRESS_UPDATE_INTERVAL_MS || reachedEnd)) {
+      lastIncomingProgressAt = now
+      updateIncomingProgress(setState, transfer.partialKey, { receivedBytes: transfer.received })
+    }
+    if (
+      !transfer.discard &&
+      channel.readyState === 'open' &&
+      (now - lastPeerProgressAckAt >= PEER_PROGRESS_ACK_INTERVAL_MS || reachedEnd)
+    ) {
+      lastPeerProgressAckAt = now
+      try {
+        channel.send(
+          JSON.stringify({
+            type: 'file_progress',
+            transfer_id: transfer.id,
+            received: transfer.received,
+          }),
+        )
+      } catch {
+        // Best-effort progress ACK; ignore if channel closed mid-transfer.
+      }
+    }
+  }
+
+  const processStripePayload = async (raw: ArrayBuffer | Blob) => {
+    if (!incoming || !incoming.striped) throw new Error('Unexpected striped file chunk.')
+    const rawBuf = raw instanceof Blob ? await raw.arrayBuffer() : raw
+    if (!(rawBuf instanceof ArrayBuffer) || rawBuf.byteLength > MAX_INCOMING_CHUNK_BYTES) {
+      throw new Error('Incoming striped chunk exceeds limit.')
+    }
+    const decoded = decodeStripeFrame(rawBuf)
+    if (!decoded) throw new Error('Malformed striped file chunk.')
+    const { offset, payload } = decoded
+    if (offset + payload.byteLength > incoming.size) {
+      throw new Error('Incoming striped chunk exceeds declared size.')
+    }
+    if (!incoming.discard) {
+      if (incoming.opfsWriter) {
+        await incoming.opfsWriter.writeAt(payload, offset)
+      } else if (incoming.stripedBuffer) {
+        incoming.stripedBuffer.set(new Uint8Array(payload), offset)
+      }
+    }
+    const added = recordReceivedRange(incoming, offset, payload.byteLength)
+    incoming.received += added
+    reportIncomingProgress(incoming)
+    if (incoming.endReceived && incoming.received === incoming.size) {
+      await finalizeIncoming(incoming)
+    }
+  }
+
+  peer.stripeIncomingHandler = (raw: ArrayBuffer | Blob) => {
+    receiveChain = receiveChain.then(() => processStripePayload(raw)).catch(failIncoming)
+  }
 
   channel.onopen = () => {
     if (peer.relayFallbackTimer !== undefined) {
@@ -336,6 +634,7 @@ export function attachDataChannelHandlers(ctx: DataChannelAttachmentContext): vo
   }
 
   channel.onclose = () => {
+    peer.stripeIncomingHandler = undefined
     updateDataPeer(participantID, false)
     if (incoming && !incoming.discard) {
       receivedBytesRef.current -= incoming.size
@@ -343,11 +642,16 @@ export function attachDataChannelHandlers(ctx: DataChannelAttachmentContext): vo
     }
     if (incoming) {
       const pausedTransfer = incoming
+      if (pausedTransfer.endTimer !== undefined) {
+        window.clearTimeout(pausedTransfer.endTimer)
+        pausedTransfer.endTimer = undefined
+      }
       const pausedWriter = pausedTransfer.opfsWriter
       const pauseKey = pausedTransfer.partialKey
-      if (pausedWriter && pausedTransfer.received > 0 && pausedTransfer.received < pausedTransfer.size) {
+      const resumableBytes = pausedTransfer.striped ? pausedTransfer.contiguousOffset : pausedTransfer.received
+      if (pausedWriter && resumableBytes > 0 && resumableBytes < pausedTransfer.size) {
         const pausing = pausedWriter
-          .pause()
+          .pause(pausedTransfer.striped ? pausedTransfer.contiguousOffset : undefined)
           .then((savedOffset) => {
             if (savedOffset > 0 && savedOffset < pausedTransfer.size) {
               reportTransferEvent({
@@ -420,7 +724,7 @@ export function attachDataChannelHandlers(ctx: DataChannelAttachmentContext): vo
                 typeof message.offset === 'number' && Number.isFinite(message.offset) && message.offset > 0
                   ? Math.floor(message.offset)
                   : 0
-              resolver(offset)
+              resolver({ offset, striped: message.striped === true })
             }
             return
           }
@@ -486,13 +790,18 @@ export function attachDataChannelHandlers(ctx: DataChannelAttachmentContext): vo
             }
             // The receiver already has this file: confirm its full size so the sender sends no bytes.
             if (duplicate) resumeOffset = message.size
-            if (message.supports_resume) {
+            const acceptStriped =
+              message.supports_stripe === true &&
+              !duplicate &&
+              (opfsWriter !== null || message.size <= MAX_IN_MEMORY_DIRECT_BYTES)
+            if (message.supports_resume || message.supports_stripe) {
               try {
                 channel.send(
                   JSON.stringify({
                     type: 'file_resume',
                     transfer_id: message.transfer_id,
                     offset: resumeOffset,
+                    striped: acceptStriped,
                   }),
                 )
               } catch {
@@ -516,12 +825,17 @@ export function attachDataChannelHandlers(ctx: DataChannelAttachmentContext): vo
               opfsWriter,
               opfsPendingChunks: [],
               opfsPendingBytes: 0,
+              striped: acceptStriped,
+              stripedBuffer: acceptStriped && !opfsWriter && message.size > 0 ? new Uint8Array(message.size) : null,
+              contiguousOffset: resumeOffset,
+              pendingRanges: new Map(),
+              endReceived: false,
               received: resumeOffset,
               sequence: 0,
               expectingBinary: false,
               discard: duplicate,
-              // A resumed file misses its first bytes here, so it is verified from the blob instead.
-              hasher: !duplicate && message.sha256 !== '' && resumeOffset === 0 ? new Sha256() : null,
+              // Sequential un-resumed files hash incrementally; striped/resumed files verify from the blob.
+              hasher: !duplicate && !acceptStriped && message.sha256 !== '' && resumeOffset === 0 ? new Sha256() : null,
             }
             incoming = transfer
             lastIncomingProgressAt = 0
@@ -549,64 +863,25 @@ export function attachDataChannelHandlers(ctx: DataChannelAttachmentContext): vo
             return
           }
           if (message.type === 'file_end') {
-            if (!incoming || message.transfer_id !== incoming.id || incoming.received !== incoming.size) {
+            if (!incoming || message.transfer_id !== incoming.id) {
               throw new Error('Incoming file was incomplete.')
             }
-            const transfer = incoming
-            if (!transfer.discard) {
-              updateIncomingProgress(setState, transfer.partialKey, { status: 'verifying', receivedBytes: transfer.received })
-            }
-            await flushOpfsPending(transfer)
-            const blob: Blob = transfer.opfsWriter
-              ? await transfer.opfsWriter.finish()
-              : new Blob(transfer.chunks, { type: transfer.contentType })
-            const valid =
-              transfer.discard || !transfer.sha256
-                ? true
-                : transfer.hasher
-                  ? transfer.hasher.hex() === transfer.sha256
-                  : (await digest(blob)) === transfer.sha256
-            if (!valid) {
-              if (!transfer.discard) {
-                receivedBytesRef.current -= transfer.size
-                receivedCountRef.current--
-              }
-              if (!transfer.discard) finishIncoming(transfer.partialKey)
-              pausedIncoming.delete(transfer.partialKey)
-              incoming = null
-              channel.send(JSON.stringify({ type: 'file_error', transfer_id: transfer.id }))
+            if (incoming.received === incoming.size) {
+              await finalizeIncoming(incoming)
               return
             }
-            if (transfer.discard) {
-              incoming = null
-              channel.send(JSON.stringify({ type: 'file_complete', transfer_id: transfer.id }))
+            // In striped mode, final chunks on secondary SCTP channels may still be in flight for a few ms.
+            if (incoming.striped && incoming.received < incoming.size) {
+              const awaitingTransfer = incoming
+              awaitingTransfer.endReceived = true
+              awaitingTransfer.endTimer = window.setTimeout(() => {
+                if (incoming === awaitingTransfer && awaitingTransfer.received < awaitingTransfer.size) {
+                  failIncoming(new Error('Incoming file was incomplete.'))
+                }
+              }, 8_000)
               return
             }
-            pausedIncoming.delete(transfer.partialKey)
-            const receivedFile = {
-              id: transfer.id,
-              name: transfer.name,
-              fromID: participantID,
-              blob,
-              sha256: transfer.sha256,
-              receivedAt: transfer.startedAt,
-            }
-            // Track the identity even without a hash; a late resend must not add a second receipt.
-            receivedFileKeysRef.current.add(makeFileKey(transfer.name, transfer.size, transfer.sha256))
-            cancelIncomingRemoval(transfer.partialKey)
-            setState((current) => ({
-              ...current,
-              incomingFiles: current.incomingFiles.filter((file) => file.id !== transfer.partialKey),
-              receivedFiles: [...current.receivedFiles, receivedFile],
-            }))
-            incoming = null
-            channel.send(JSON.stringify({ type: 'file_complete', transfer_id: transfer.id }))
-            if (transfer.size <= MAX_IN_MEMORY_DIRECT_BYTES) {
-              void saveReceivedRoomFile(roomID, receivedFile).catch(() => {
-                // Best-effort local persistence; do not block live delivery or ACK.
-              })
-            }
-            return
+            throw new Error('Incoming file was incomplete.')
           }
           if (message.type === 'file_complete' || message.type === 'file_error') {
             const progressID =
@@ -635,6 +910,10 @@ export function attachDataChannelHandlers(ctx: DataChannelAttachmentContext): vo
           throw new Error('Unknown file transfer message.')
         }
         if (!incoming) throw new Error('Unexpected binary file chunk.')
+        if (incoming.striped) {
+          await processStripePayload(event.data)
+          return
+        }
         const chunk = event.data instanceof Blob ? await event.data.arrayBuffer() : event.data
         if (
           !(chunk instanceof ArrayBuffer) ||
@@ -654,45 +933,10 @@ export function attachDataChannelHandlers(ctx: DataChannelAttachmentContext): vo
           incoming.chunks.push(chunk)
         }
         incoming.received += chunk.byteLength
-        const now = Date.now()
-        const reachedEnd = incoming.received >= incoming.size
-        if (!incoming.discard && (now - lastIncomingProgressAt >= PROGRESS_UPDATE_INTERVAL_MS || reachedEnd)) {
-          lastIncomingProgressAt = now
-          updateIncomingProgress(setState, incoming.partialKey, { receivedBytes: incoming.received })
-        }
-        if (
-          !incoming.discard &&
-          channel.readyState === 'open' &&
-          (now - lastPeerProgressAckAt >= PEER_PROGRESS_ACK_INTERVAL_MS || reachedEnd)
-        ) {
-          lastPeerProgressAckAt = now
-          try {
-            channel.send(
-              JSON.stringify({
-                type: 'file_progress',
-                transfer_id: incoming.id,
-                received: incoming.received,
-              }),
-            )
-          } catch {
-            // Best-effort progress ACK; ignore if channel closed mid-transfer.
-          }
-        }
+        incoming.contiguousOffset = incoming.received
+        reportIncomingProgress(incoming)
       })
-      .catch((error: unknown) => {
-        if (incoming) {
-          if (incoming.opfsWriter) void incoming.opfsWriter.abort()
-          pausedIncoming.delete(incoming.partialKey)
-          if (!incoming.discard) {
-            receivedBytesRef.current -= incoming.size
-            receivedCountRef.current--
-            scheduleIncomingRemoval(incoming.partialKey)
-          }
-        }
-        incoming = null
-        setConnection('connected', error instanceof Error ? error.message : 'File transfer failed.')
-        channel.close()
-      })
+      .catch(failIncoming)
   }
   if (channel.readyState === 'open') void sendFilesToPeer(participantID, peer)
 }

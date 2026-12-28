@@ -56,6 +56,107 @@ export function waitForBufferLow(
   })
 }
 
+/**
+ * Waits until at least one open channel in `channels` drains below `limit`.
+ * Returns false if every open channel stalls past `timeoutMs`.
+ */
+export function waitForAnyBufferLow(
+  channels: RTCDataChannel[],
+  limit: number,
+  timeoutMs: number,
+  onProgress?: () => void,
+): Promise<boolean> {
+  const hasReady = () => channels.some((ch) => ch.readyState === 'open' && ch.bufferedAmount <= limit)
+  const hasOpen = () => channels.some((ch) => ch.readyState === 'open')
+  if (!hasOpen() || hasReady()) {
+    onProgress?.()
+    return Promise.resolve(true)
+  }
+  return new Promise((resolve) => {
+    let pollTimer: number | null = null
+    let timeoutTimer: number | null = null
+    let settled = false
+    const onCheck = () => {
+      onProgress?.()
+      if (!hasOpen() || hasReady()) settle(true)
+    }
+    function settle(drained: boolean) {
+      if (settled) return
+      settled = true
+      if (pollTimer !== null) {
+        window.clearInterval(pollTimer)
+        pollTimer = null
+      }
+      if (timeoutTimer !== null) {
+        window.clearTimeout(timeoutTimer)
+        timeoutTimer = null
+      }
+      for (const ch of channels) {
+        ch.removeEventListener('bufferedamountlow', onCheck)
+        ch.removeEventListener('close', onCheck)
+        ch.removeEventListener('error', onCheck)
+      }
+      resolve(drained)
+    }
+    for (const ch of channels) {
+      ch.addEventListener('bufferedamountlow', onCheck)
+      ch.addEventListener('close', onCheck)
+      ch.addEventListener('error', onCheck)
+    }
+    timeoutTimer = window.setTimeout(() => settle(false), timeoutMs)
+    pollTimer = window.setInterval(onCheck, 50)
+  })
+}
+
+/**
+ * Waits until all open channels in `channels` have drained to 0 buffered bytes.
+ */
+export function waitForAllBuffersDrained(
+  channels: RTCDataChannel[],
+  timeoutMs: number,
+  onProgress?: () => void,
+): Promise<boolean> {
+  const allDrained = () => channels.every((ch) => ch.readyState !== 'open' || ch.bufferedAmount === 0)
+  if (allDrained()) {
+    onProgress?.()
+    return Promise.resolve(true)
+  }
+  return new Promise((resolve) => {
+    let pollTimer: number | null = null
+    let timeoutTimer: number | null = null
+    let settled = false
+    const onCheck = () => {
+      onProgress?.()
+      if (allDrained()) settle(true)
+    }
+    function settle(drained: boolean) {
+      if (settled) return
+      settled = true
+      if (pollTimer !== null) {
+        window.clearInterval(pollTimer)
+        pollTimer = null
+      }
+      if (timeoutTimer !== null) {
+        window.clearTimeout(timeoutTimer)
+        timeoutTimer = null
+      }
+      for (const ch of channels) {
+        ch.removeEventListener('bufferedamountlow', onCheck)
+        ch.removeEventListener('close', onCheck)
+        ch.removeEventListener('error', onCheck)
+      }
+      resolve(drained)
+    }
+    for (const ch of channels) {
+      ch.addEventListener('bufferedamountlow', onCheck)
+      ch.addEventListener('close', onCheck)
+      ch.addEventListener('error', onCheck)
+    }
+    timeoutTimer = window.setTimeout(() => settle(false), timeoutMs)
+    pollTimer = window.setInterval(onCheck, 50)
+  })
+}
+
 export function webrtcModeLabel(path: PeerTransportPath): TransferTelemetry['mode'] {
   if (path === 'lan') return 'webrtc_lan'
   if (path === 'p2p') return 'webrtc_p2p'

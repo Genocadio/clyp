@@ -38,6 +38,7 @@ import type {
   PausedIncoming,
   PeerState,
   ReceivedLiveFile,
+  ResumeAckInfo,
   RoomSignal,
   TransferTelemetry,
 } from './live-room/types'
@@ -135,7 +136,7 @@ export function useLiveRoom({
     const completedFileKeys = new Set<string>()
     const transferPeerFileKeys = new Map<string, string>()
     const pausedIncoming = new Map<string, PausedIncoming>()
-    const resumeWaiters = new Map<string, (offset: number) => void>()
+    const resumeWaiters = new Map<string, (info: ResumeAckInfo) => void>()
     const peerProgressHandlers = new Map<string, (receivedBytes: number) => void>()
     const relayReadyWaiters = new Map<string, (offset: number) => void>()
     const relayProgressHandlers = new Map<string, (receivedBytes: number) => void>()
@@ -305,16 +306,16 @@ export function useLiveRoom({
       onPeerReadyToSend: (participantID, peer) => void sendFilesToPeer(participantID, peer),
     })
 
-    function waitForResumeOffset(transferID: string): Promise<number | null> {
+    function waitForResumeOffset(transferID: string): Promise<ResumeAckInfo | null> {
       return new Promise((resolve) => {
         const timer = window.setTimeout(() => {
           resumeWaiters.delete(transferID)
           resolve(null)
         }, RESUME_ACK_TIMEOUT_MS)
-        resumeWaiters.set(transferID, (offset) => {
+        resumeWaiters.set(transferID, (info) => {
           window.clearTimeout(timer)
           resumeWaiters.delete(transferID)
-          resolve(offset)
+          resolve(info)
         })
       })
     }

@@ -1,3 +1,4 @@
+import { spawn } from 'node:child_process'
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import http from 'node:http'
@@ -381,6 +382,9 @@ app.disable('x-powered-by')
 app.use((req, res, next) => {
   res.setHeader('X-Content-Type-Options', 'nosniff')
   res.setHeader('Referrer-Policy', 'no-referrer')
+  if (req.path.startsWith('/v1/rooms')) {
+    res.setHeader('X-Clyp-Relay-Chunked', '1')
+  }
   next()
 })
 
@@ -1576,7 +1580,7 @@ function trimRelayChunks(entry) {
 }
 
 function updateRelayBackpressure(entry) {
-  if (entry.putEnded || entry.status === 'done' || entry.status === 'failed') return
+  if (!entry.putReq || entry.putEnded || entry.chunkEnded || entry.status === 'done' || entry.status === 'failed') return
   const unread = entry.written - (entry.reader ? entry.reader.cursor : 0)
   const shouldPause = unread >= RELAY_WINDOW_BYTES || Boolean(entry.reader && entry.reader.pausedForDrain)
   const shouldResume = unread <= RELAY_WINDOW_BYTES / 2 && (!entry.reader || !entry.reader.pausedForDrain)
@@ -1606,13 +1610,16 @@ function finishRelayFailure(entry, putStatus = 502, message = 'relay transfer fa
       // ignore
     }
   }
-  if (!entry.putSettled) {
+  if (!entry.putSettled && entry.putRes) {
     entry.putSettled = true
+    const putRes = entry.putRes
+    entry.putReq = null
+    entry.putRes = null
     try {
-      if (!entry.putRes.headersSent) {
-        sendError(entry.putRes, putStatus, 'relay_failed', message)
-      } else if (!entry.putRes.writableEnded) {
-        entry.putRes.end()
+      if (!putRes.headersSent) {
+        sendError(putRes, putStatus, 'relay_failed', message)
+      } else if (!putRes.writableEnded) {
+        putRes.end()
       }
     } catch {
       // ignore
@@ -1637,14 +1644,17 @@ function finishRelaySuccess(entry) {
       // ignore
     }
   }
-  if (!entry.putSettled) {
+  if (!entry.putSettled && entry.putRes) {
     entry.putSettled = true
+    const putRes = entry.putRes
+    entry.putReq = null
+    entry.putRes = null
     try {
-      entry.putRes.setHeader('Cache-Control', 'no-store')
-      if (!entry.putRes.headersSent) {
-        entry.putRes.status(204).end()
-      } else if (!entry.putRes.writableEnded) {
-        entry.putRes.end()
+      putRes.setHeader('Cache-Control', 'no-store')
+      if (!putRes.headersSent) {
+        putRes.status(204).end()
+      } else if (!putRes.writableEnded) {
+        putRes.end()
       }
     } catch {
       // ignore
@@ -1697,6 +1707,22 @@ function flushRelayReader(entry) {
   trimRelayChunks(entry)
   updateRelayBackpressure(entry)
 
+  if (entry.chunked && entry.chunkEnded && !entry.chunkFinal && !entry.putSettled && entry.putRes) {
+    const unread = entry.written - reader.cursor
+    if (!reader.pausedForDrain && unread <= RELAY_WINDOW_BYTES / 2) {
+      entry.putSettled = true
+      const putRes = entry.putRes
+      entry.putReq = null
+      entry.putRes = null
+      try {
+        putRes.setHeader('Cache-Control', 'no-store')
+        if (!putRes.headersSent) putRes.status(204).end()
+      } catch {
+        // ignore
+      }
+    }
+  }
+
   if (entry.putEnded && entry.reader === reader && !reader.pausedForDrain && reader.cursor >= entry.written) {
     finishRelaySuccess(entry)
   }
@@ -1710,56 +1736,109 @@ app.put('/v1/rooms/:roomId/relay/:transferId', (req, res) => {
   if (!RELAY_TRANSFER_ID_RE.test(transferId)) {
     return sendError(res, 400, 'invalid_request', 'invalid transfer id')
   }
+  const isChunked = String(req.query.chunk || '') === '1'
+  const isFinal = !isChunked || String(req.query.final ?? '1') !== '0'
   const targetId = String(req.query.to || '').trim()
   const offset = Number.parseInt(String(req.query.offset || '0'), 10)
-  const declaredSize = Number.parseInt(String(req.query.size || req.headers['content-length'] || '0'), 10)
-  if (!Number.isFinite(offset) || offset < 0 || !Number.isFinite(declaredSize) || declaredSize < 0 || declaredSize > MAX_RELAY_FILE_BYTES) {
+  const chunkOffsetRaw = req.query.chunk_offset !== undefined ? String(req.query.chunk_offset) : String(offset)
+  const chunkOffset = Number.parseInt(chunkOffsetRaw, 10)
+  const declaredSizeRaw = isChunked ? (req.query.size || '0') : (req.query.size || req.headers['content-length'] || '0')
+  const declaredSize = Number.parseInt(String(declaredSizeRaw), 10)
+  if (
+    !Number.isFinite(offset) ||
+    offset < 0 ||
+    !Number.isFinite(chunkOffset) ||
+    chunkOffset < 0 ||
+    !Number.isFinite(declaredSize) ||
+    declaredSize < 0 ||
+    declaredSize > MAX_RELAY_FILE_BYTES
+  ) {
+    res.setHeader('Connection', 'close')
     return sendError(res, 400, 'invalid_request', 'invalid relay offset or size')
   }
   const key = `${room.id}:${transferId}`
   const existing = roomRelays.get(key)
-  if (existing && (existing.status === 'waiting' || existing.status === 'streaming')) {
-    finishRelayFailure(existing, 409, 'relay superseded')
-  }
-  if (countActiveRoomRelays(room.id) >= MAX_RELAYS_PER_ROOM) {
-    return sendError(res, 429, 'too_many_relays', 'too many concurrent relay transfers in room')
-  }
 
-  const entry = {
-    key,
-    roomId: room.id,
-    transferId,
-    senderId: member.id,
-    targetId,
-    offset,
-    size: declaredSize,
-    written: 0,
-    read: 0,
-    status: 'waiting',
-    chunks: [],
-    windowStart: 0,
-    putReq: req,
-    putRes: res,
-    putPaused: false,
-    putEnded: false,
-    putSettled: false,
-    reader: null,
-    stallTimer: null,
-    joinTimer: null,
-  }
-  roomRelays.set(key, entry)
-  wakeRelayAppearWaiters(key)
-
-  entry.joinTimer = setTimeout(() => {
-    if (!entry.reader && entry.status !== 'done' && entry.status !== 'failed') {
-      finishRelayFailure(entry, 504, 'receiver did not attach to relay in time')
+  let entry
+  if (isChunked && existing && (existing.status === 'waiting' || existing.status === 'streaming')) {
+    if (!existing.chunked) {
+      res.setHeader('Connection', 'close')
+      return sendError(res, 409, 'relay_conflict', 'relay transfer is not chunked')
     }
-  }, RELAY_JOIN_WAIT_MS)
-  entry.joinTimer.unref?.()
-  bumpRelayStallTimer(entry)
+    if (existing.senderId !== member.id) {
+      res.setHeader('Connection', 'close')
+      return sendError(res, 403, 'forbidden', 'not authorized to append to this relay transfer')
+    }
+    if (existing.putReq) {
+      res.setHeader('Connection', 'close')
+      return sendError(res, 409, 'relay_busy', 'previous relay chunk is still in progress')
+    }
+    const expectedOffset = existing.offset + existing.written
+    if (chunkOffset !== expectedOffset) {
+      res.setHeader('Connection', 'close')
+      res.setHeader('X-Relay-Offset', String(expectedOffset))
+      return sendError(res, 409, 'relay_offset_mismatch', 'chunk offset does not match relay stream position')
+    }
+    entry = existing
+    entry.putReq = req
+    entry.putRes = res
+    entry.putPaused = false
+    entry.putSettled = false
+    entry.chunkEnded = false
+    entry.chunkFinal = isFinal
+    bumpRelayStallTimer(entry)
+  } else {
+    if (isChunked && chunkOffset !== offset) {
+      res.setHeader('Connection', 'close')
+      return sendError(res, 400, 'invalid_request', 'initial chunk offset must match relay offset')
+    }
+    if (existing && (existing.status === 'waiting' || existing.status === 'streaming')) {
+      finishRelayFailure(existing, 409, 'relay superseded')
+    }
+    if (countActiveRoomRelays(room.id) >= MAX_RELAYS_PER_ROOM) {
+      res.setHeader('Connection', 'close')
+      return sendError(res, 429, 'too_many_relays', 'too many concurrent relay transfers in room')
+    }
+
+    entry = {
+      key,
+      roomId: room.id,
+      transferId,
+      senderId: member.id,
+      targetId,
+      offset,
+      size: declaredSize,
+      written: 0,
+      read: 0,
+      status: 'waiting',
+      chunks: [],
+      windowStart: 0,
+      chunked: isChunked,
+      chunkFinal: isFinal,
+      chunkEnded: false,
+      putReq: req,
+      putRes: res,
+      putPaused: false,
+      putEnded: false,
+      putSettled: false,
+      reader: null,
+      stallTimer: null,
+      joinTimer: null,
+    }
+    roomRelays.set(key, entry)
+    wakeRelayAppearWaiters(key)
+
+    entry.joinTimer = setTimeout(() => {
+      if (!entry.reader && entry.status !== 'done' && entry.status !== 'failed') {
+        finishRelayFailure(entry, 504, 'receiver did not attach to relay in time')
+      }
+    }, RELAY_JOIN_WAIT_MS)
+    entry.joinTimer.unref?.()
+    bumpRelayStallTimer(entry)
+  }
 
   req.on('data', (chunk) => {
-    if (entry.status === 'failed' || entry.status === 'done') return
+    if (entry.status === 'failed' || entry.status === 'done' || entry.putReq !== req) return
     if (!chunk || chunk.length === 0) return
     const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
     if (entry.written + buf.length > MAX_RELAY_FILE_BYTES) {
@@ -1777,29 +1856,32 @@ app.put('/v1/rooms/:roomId/relay/:transferId', (req, res) => {
   })
 
   req.on('end', () => {
-    if (entry.status === 'failed' || entry.status === 'done') return
-    entry.putEnded = true
+    if (entry.status === 'failed' || entry.status === 'done' || entry.putReq !== req) return
+    entry.chunkEnded = true
+    if (!entry.chunked || entry.chunkFinal) {
+      entry.putEnded = true
+    }
     if (entry.reader) {
       flushRelayReader(entry)
     }
-    // If no reader has attached yet, keep chunks in memory (bounded <= RELAY_WINDOW_BYTES)
-    // until joinTimer expires or GET attaches and drains them.
   })
 
   req.on('aborted', () => {
-    if (!entry.putEnded) {
+    if (entry.putReq === req && !entry.chunkEnded && !entry.putEnded) {
       finishRelayFailure(entry, 499, 'sender aborted relay upload')
     }
   })
 
   req.on('close', () => {
-    if (!entry.putEnded && entry.status !== 'done' && entry.status !== 'failed') {
+    if (entry.putReq === req && !entry.chunkEnded && !entry.putEnded && entry.status !== 'done' && entry.status !== 'failed') {
       finishRelayFailure(entry, 499, 'sender disconnected during relay upload')
     }
   })
 
   req.on('error', () => {
-    finishRelayFailure(entry, 502, 'relay upload error')
+    if (entry.putReq === req) {
+      finishRelayFailure(entry, 502, 'relay upload error')
+    }
   })
 })
 
@@ -1958,6 +2040,60 @@ function resolveStaticFile(rawPath) {
   return null
 }
 
+let frontendBuildProcess = null
+let frontendBuildFailed = false
+
+function hasFrontendBuild() {
+  return fs.existsSync(path.join(WEB_DIR, 'index.html'))
+}
+
+function ensureFrontendBuild() {
+  if (hasFrontendBuild() || frontendBuildProcess) return
+  frontendBuildFailed = false
+  console.log('Frontend static export missing; building frontend in background...')
+  const child = spawn('npm', ['run', 'build:frontend'], {
+    cwd: __dirname,
+    stdio: 'inherit',
+  })
+  frontendBuildProcess = child
+  child.on('exit', (code) => {
+    frontendBuildProcess = null
+    if (code === 0 && hasFrontendBuild()) {
+      frontendBuildFailed = false
+      console.log('Frontend static export ready.')
+    } else {
+      frontendBuildFailed = true
+      console.error(`Frontend build exited with code ${code ?? 'unknown'}.`)
+    }
+  })
+  child.on('error', (err) => {
+    frontendBuildProcess = null
+    frontendBuildFailed = true
+    console.error('Failed to spawn frontend build:', err)
+  })
+}
+
+const BOOTSTRAP_HTML = `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta http-equiv="refresh" content="2" />
+  <title>Starting Clyp…</title>
+  <style>
+    body { margin: 0; min-height: 100vh; display: grid; place-items: center; font-family: system-ui, -apple-system, sans-serif; background: #f3f5f8; color: #1f2937; }
+    .card { text-align: center; padding: 24px 32px; border-radius: 16px; background: #ffffff; box-shadow: 0 4px 20px rgba(0,0,0,0.06); }
+    p { margin: 8px 0 0; font-size: 14px; color: #6b7280; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <strong>Starting Clyp…</strong>
+    <p>Preparing interface, reloading automatically.</p>
+  </div>
+</body>
+</html>`
+
 app.use((req, res) => {
   if (req.method === 'POST' && path.posix.normalize('/' + req.path) === '/share-target') {
     const location = req.path.endsWith('/') ? '../create/?shared=failed' : 'create/?shared=failed'
@@ -1973,6 +2109,14 @@ app.use((req, res) => {
   }
   const resolved = resolveStaticFile(req.path)
   if (!resolved) {
+    if (!hasFrontendBuild()) {
+      ensureFrontendBuild()
+      if (!frontendBuildFailed) {
+        res.setHeader('Content-Type', 'text/html; charset=utf-8')
+        res.setHeader('Cache-Control', 'no-store')
+        return res.status(200).send(BOOTSTRAP_HTML)
+      }
+    }
     return res.status(404).send('Frontend build missing. Run npm run build:frontend.')
   }
   const ext = path.extname(resolved.full).toLowerCase()
@@ -2393,4 +2537,5 @@ server.on('upgrade', (req, socket, head) => {
 
 server.listen(PORT, HOST, () => {
   console.log(`Clyp server listening on http://${HOST}:${PORT}`)
+  ensureFrontendBuild()
 })

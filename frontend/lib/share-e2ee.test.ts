@@ -119,6 +119,8 @@ async function main() {
   const goldenSalt = new Uint8Array(16)
   for (let i = 0; i < 16; i++) goldenSalt[i] = 0x10 + i
   const goldenFile = new File([new TextEncoder().encode('hello clyp e2ee!')], 'hello.txt', { type: 'text/plain' })
+  // Bun 1.3+ normalizes File({ type: 'text/plain' }) to 'text/plain;charset=utf-8'; pin exact MIME type for the Go/browser golden vector.
+  Object.defineProperty(goldenFile, 'type', { value: 'text/plain', configurable: true })
   const goldenSealed = new Uint8Array(await (await sealShareFile(goldenFile, goldenKey, goldenSalt)).arrayBuffer())
   const goldenSha = await sha256HexWebCrypto(goldenSealed)
   assert.equal(goldenSealed.length, 115)

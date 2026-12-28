@@ -147,6 +147,60 @@ async function main() {
     assert.deepEqual(await openAll(fallbackOpener, fallbackBytes), plain)
     assert.equal(fallbackOpener.complete, true)
 
+    // 3) Large (> 4 MiB) file on Safari/Firefox/HTTP/1.1 streams in sequential 4 MiB chunk=1 PUT slices.
+    const bigPlain = new Uint8Array(E2EE_FRAME_BYTES * 70 + 1024) // ~4.375 MiB -> 2 slices (64 frames + 7 frames)
+    for (let i = 0; i < bigPlain.length; i += 97) bigPlain[i] = (i * 31 + 7) & 0xff
+    const bigFile = new Blob([bigPlain])
+    const sendBigKey = await transferKey(sessionA, 'tr_big', true)
+    const recvBigKey = await transferKey(sessionB, 'tr_big', false)
+
+    const chunkCalls: Array<{ url: string; bytes: Uint8Array }> = []
+    class ChunkCaptureXHR {
+      status = 204
+      private targetUrl = ''
+      upload: { onprogress: ((e: { lengthComputable: boolean; loaded: number }) => void) | null } = { onprogress: null }
+      onload: (() => void) | null = null
+      onerror: (() => void) | null = null
+      onabort: (() => void) | null = null
+      open(_method: string, url: string) {
+        this.targetUrl = url
+      }
+      setRequestHeader() {}
+      abort() {}
+      send(body: Blob) {
+        void body.arrayBuffer().then((buf) => {
+          chunkCalls.push({ url: this.targetUrl, bytes: new Uint8Array(buf) })
+          this.upload.onprogress?.({ lengthComputable: true, loaded: buf.byteLength })
+          this.onload?.()
+        })
+      }
+    }
+    globalThis.XMLHttpRequest = ChunkCaptureXHR as unknown as typeof XMLHttpRequest
+
+    await uploadSealedRelay(
+      'https://example.invalid/relay/tr_big?offset=0',
+      'tok',
+      bigFile,
+      sendBigKey,
+      0,
+      () => undefined,
+      abort.signal,
+    )
+    assert.equal(chunkCalls.length, 2, 'large file split into 2 chunked PUT slices')
+    assert.equal(new URL(chunkCalls[0].url).searchParams.get('chunk'), '1')
+    assert.equal(new URL(chunkCalls[0].url).searchParams.get('final'), '0')
+    assert.equal(new URL(chunkCalls[0].url).searchParams.get('chunk_offset'), '0')
+    assert.equal(new URL(chunkCalls[1].url).searchParams.get('chunk'), '1')
+    assert.equal(new URL(chunkCalls[1].url).searchParams.get('final'), '1')
+    assert.equal(new URL(chunkCalls[1].url).searchParams.get('chunk_offset'), String(chunkCalls[0].bytes.byteLength))
+
+    const combined = new Uint8Array(chunkCalls[0].bytes.byteLength + chunkCalls[1].bytes.byteLength)
+    combined.set(chunkCalls[0].bytes, 0)
+    combined.set(chunkCalls[1].bytes, chunkCalls[0].bytes.byteLength)
+    const bigOpener = new FrameOpener(recvBigKey, bigPlain.length, 0)
+    assert.deepEqual(await openAll(bigOpener, combined), bigPlain)
+    assert.equal(bigOpener.complete, true)
+
     console.log('e2ee-relay tests passed')
   } finally {
     globalThis.fetch = originalFetch
