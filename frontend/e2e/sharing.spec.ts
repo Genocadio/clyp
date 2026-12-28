@@ -466,7 +466,9 @@ test('converts a direct transfer into a PIN-protected share and downloads it', a
       }
     })
     expect(shareId).toMatch(/^shr_[a-z2-7]{26}$/)
-    await expect(pair.sender.getByText(fileName)).toBeVisible({ timeout: 45_000 })
+    await expect(
+      pair.sender.getByRole('list', { name: 'Files and uploads' }).getByText(fileName),
+    ).toBeVisible({ timeout: 45_000 })
 
     const recipient = await linkReceiverContext.newPage()
     const shareURL = new URL(appURL('/receive', receiverOrigin))
