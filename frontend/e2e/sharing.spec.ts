@@ -117,7 +117,7 @@ async function readPairingCode(page: Page): Promise<string> {
   const label = await button.getAttribute('aria-label')
   const text = label && /\d/.test(label) ? label : await button.innerText()
   const code = text.replace(/\D/g, '')
-  expect(code).toMatch(/^\d{6}$/)
+  expect(code).toMatch(/^\d{7}$/)
   return code
 }
 
