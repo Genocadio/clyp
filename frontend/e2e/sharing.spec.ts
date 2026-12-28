@@ -237,8 +237,6 @@ test('discovers a PIN-protected room from its QR URL, transfers directly, and re
     await pair.sender.reload()
     await expect(pair.sender.getByRole('button', { name: 'Add member' })).toBeVisible()
     await expect(pair.sender.getByText('2 participants connected')).toBeVisible()
-    await expect(pair.sender.getByRole('button', { name: 'Attach files' })).toBeEnabled()
-    await expect(pair.sender.getByRole('button', { name: 'Write a note' })).toBeEnabled()
     await pair.sender.getByRole('button', { name: 'Add member' }).click()
     await expect(pair.sender.getByText(pair.roomCode, { exact: true })).toBeVisible()
     const qrDialog = pair.sender.getByRole('dialog', { name: 'Scan to join this room' })
@@ -249,6 +247,18 @@ test('discovers a PIN-protected room from its QR URL, transfers directly, and re
     await expect(qrDialog).toBeVisible()
     await qrDialog.getByRole('button', { name: 'Close' }).click()
     await approveRejoinIfRequested(pair.receiver, pair.sender)
+    await expect.poll(async () => getConnectionEvidence(pair.sender), { timeout: 30_000 }).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          connectionState: 'connected',
+          iceConnectionState: 'connected',
+          localCandidateType: 'host',
+          remoteCandidateType: 'host',
+        }),
+      ]),
+    )
+    await expect(pair.sender.getByRole('button', { name: 'Attach files' })).toBeEnabled()
+    await expect(pair.sender.getByRole('button', { name: 'Write a note' })).toBeEnabled()
     await expect(pair.receiver.getByText(fileName, { exact: true })).toBeVisible()
 
     const restoredFile = 'after-signaling-reconnect.txt'
