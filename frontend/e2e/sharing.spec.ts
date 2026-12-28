@@ -247,6 +247,14 @@ test('discovers a PIN-protected room from its QR URL, transfers directly, and re
     await expect(qrDialog).toBeVisible()
     await qrDialog.getByRole('button', { name: 'Close' }).click()
     await approveRejoinIfRequested(pair.receiver, pair.sender)
+    const senderSecurityEmoji = pair.sender.locator('ol[aria-label^="Security emoji:"]')
+    const receiverSecurityEmoji = pair.receiver.locator('ol[aria-label^="Security emoji:"]')
+    await expect(senderSecurityEmoji).toBeVisible({ timeout: 30_000 })
+    await expect(receiverSecurityEmoji).toBeVisible({ timeout: 30_000 })
+    const senderEmojiLabel = await senderSecurityEmoji.getAttribute('aria-label')
+    expect(senderEmojiLabel).not.toBeNull()
+    await expect(receiverSecurityEmoji).toHaveAttribute('aria-label', senderEmojiLabel!)
+    await pair.receiver.getByRole('button', { name: 'Emoji match' }).click()
     await expect.poll(async () => getConnectionEvidence(pair.sender), { timeout: 30_000 }).toEqual(
       expect.arrayContaining([
         expect.objectContaining({
