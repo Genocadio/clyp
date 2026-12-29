@@ -32,43 +32,65 @@ interface SendOptions {
 }
 
 /**
- * Sends the bytes the server has not acknowledged yet. Chunks go in parallel and
- * may arrive out of order; the server reports how many bytes from 0 are in
- * place, and only that number counts as progress.
+ * Sends the bytes the server has not acknowledged yet. Up to `parallel` chunks
+ * are in flight at once, and a new one starts as soon as any finishes, so one
+ * slow chunk does not hold the others back (a whole batch used to wait for its
+ * slowest chunk). Chunks may arrive out of order; the server reports how many
+ * bytes from 0 are in place, and only that number counts as progress.
  */
 export async function sendRemainingBytes({ api, token, upload, file, signal, onProgress }: SendOptions): Promise<void> {
-  let offset = upload.offset
   let parallel = UPLOAD_PARALLEL_CHUNKS
   let previousRate = 0
+  let offset = upload.offset
   for (let pass = 0; pass < 3; pass++) {
-    while (offset < upload.size) {
-      const batch: Array<{ start: number; end: number }> = []
-      for (let index = 0; index < parallel && offset < upload.size; index++) {
-        const start = offset
-        const end = Math.min(start + UPLOAD_CHUNK_BYTES, upload.size)
-        batch.push({ start, end })
-        offset = end
-      }
-      const startedAt = performance.now()
-      const results = await Promise.all(
-        batch.map(async ({ start, end }) => {
-          const chunk = 'sliceChunk' in file ? await file.sliceChunk(start, end) : file.slice(start, end)
-          return api.appendUploadChunk(upload.id, token, start, chunk, signal)
-        }),
-      )
-      const elapsed = performance.now() - startedAt
-      const sent = batch.reduce((sum, { start, end }) => sum + (end - start), 0)
-      if (elapsed > 0 && sent > 0) {
-        const rate = sent / elapsed
-        parallel = nextParallelChunks(parallel, previousRate, rate)
-        previousRate = rate
-      }
-      // A chunk past a gap does not advance the server's contiguous offset, so
-      // progress can lag one batch behind. Ask the server after the last batch.
-      const progress = results.reduce((max, result) => Math.max(max, result.offset), 0)
-      if (progress > 0) onProgress(progress)
+    let progress = 0
+    // The rate is measured over windows of about `parallel` chunks.
+    let windowStartedAt = performance.now()
+    let windowBytes = 0
+    const inFlight = new Set<Promise<void>>()
+    let failure: unknown = null
+
+    const launch = (start: number, end: number) => {
+      const task = (async () => {
+        const chunk = 'sliceChunk' in file ? await file.sliceChunk(start, end) : file.slice(start, end)
+        const result = await api.appendUploadChunk(upload.id, token, start, chunk, signal)
+        if (result.offset > progress) {
+          progress = result.offset
+          onProgress(progress)
+        }
+        windowBytes += end - start
+        if (windowBytes >= parallel * UPLOAD_CHUNK_BYTES) {
+          const elapsed = performance.now() - windowStartedAt
+          if (elapsed > 0) {
+            const rate = windowBytes / elapsed
+            parallel = nextParallelChunks(parallel, previousRate, rate)
+            previousRate = rate
+          }
+          windowStartedAt = performance.now()
+          windowBytes = 0
+        }
+      })()
+        .catch((error: unknown) => {
+          failure ??= error
+        })
+        .finally(() => inFlight.delete(task))
+      inFlight.add(task)
     }
 
+    while ((offset < upload.size || inFlight.size > 0) && failure === null) {
+      while (offset < upload.size && inFlight.size < parallel && failure === null) {
+        const end = Math.min(offset + UPLOAD_CHUNK_BYTES, upload.size)
+        launch(offset, end)
+        offset = end
+      }
+      if (inFlight.size > 0) await Promise.race(inFlight)
+    }
+    if (failure !== null) {
+      await Promise.allSettled(inFlight)
+      throw failure
+    }
+
+    // Ask the server what is in place; a gap is re-sent from its offset.
     const { upload: confirmed } = await api.getUpload(upload.id, token)
     onProgress(confirmed.offset)
     if (confirmed.offset >= upload.size) return

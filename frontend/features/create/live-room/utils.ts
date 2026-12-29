@@ -49,6 +49,16 @@ export function randomTransferID(): string {
  * SHA-256 of a blob as hex. Plain-HTTP pages (e.g. a LAN IP in local mode) have no
  * crypto.subtle, so they use the bundled implementation instead of skipping the check.
  */
+/** Coarse device facts for transfer telemetry: phone or computer, and CPU threads. */
+export function deviceTelemetry(): { device: 'mobile' | 'desktop'; cores?: number } {
+  if (typeof navigator === 'undefined') return { device: 'desktop' }
+  const hinted = (navigator as Navigator & { userAgentData?: { mobile?: boolean } }).userAgentData?.mobile
+  const mobile = hinted ?? /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent)
+  const cores = navigator.hardwareConcurrency
+  return { device: mobile ? 'mobile' : 'desktop', ...(Number.isInteger(cores) && cores > 0 ? { cores } : {}) }
+}
+
+/** Whole-file SHA-256: native Web Crypto, with the slow incremental hasher only as a fallback. */
 export async function digest(blob: Blob): Promise<string> {
   if (!globalThis.crypto?.subtle) return digestFile(blob)
   return toHex(await crypto.subtle.digest('SHA-256', await blob.arrayBuffer()))

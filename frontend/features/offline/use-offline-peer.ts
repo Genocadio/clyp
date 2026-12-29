@@ -12,6 +12,7 @@ import {
   removeOpfsTransfer,
   type OpfsTransferWriter,
 } from '@/lib/session/opfs-stream'
+import { blockHashAvailable, blockRoot } from '@/lib/block-hash'
 import { Sha256 } from '@/lib/session/sha256'
 import { MAX_FILE_BYTES, MAX_SHARE_BYTES } from '@/lib/validation'
 import { useWakeLock } from '@/lib/use-wake-lock'
@@ -110,6 +111,9 @@ export function useOfflinePeer() {
   const channelRef = useRef<RTCDataChannel | null>(null)
   const sendQueueRef = useRef<Promise<void>>(Promise.resolve())
   const resultWaitersRef = useRef(new Map<string, (ok: boolean) => void>())
+  // The other device said it can check block roots (native hashing). Until it
+  // says so (older pages never do), files are checked with a streamed SHA-256.
+  const peerRootRef = useRef(false)
   const connectTimerRef = useRef<number | null>(null)
   // Bumped on every teardown, so queued sends of an old session never reach a new peer.
   const sessionRef = useRef(0)
@@ -185,7 +189,7 @@ export function useOfflinePeer() {
       size: number
       type: string
       received: number
-      hasher: Sha256
+      hasher: Sha256 | null // streamed SHA-256, or null when checked by block root
       chunks: Uint8Array[] // in memory, or
       disk: OpfsTransferWriter | null // streamed to OPFS for large files
       diskKey: string
@@ -222,7 +226,7 @@ export function useOfflinePeer() {
         return
       }
       const bytes = new Uint8Array(data)
-      file.hasher.update(bytes)
+      file.hasher?.update(bytes)
       if (file.disk) await file.disk.write(data)
       else file.chunks.push(bytes)
       const now = Date.now()
@@ -265,14 +269,27 @@ export function useOfflinePeer() {
         return
       }
       if (!disk) memoryBytes += message.size
-      current = { ...message, received: 0, hasher: new Sha256(), chunks: [], disk, diskKey }
+      current = {
+        id: message.id,
+        name: message.name,
+        size: message.size,
+        type: message.type,
+        received: 0,
+        hasher: message.check === 'root' ? null : new Sha256(),
+        chunks: [],
+        disk,
+        diskKey,
+      }
     }
 
     const onEnd = async (message: Extract<ControlMessage, { t: 'end' }>) => {
       const done = current
       if (!done || done.id !== message.id) return
       current = null
-      const ok = done.received === done.size && done.hasher.hex() === message.sha256
+      // A streamed hash is checked now; a block root once the file is stored.
+      let ok =
+        done.received === done.size &&
+        (done.hasher ? message.sha256 !== undefined && done.hasher.hex() === message.sha256 : message.root !== undefined)
       let blob: Blob | undefined
       if (ok) {
         updateIncoming(done.id, { status: 'verifying', received: done.size })
@@ -280,6 +297,10 @@ export function useOfflinePeer() {
           blob = done.disk
             ? await done.disk.finish()
             : new Blob(done.chunks as BlobPart[], { type: done.type || 'application/octet-stream' })
+          if (!done.hasher) {
+            ok = (await blockRoot(blob)) === message.root
+            if (!ok) blob = undefined
+          }
         } catch {
           blob = undefined // disk full or the file system went away
         }
@@ -303,7 +324,8 @@ export function useOfflinePeer() {
       if (typeof data === 'string') {
         const message = parseControlMessage(data)
         if (!message) return
-        if (message.t === 'start') await onStart(message)
+        if (message.t === 'hello') peerRootRef.current = message.root
+        else if (message.t === 'start') await onStart(message)
         else if (message.t === 'end') await onEnd(message)
         else if (message.t === 'abort') {
           if (current?.id === message.id) await dropCurrent()
@@ -319,12 +341,19 @@ export function useOfflinePeer() {
       else if (ArrayBuffer.isView(data)) await onChunk(new Uint8Array(data.buffer, data.byteOffset, data.byteLength).slice().buffer)
     }
 
+    peerRootRef.current = false
+    const sayHello = () => {
+      if (channel.readyState === 'open') channel.send(JSON.stringify({ t: 'hello', root: blockHashAvailable() }))
+    }
     channel.onopen = () => {
       if (connectTimerRef.current !== null) window.clearTimeout(connectTimerRef.current)
       connectTimerRef.current = null
       patch({ phase: 'connected', code: '', error: undefined })
+      sayHello()
       void showSas()
     }
+    // An answering side can get the channel already open, when onopen never fires.
+    if (channel.readyState === 'open') sayHello()
     channel.onclose = () => {
       inbox = inbox.then(() => dropCurrent())
       for (const resolve of resultWaitersRef.current.values()) resolve(false)
@@ -428,14 +457,22 @@ export function useOfflinePeer() {
     // A peer that accepts smaller messages (some advertise 64 KiB or less) would drop larger ones.
     const maxMessage = connectionRef.current?.sctp?.maxMessageSize
     const chunkBytes = maxMessage && maxMessage > 0 ? Math.min(CHUNK_BYTES, maxMessage) : CHUNK_BYTES
-    const hasher = new Sha256()
+    // Both sides hash natively: check by block root, hashed from the local file
+    // while the bytes go out. Otherwise stream the (slower) JavaScript SHA-256.
+    const useRoot = peerRootRef.current && blockHashAvailable()
+    const hasher = useRoot ? null : new Sha256()
+    const rootAbort = new AbortController()
+    const rootPromise = useRoot ? blockRoot(file, { signal: rootAbort.signal }) : null
+    rootPromise?.catch(() => undefined) // awaited below; an early failure must not go unhandled
     try {
       channel.bufferedAmountLowThreshold = BUFFER_LOW
-      channel.send(JSON.stringify({ t: 'start', id, name: file.name, size: file.size, type: file.type }))
+      channel.send(
+        JSON.stringify({ t: 'start', id, name: file.name, size: file.size, type: file.type, ...(useRoot ? { check: 'root' } : {}) }),
+      )
       let lastProgress = 0
       for (let offset = 0; offset < file.size; offset += SLAB_BYTES) {
         const slab = new Uint8Array(await file.slice(offset, Math.min(offset + SLAB_BYTES, file.size)).arrayBuffer())
-        hasher.update(slab)
+        hasher?.update(slab)
         for (let sub = 0; sub < slab.byteLength; sub += chunkBytes) {
           if (channel.bufferedAmount > BUFFER_HIGH && !(await waitForBufferLow(channel, BUFFER_LOW, STALL_TIMEOUT_MS))) {
             throw new Error('stalled')
@@ -450,8 +487,16 @@ export function useOfflinePeer() {
           }
         }
       }
-      channel.send(JSON.stringify({ t: 'end', id, sha256: hasher.hex() }))
+      if (rootPromise) {
+        const root = await rootPromise
+        if (!root) throw new Error('hash')
+        if (session !== sessionRef.current || channel.readyState !== 'open') throw new Error('closed')
+        channel.send(JSON.stringify({ t: 'end', id, root }))
+      } else {
+        channel.send(JSON.stringify({ t: 'end', id, sha256: hasher!.hex() }))
+      }
     } catch (error) {
+      rootAbort.abort()
       // Tell the other device to drop the partial file, and stop waiting for its result.
       resultWaitersRef.current.delete(id)
       if (channel.readyState === 'open') {

@@ -9,7 +9,9 @@
     "start": "next start -p 3000 -H 0.0.0.0",
     "typecheck": "tsc --noEmit",
     "test": "bun scripts/run-tests.ts",
-    "test:e2e": "playwright test"
+    "test:e2e": "playwright test",
+    "bench:transfer": "playwright test -c playwright.bench.config.ts",
+    "report:transfers": "bun scripts/transfer-report.ts"
   },
   "dependencies": {
     "@base-ui/react": "^1.5.0",

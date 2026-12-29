@@ -49,7 +49,8 @@ import type {
   ResumeAckInfo,
   TransferTelemetry,
 } from './types'
-import { digest, makeFileKey, makeOpfsKey } from './utils'
+import { blockHashAvailable, blockRoot, validBlockRoot } from '@/lib/block-hash'
+import { deviceTelemetry, digest, makeFileKey, makeOpfsKey } from './utils'
 
 /** Frames one striped chunk with a 12-byte big-endian header: magic (4B) + uint64 offset (8B). */
 export function encodeStripeFrame(offset: number, payload: Uint8Array): Uint8Array {
@@ -127,8 +128,17 @@ async function flushOpfsPending(transfer: IncomingTransfer): Promise<void> {
   const totalBytes = transfer.opfsPendingBytes
   transfer.opfsPendingChunks = []
   transfer.opfsPendingBytes = 0
+  const writeStartedAt = performance.now()
+  try {
+    await writeOpfsChunks(transfer.opfsWriter, chunks, totalBytes)
+  } finally {
+    transfer.writeMs += performance.now() - writeStartedAt
+  }
+}
+
+async function writeOpfsChunks(writer: OpfsTransferWriter, chunks: ArrayBuffer[], totalBytes: number): Promise<void> {
   if (chunks.length === 1) {
-    await transfer.opfsWriter.write(chunks[0])
+    await writer.write(chunks[0])
     return
   }
   const merged = new Uint8Array(totalBytes)
@@ -138,7 +148,7 @@ async function flushOpfsPending(transfer: IncomingTransfer): Promise<void> {
     merged.set(view, offset)
     offset += view.byteLength
   }
-  await transfer.opfsWriter.write(merged.buffer)
+  await writer.write(merged.buffer)
 }
 
 export interface SendDataChannelFileParams {
@@ -150,6 +160,8 @@ export interface SendDataChannelFileParams {
   peer: PeerState
   activeMode: TransferTelemetry['mode']
   transferStartedAt: number
+  /** Time the whole-file hash took before sending (reported, not part of the send time). */
+  hashMs?: number
   isActive: () => boolean
   peerProgressHandlers: Map<string, (receivedBytes: number) => void>
   waitForResumeOffset: (transferID: string) => Promise<ResumeAckInfo | null>
@@ -170,6 +182,7 @@ export async function sendFileOverDataChannel({
   peer,
   activeMode,
   transferStartedAt,
+  hashMs,
   isActive,
   peerProgressHandlers,
   waitForResumeOffset,
@@ -203,6 +216,11 @@ export async function sendFileOverDataChannel({
   const confirmed = await resumePromise
   if (confirmed === null) throw new Error('Receiver did not confirm the resume offset.')
   const resumeOffset = Math.max(0, Math.min(confirmed.offset, file.size))
+  // Files too big for a whole-file hash get a block root, hashed natively from
+  // the local file while the bytes go out; it is ready long before the end.
+  const blockHashAbort = new AbortController()
+  const blockRootPromise: Promise<string | null> =
+    sha256 === '' ? blockRoot(file, { signal: blockHashAbort.signal }).catch(() => null) : Promise.resolve(null)
   const useStriped = wantStripe && confirmed.striped
   const sendChannels: RTCDataChannel[] = useStriped
     ? [activeChannel, ...peer.stripeChannels.filter((ch) => ch.readyState === 'open')]
@@ -218,6 +236,7 @@ export async function sendFileOverDataChannel({
   })
   let queuedBytes = resumeOffset
   let reportedBytes = resumeOffset
+  let lastChunkBytes = 0
   let peerConfirmedBytes = -1
 
   const getTotalBuffered = () =>
@@ -263,6 +282,7 @@ export async function sendFileOverDataChannel({
         : CHUNK_BYTES
     const maxPayloadBytes = Math.max(MIN_CHUNK_BYTES, maxMessageBytes - frameOverhead)
     let chunkBytes = Math.min(CHUNK_BYTES - frameOverhead, maxPayloadBytes)
+    lastChunkBytes = chunkBytes
     let unthrottledBytes = 0
     let slowDrains = 0
 
@@ -339,6 +359,7 @@ export async function sendFileOverDataChannel({
           slowDrains = 0
           if (chunkBytes < maxPayloadBytes) chunkBytes = Math.min(maxPayloadBytes, chunkBytes * 2)
         }
+        lastChunkBytes = chunkBytes
         emitProgress()
       }
     }
@@ -358,7 +379,10 @@ export async function sendFileOverDataChannel({
     if (!drainedAll) throw new Error('Transfer stalled.')
     if (!isActive() || activeChannel.readyState !== 'open') throw new Error('Connection interrupted.')
 
-    activeChannel.send(JSON.stringify({ type: 'file_end', transfer_id: transferID }))
+    const sendMs = Math.max(1, Date.now() - transferStartedAt)
+    const root = await blockRootPromise
+    if (!isActive() || activeChannel.readyState !== 'open') throw new Error('Connection interrupted.')
+    activeChannel.send(JSON.stringify({ type: 'file_end', transfer_id: transferID, ...(root ? { block_root: root } : {}) }))
     reportTransferEvent({
       event: 'completed',
       mode: activeMode,
@@ -367,10 +391,15 @@ export async function sendFileOverDataChannel({
       size: file.size,
       bytes: file.size - resumeOffset,
       resume_offset: resumeOffset,
-      duration_ms: Math.max(1, Date.now() - transferStartedAt),
+      duration_ms: sendMs,
+      ...(hashMs ? { hash_ms: Math.round(hashMs) } : {}),
+      channels: useStriped ? sendChannels.length : 1,
+      ...(lastChunkBytes > 0 ? { chunk_bytes: lastChunkBytes } : {}),
+      ...deviceTelemetry(),
     })
     updateProgress(setState, progressID, { status: 'verifying', sentBytes: file.size })
   } finally {
+    blockHashAbort.abort()
     peerProgressHandlers.delete(transferID)
   }
 }
@@ -496,17 +525,41 @@ export function attachDataChannelHandlers(ctx: DataChannelAttachmentContext): vo
       updateIncomingProgress(setState, transfer.partialKey, { status: 'verifying', receivedBytes: transfer.received })
     }
     await flushOpfsPending(transfer)
+    const storedAt = Date.now()
     const blob: Blob = transfer.opfsWriter
       ? await transfer.opfsWriter.finish()
       : transfer.stripedBuffer
         ? new Blob([transfer.stripedBuffer.buffer as ArrayBuffer], { type: transfer.contentType })
         : new Blob(transfer.chunks, { type: transfer.contentType })
-    const valid =
-      transfer.discard || !transfer.sha256
-        ? true
-        : transfer.hasher
+    const verifyStartedAt = performance.now()
+    const valid = transfer.discard
+      ? true
+      : transfer.sha256
+        ? transfer.hasher
           ? transfer.hasher.hex() === transfer.sha256
           : (await digest(blob)) === transfer.sha256
+        : transfer.blockRoot
+          ? // Null means this page cannot hash natively: unverified, as before.
+            await blockRoot(blob).then((root) => root === null || root === transfer.blockRoot)
+          : true
+    const verifyMs = performance.now() - verifyStartedAt
+    if (!transfer.discard) {
+      reportTransferEvent({
+        event: valid ? 'received' : 'failed',
+        mode: webrtcModeLabel(peer.transportPath),
+        transfer_id: transfer.id,
+        peer_id: participantID,
+        size: transfer.size,
+        bytes: transfer.size - transfer.resumedFrom,
+        resume_offset: transfer.resumedFrom,
+        duration_ms: Math.max(1, storedAt - transfer.startedAt),
+        verify_ms: Math.round(verifyMs),
+        write_ms: Math.round(transfer.writeMs),
+        channels: transfer.striped ? 1 + peer.stripeChannels.length : 1,
+        ...(valid ? {} : { reason: 'integrity_check_failed' }),
+        ...deviceTelemetry(),
+      })
+    }
     if (!valid) {
       if (!transfer.discard) {
         receivedBytesRef.current -= transfer.size
@@ -590,7 +643,9 @@ export function attachDataChannelHandlers(ctx: DataChannelAttachmentContext): vo
     }
     if (!incoming.discard) {
       if (incoming.opfsWriter) {
+        const writeStartedAt = performance.now()
         await incoming.opfsWriter.writeAt(payload, offset)
+        incoming.writeMs += performance.now() - writeStartedAt
       } else if (incoming.stripedBuffer) {
         incoming.stripedBuffer.set(new Uint8Array(payload), offset)
       }
@@ -834,8 +889,14 @@ export function attachDataChannelHandlers(ctx: DataChannelAttachmentContext): vo
               sequence: 0,
               expectingBinary: false,
               discard: duplicate,
-              // Sequential un-resumed files hash incrementally; striped/resumed files verify from the blob.
-              hasher: !duplicate && !acceptStriped && message.sha256 !== '' && resumeOffset === 0 ? new Sha256() : null,
+              // Native hashing of the finished file is ~25x faster than the incremental JS
+              // hasher, which is kept only for pages without Web Crypto (plain-HTTP LAN).
+              hasher:
+                !duplicate && !acceptStriped && message.sha256 !== '' && resumeOffset === 0 && !blockHashAvailable()
+                  ? new Sha256()
+                  : null,
+              resumedFrom: resumeOffset,
+              writeMs: 0,
             }
             incoming = transfer
             lastIncomingProgressAt = 0
@@ -866,6 +927,7 @@ export function attachDataChannelHandlers(ctx: DataChannelAttachmentContext): vo
             if (!incoming || message.transfer_id !== incoming.id) {
               throw new Error('Incoming file was incomplete.')
             }
+            if (validBlockRoot(message.block_root)) incoming.blockRoot = message.block_root
             if (incoming.received === incoming.size) {
               await finalizeIncoming(incoming)
               return

@@ -126,6 +126,12 @@ export interface IncomingTransfer {
   expectingBinary: boolean
   discard: boolean
   hasher: Sha256 | null
+  /** Offset the transfer resumed from (bytes already stored before this attempt). */
+  resumedFrom: number
+  /** Block root from file_end, for files sent without a whole-file hash. */
+  blockRoot?: string
+  /** Time spent waiting on storage writes, for telemetry. */
+  writeMs: number
 }
 
 export interface RelayMeta {
@@ -141,15 +147,26 @@ export interface RelayMeta {
 }
 
 export interface TransferTelemetry {
-  event: 'path_selected' | 'fallback' | 'started' | 'resumed' | 'completed' | 'paused' | 'failed' | 'ice_restart'
+  event: 'path_selected' | 'fallback' | 'started' | 'resumed' | 'completed' | 'received' | 'paused' | 'failed' | 'ice_restart'
   mode: 'webrtc_lan' | 'webrtc_p2p' | 'webrtc_turn' | 'webrtc_unknown' | 'http_relay'
   transfer_id?: string
   peer_id?: string
   size?: number
   bytes?: number
   resume_offset?: number
+  /** For 'completed': sending only; for 'received': first byte to stored, before the final check. */
   duration_ms?: number
   reason?: string
+  /** Sender: whole-file hash before the first byte (not in duration_ms). */
+  hash_ms?: number
+  /** Receiver: final integrity check (not in duration_ms). */
+  verify_ms?: number
+  /** Receiver: time spent waiting on storage writes (part of duration_ms). */
+  write_ms?: number
+  channels?: number
+  chunk_bytes?: number
+  device?: 'mobile' | 'desktop'
+  cores?: number
 }
 
 export interface RoomSignal {

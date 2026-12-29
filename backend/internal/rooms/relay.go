@@ -72,6 +72,19 @@ type TransferTelemetry struct {
 	ResumeOffset int64  `json:"resume_offset,omitempty"`
 	DurationMs   int64  `json:"duration_ms,omitempty"`
 	Reason       string `json:"reason,omitempty"`
+	// Timings that are not part of DurationMs, so MB/s reflects the link:
+	// the sender's whole-file hash before sending, and on the receiver the
+	// final check and the time spent waiting on storage writes.
+	HashMs   int64 `json:"hash_ms,omitempty"`
+	VerifyMs int64 `json:"verify_ms,omitempty"`
+	WriteMs  int64 `json:"write_ms,omitempty"`
+	// Channels is how many DataChannels carried the file; ChunkBytes the
+	// message size it ended with. Device is "mobile" or "desktop"; Cores the
+	// browser's hardwareConcurrency. All for comparing routes and devices.
+	Channels   int64  `json:"channels,omitempty"`
+	ChunkBytes int64  `json:"chunk_bytes,omitempty"`
+	Device     string `json:"device,omitempty"`
+	Cores      int64  `json:"cores,omitempty"`
 }
 
 func mbPerSec(bytes int64, durationMs int64) float64 {
@@ -136,6 +149,25 @@ func (h *Hub) logTransferTelemetry(p *peer, t *TransferTelemetry) {
 	}
 	if t.Reason != "" {
 		attrs = append(attrs, "reason", sanitizeLogField(t.Reason, 160))
+	}
+	for _, field := range []struct {
+		name  string
+		value int64
+		max   int64
+	}{
+		{"hash_ms", t.HashMs, 24 * 3600 * 1000},
+		{"verify_ms", t.VerifyMs, 24 * 3600 * 1000},
+		{"write_ms", t.WriteMs, 24 * 3600 * 1000},
+		{"channels", t.Channels, 64},
+		{"chunk_bytes", t.ChunkBytes, 16 << 20},
+		{"cores", t.Cores, 1024},
+	} {
+		if field.value > 0 && field.value <= field.max {
+			attrs = append(attrs, field.name, field.value)
+		}
+	}
+	if device := sanitizeLogField(t.Device, 16); device == "mobile" || device == "desktop" {
+		attrs = append(attrs, "device", device)
 	}
 
 	switch event {

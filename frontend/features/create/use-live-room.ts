@@ -42,7 +42,7 @@ import type {
   RoomSignal,
   TransferTelemetry,
 } from './live-room/types'
-import { digestFile, makeFileKey, randomTransferID, wait } from './live-room/utils'
+import { digest, makeFileKey, randomTransferID, wait } from './live-room/utils'
 
 export type { IncomingFileProgress, LiveFileProgress, LiveRoomState, ReceivedLiveFile } from './live-room/types'
 
@@ -412,12 +412,17 @@ export function useLiveRoom({
                 : [...current.sentFiles, entry],
             }
           })
-          const transferStartedAt = Date.now()
+          let transferStartedAt = Date.now()
           let activeMode: TransferTelemetry['mode'] = webrtcModeLabel(peer.transportPath)
           const relayAbort = new AbortController()
           let relayUpload: ActiveRelayUpload | null = null
           try {
-            const sha256 = file.size <= MAX_IN_MEMORY_DIRECT_BYTES ? await digestFile(file) : ''
+            // Native SHA-256 (about 25x the old incremental hasher), timed on its own so
+            // telemetry MB/s reflects the link. Larger files get a block root instead.
+            const hashStartedAt = performance.now()
+            const sha256 = file.size <= MAX_IN_MEMORY_DIRECT_BYTES ? await digest(file) : ''
+            const hashMs = performance.now() - hashStartedAt
+            transferStartedAt = Date.now()
             const canUseWebRTC = peer.channel?.readyState === 'open'
             const turnSwitch =
               canUseWebRTC && peer.transportPath === 'turn' && file.size >= HTTP_RELAY_TURN_THRESHOLD_BYTES
@@ -447,6 +452,7 @@ export function useLiveRoom({
                 unstableWebRTC,
                 allowPlain,
                 transferStartedAt,
+                hashMs,
                 relayAbort,
                 security,
                 relayUploadsByPeer,
@@ -478,6 +484,7 @@ export function useLiveRoom({
               peer,
               activeMode,
               transferStartedAt,
+              hashMs,
               isActive: () => active,
               peerProgressHandlers,
               waitForResumeOffset,
@@ -679,6 +686,7 @@ export function useLiveRoom({
           supersedeIncoming,
           cancelIncomingRemoval,
           scheduleIncomingRemoval,
+          reportTransferEvent,
         })
         return
       }

@@ -40,7 +40,8 @@ import type { PeerSecurityController } from './peer-security-controller'
 import { updateIncomingProgress, updateProgress, upsertIncomingProgress } from './progress'
 import { uploadViaHttpRelay } from './transport'
 import type { FallbackReason, LiveRoomState, PausedIncoming, PeerState, RelayMeta, RoomSignal, TransferTelemetry } from './types'
-import { digest, makeFileKey, makeOpfsKey, wait } from './utils'
+import { blockHashAvailable } from '@/lib/block-hash'
+import { deviceTelemetry, digest, makeFileKey, makeOpfsKey, wait } from './utils'
 
 export interface ActiveRelayUpload {
   controller: AbortController
@@ -83,6 +84,8 @@ export interface SendRelayFileParams {
   unstableWebRTC: boolean
   allowPlain: boolean
   transferStartedAt: number
+  /** Time the whole-file hash took before sending (reported, not part of the send time). */
+  hashMs?: number
   relayAbort: AbortController
   security: PeerSecurityController
   relayUploadsByPeer: Map<string, ActiveRelayUpload>
@@ -110,6 +113,7 @@ export async function sendFileOverRelay({
   unstableWebRTC,
   allowPlain,
   transferStartedAt,
+  hashMs,
   relayAbort,
   security,
   relayUploadsByPeer,
@@ -239,6 +243,8 @@ export async function sendFileOverRelay({
     bytes: payload.size,
     resume_offset: clampedOffset,
     duration_ms: Math.max(1, Date.now() - transferStartedAt),
+    ...(hashMs ? { hash_ms: Math.round(hashMs) } : {}),
+    ...deviceTelemetry(),
   })
 }
 
@@ -263,6 +269,7 @@ export interface ReceiveRelayFileParams {
   supersedeIncoming: (partialKey: string) => Promise<void>
   cancelIncomingRemoval: (uiID: string) => void
   scheduleIncomingRemoval: (uiID: string) => void
+  reportTransferEvent?: (telemetry: TransferTelemetry) => void
 }
 
 /** Receives, decrypts, and verifies one file streamed through the HTTP relay. */
@@ -287,6 +294,7 @@ export async function receiveFileOverRelay({
   supersedeIncoming,
   cancelIncomingRemoval,
   scheduleIncomingRemoval,
+  reportTransferEvent,
 }: ReceiveRelayFileParams): Promise<void> {
   const transferID = relay.transfer_id
   let session: PeerSession | null = null
@@ -334,6 +342,8 @@ export async function receiveFileOverRelay({
   let hasher: Sha256 | null = null
   const chunks: ArrayBuffer[] = []
   const startedAt = Date.now()
+  let resumedFrom = 0
+  let writeMs = 0
   let received = 0
   let counted = false
   const downloadAbort = new AbortController()
@@ -369,8 +379,10 @@ export async function receiveFileOverRelay({
     // The receiver already has this file: confirm its full size so the sender uploads no bytes.
     if (duplicate) resumeOffset = size
     received = resumeOffset
-    // Hash as the bytes arrive; a resumed stream starts mid-file and is verified from the blob.
-    if (!duplicate && sha256 !== '' && resumeOffset === 0) hasher = new Sha256()
+    // Without Web Crypto, hash as the bytes arrive; otherwise the finished file is
+    // hashed natively (much faster). A resumed stream is verified from the blob.
+    if (!duplicate && sha256 !== '' && resumeOffset === 0 && !blockHashAvailable()) hasher = new Sha256()
+    resumedFrom = resumeOffset
     if (!duplicate) {
       receivedBytesRef.current += size
       receivedCountRef.current++
@@ -432,18 +444,23 @@ export async function receiveFileOverRelay({
       const pending = opfsBatch.splice(0, opfsBatch.length)
       const total = opfsBatchBytes
       opfsBatchBytes = 0
-      if (pending.length === 1) {
-        await opfsWriter.write(pending[0])
-        return
+      const writeStartedAt = performance.now()
+      try {
+        if (pending.length === 1) {
+          await opfsWriter.write(pending[0])
+          return
+        }
+        const merged = new Uint8Array(total)
+        let pos = 0
+        for (const part of pending) {
+          const view = new Uint8Array(part)
+          merged.set(view, pos)
+          pos += view.byteLength
+        }
+        await opfsWriter.write(merged.buffer)
+      } finally {
+        writeMs += performance.now() - writeStartedAt
       }
-      const merged = new Uint8Array(total)
-      let pos = 0
-      for (const part of pending) {
-        const view = new Uint8Array(part)
-        merged.set(view, pos)
-        pos += view.byteLength
-      }
-      await opfsWriter.write(merged.buffer)
     }
 
     while (true) {
@@ -490,8 +507,26 @@ export async function receiveFileOverRelay({
       updateIncomingProgress(setState, partialKey, { status: 'verifying', receivedBytes: received })
     }
     const blob: Blob = opfsWriter ? await opfsWriter.finish() : new Blob(chunks, { type: contentType })
+    const storedAt = Date.now()
+    const verifyStartedAt = performance.now()
     const valid =
       duplicate || !sha256 ? true : hasher ? hasher.hex() === sha256 : (await digest(blob)) === sha256
+    if (!duplicate) {
+      reportTransferEvent?.({
+        event: valid ? 'received' : 'failed',
+        mode: 'http_relay',
+        transfer_id: transferID,
+        peer_id: fromID,
+        size,
+        bytes: size - resumedFrom,
+        resume_offset: resumedFrom,
+        duration_ms: Math.max(1, storedAt - startedAt),
+        verify_ms: Math.round(performance.now() - verifyStartedAt),
+        write_ms: Math.round(writeMs),
+        ...(valid ? {} : { reason: 'integrity_check_failed' }),
+        ...deviceTelemetry(),
+      })
+    }
     if (!valid) {
       throw new Error('Relayed file checksum mismatch.')
     }

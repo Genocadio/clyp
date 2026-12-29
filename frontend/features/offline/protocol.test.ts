@@ -11,6 +11,20 @@ assert.deepEqual(parseControlMessage(start()), {
 })
 assert.deepEqual(parseControlMessage(end()), { t: 'end', id: 'abc', sha256: HASH })
 assert.deepEqual(parseControlMessage('{"t":"abort","id":"abc"}'), { t: 'abort', id: 'abc' })
+// Native block-root checking, announced in hello and chosen per file.
+assert.deepEqual(parseControlMessage('{"t":"hello","root":true}'), { t: 'hello', root: true })
+assert.deepEqual(parseControlMessage('{"t":"hello","root":false}'), { t: 'hello', root: false })
+assert.equal(parseControlMessage('{"t":"hello"}'), null)
+assert.equal(parseControlMessage('{"t":"hello","root":"yes"}'), null)
+assert.deepEqual(parseControlMessage(start({ check: 'root' })), {
+  t: 'start', id: 'abc-123', name: 'photo.jpg', size: 10, type: 'image/jpeg', check: 'root',
+})
+assert.equal(parseControlMessage(start({ check: 'md5' })), null)
+const endRoot = JSON.stringify({ t: 'end', id: 'abc', root: HASH })
+assert.deepEqual(parseControlMessage(endRoot), { t: 'end', id: 'abc', root: HASH })
+assert.equal(parseControlMessage(JSON.stringify({ t: 'end', id: 'abc', root: HASH, sha256: HASH })), null) // both
+assert.equal(parseControlMessage(JSON.stringify({ t: 'end', id: 'abc', root: 'xyz' })), null)
+assert.equal(parseControlMessage(JSON.stringify({ t: 'end', id: 'abc', root: 'xyz', sha256: HASH })), null)
 assert.deepEqual(parseControlMessage('{"t":"result","id":"abc","ok":true}'), { t: 'result', id: 'abc', ok: true })
 
 for (const bad of [
